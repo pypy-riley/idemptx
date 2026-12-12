@@ -155,13 +155,12 @@ async def create_something(request: Request):
 
 ## ❗️Limitations
 
-Currently, only `JSONResponse` is supported for caching.
-
-If your endpoint uses `response_model`, the return value is typically a Pydantic model, which FastAPI wraps *after* the decorator has executed. This means the idempotency decorator cannot cache the final serialized response or set headers reliably in this case.
-
-To enable caching, please return a `JSONResponse` explicitly from your endpoint.
-
-Support for `response_model` and automatic response wrapping may be added in a future version.
+- **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
+- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code and headers set on an injected `response: Response` parameter are applied too, including those set by dependencies sharing it; headers that only a dependency sets on its own `Response` parameter are not, unless the endpoint also declares one. If the decorated function is called outside its own route, the value is rendered as plain JSON.
+- **What is replayed**: the exact body bytes, status code and headers (repeated headers such as several `Set-Cookie` included). `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
+- **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
+- **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `Authorization` only). Other headers (`User-Agent`, `Cookie`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and `X-Idempotency-Signature` is not sent.
+- **Upgrading from 0.2.x**: cache entries written by older versions are still replayed when `validate_signature=False`; with signature validation they no longer match and raise `ConflictRequestException` until they expire (`key_ttl`).
 
 ---
 
