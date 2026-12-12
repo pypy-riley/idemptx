@@ -66,21 +66,40 @@ class Demo:
         return len(self.request('GET', f'/ledger?order_id={order_id}').json()['charges'])
 
     def wait_for_charge_in_progress(self, order_id: str, timeout: float) -> bool:
-        """Whether the provider started charging the order within `timeout` seconds, as GET /ledger shows it."""
+        """Polls GET /ledger until it shows the provider charging the order, for about `timeout` seconds at most.
+
+        Each poll is given only the time left (urllib applies it to connecting and to each read), so an app that does
+        not answer ends the wait as well. If the wait ends without seeing the charge, records why as a failure.
+        """
+        expected = f'GET /ledger to show the charge for {order_id} in progress within {timeout:g} s'
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self.request('GET', f'/ledger?order_id={order_id}').json()['charges_in_progress']:
+        while (time_left := deadline - time.monotonic()) > 0:
+            try:
+                ledger = self.request('GET', f'/ledger?order_id={order_id}', timeout=time_left)
+            except OSError as err:  # no connection, or no answer in the time left (TimeoutError)
+                self.expect(False, f'{expected}, but the request failed: {err}')
+                return False
+            if ledger.status != 200:
+                self.expect(False, f'{expected}, but it answered {ledger.status} {ledger.reason}')
+                return False
+            if ledger.json()['charges_in_progress']:
                 return True
             time.sleep(0.01)
+        self.expect(False, expected)
         return False
 
     def request(
-        self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 30,
     ) -> Reply:
         req = urllib.request.Request(self.base_url + path, data=body, headers=headers or {}, method=method)
         start = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 content = resp.read()
                 return Reply(resp.status, resp.reason, lower_keys(resp.headers.items()), content, elapsed(start))
         except urllib.error.HTTPError as err:
@@ -149,8 +168,7 @@ def run(demo: Demo) -> None:
     # delay: then the first request already holds the key, and the retry normally arrives long before the charge ends.
     # That is likely, not certain: GET /ledger shows how things stood when it answered, and if this client is held up
     # after that until the payment has ended, the retry gets the stored response (201, hit) and --check fails.
-    charging = demo.wait_for_charge_in_progress(order_b, timeout=10)
-    demo.expect(charging, f'the provider to start charging {order_b} within 10 s')
+    demo.wait_for_charge_in_progress(order_b, timeout=10)
     early = demo.post_payment(body_b, key_b)
     print(f'   Retry while it is charging -> {early.summary()}')
     demo.expect(early.status == 409, f'409 Conflict, got {early.status}')
