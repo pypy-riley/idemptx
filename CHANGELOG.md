@@ -25,10 +25,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
     whose last `await` is `run_in_threadpool`; one that awaits again after that work is interrupted there, as before.
   - The request waits at most 5 seconds for serializing and storing that response, then, as before, at most 5
     seconds for settling the lock: at most 10 seconds in all once the endpoint has returned, not counting the time the
-    endpoint itself runs. A timeout middleware that waits for the whole app therefore answers a few milliseconds later
-    than before with a local Redis. A request cancelled by the server used to wait for that write without limit. If
-    the time runs out before the response is serialized, `on_cache_error` applies as well, and the response is not
-    stored afterwards.
+    endpoint itself runs. These limits hold while the event loop can run other work: code that blocks it, such as a
+    response class whose `render` runs for a long time, delays them, so the response may still be stored once the
+    time is up, and the lock is settled that much later. A timeout middleware that waits for the whole app therefore
+    answers a few milliseconds later than before with a local Redis. A request cancelled by the server used to wait
+    for that write without limit. If the request stops waiting before the response is serialized, `on_cache_error`
+    applies as well, and the response is not stored afterwards.
   - While a `def` endpoint kept running after such a cancellation, its request woke up on every iteration of the
     event loop, keeping it busy. Fixed.
 - A request cancelled while it settled its lock, or while its endpoint ran, did not always end with that

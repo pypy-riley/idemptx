@@ -50,7 +50,8 @@ _LEASE_SAFETY_FRACTION = 0.1
 _MAX_CLAIM_ATTEMPTS = 3
 # Upper bound, in seconds, for how long a request waits for each of the steps that end it: storing the response of an
 # endpoint that ran to its end although the request was cancelled, then settling the lock (stop heartbeat, release or
-# hold). The request then stops waiting, although what the step already sent to the backend may still complete.
+# hold). The request then stops waiting, although what the step already sent to the backend may still complete. It can
+# stop only once the event loop runs it: code that blocks the loop, such as a response's slow `render`, delays that.
 _CLEANUP_TIMEOUT = 5.0
 # Worker threads available per event loop to synchronous backend calls (see _BackendLimiter). Kept apart from AnyIO's
 # default limiter, which Starlette also uses for sync endpoints, so busy endpoints cannot starve lock heartbeats. A

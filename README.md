@@ -265,11 +265,14 @@ the outcome of such a call as unknown, not as failed:
   while its endpoint ran, it first waits at most 5 seconds for serializing and storing the endpoint's response, so at
   most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the
   request stops waiting, even if the backend does not give in to being cancelled, and goes on as if storing or settling
-  had failed; a lock that is still held expires after `lock_ttl`. Giving up does not take back a write already sent: it
-  may still complete later, but never overwrites a response that another request stored. A call of a sync backend such
-  as `RedisBackend` that has not started by then never does, and one that has keeps its worker thread until it returns:
-  it still counts toward the 40 threads per event loop, so while that many are stuck, other backend calls, lock
-  refreshes included, wait for a thread.
+  had failed; a lock that is still held expires after `lock_ttl`. These limits hold while the event loop can run other
+  work. Code that blocks the event loop, such as a response class whose `render` runs for a long time, delays them: the
+  request cannot stop waiting before that code returns, so the response may still be stored once the time is up, and
+  the lock is settled that much later. Giving up does not take back a write already sent: it may still complete later,
+  but never overwrites a response that another request stored. A call of a sync backend such as `RedisBackend` that
+  has not started by then never does, and one that has keeps its worker thread until it returns: it still counts
+  toward the 40 threads per event loop, so while that many are stuck, other backend calls, lock refreshes included,
+  wait for a thread.
 
 ### Logging
 
