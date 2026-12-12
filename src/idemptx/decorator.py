@@ -189,6 +189,11 @@ async def _replay_or_acquire_lock(
     over to this request instead of leaving it waiting. The deadline is measured with a monotonic clock
     and includes the time spent in backend calls.
 
+    The first round always tries the lock, even with timeout=0. Later rounds only try it while the
+    deadline has not passed, also when the cache lookup itself used up the remaining time; once it has
+    passed, the round can still replay a cached response but never claims the lock. An acquire sent
+    before the deadline is honoured even if its reply arrives after it, since the lock is then ours.
+
     Returns:
         The cached response if one exists (or appears while waiting), else None once the lock is held.
 
@@ -197,10 +202,15 @@ async def _replay_or_acquire_lock(
         ConflictRequestException: if a cached response exists for a different request signature.
     """
     deadline = clock() + timeout
+    first_round = True
     while True:
         cached_response = await _get_cached_response(storage_backend, cache_key, req_signature, validate=validate)
         if cached_response:
             return cached_response
+
+        if not first_round and clock() >= deadline:
+            raise RequestInProgressException('Request is being processed. Try again later.')
+        first_round = False
 
         if await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lock_ttl, token=lock_token):
             return None

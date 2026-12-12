@@ -729,6 +729,64 @@ async def test_wait_deadline_includes_backend_latency():
     assert hooked.counts['get'] == 2
 
 
+@pytest.mark.asyncio
+async def test_wait_loop_does_not_claim_lock_after_deadline():
+    clock = FakeClock(start=0.0)
+    inner = ClockedMemoryBackend(clock)
+    assert inner.acquire_lock('k', ttl=1, token='holder')
+    hooked = HookedBackend(inner)
+
+    async def oversleep(seconds):
+        clock.advance(10)  # the event loop was late: the deadline and the holder's lock both passed meanwhile
+
+    with pytest.raises(RequestInProgressException):
+        await decorator_module._replay_or_acquire_lock(
+            hooked, 'k', 'waiter', 30, 'sig', validate=True, timeout=0.1, clock=clock, sleep=oversleep
+        )
+
+    assert hooked.counts['acquire_lock'] == 1
+    assert hooked.counts['get'] == 2  # a late round may still replay a cached response
+    assert inner.release_lock('k', token='waiter') is False
+
+
+@pytest.mark.asyncio
+async def test_wait_loop_does_not_claim_lock_when_lookup_exhausts_deadline():
+    clock = FakeClock(start=0.0)
+    inner = ClockedMemoryBackend(clock)
+    assert inner.acquire_lock('k', ttl=0.05, token='holder')
+    hooked = HookedBackend(inner)
+
+    async def slow_second_lookup(info):
+        if info.index == 2:
+            clock.advance(1)  # the lookup returns after the deadline, when the holder's lock is gone
+
+    async def no_sleep(seconds):
+        clock.advance(seconds)
+
+    hooked.before['get'] = slow_second_lookup
+
+    with pytest.raises(RequestInProgressException):
+        await decorator_module._replay_or_acquire_lock(
+            hooked, 'k', 'waiter', 30, 'sig', validate=True, timeout=0.3, interval=0.1, clock=clock, sleep=no_sleep
+        )
+
+    assert hooked.counts['acquire_lock'] == 1
+    assert inner.release_lock('k', token='waiter') is False
+
+
+@pytest.mark.asyncio
+async def test_zero_wait_timeout_still_tries_the_lock_once():
+    clock = FakeClock(start=0.0)
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+
+    result = await decorator_module._replay_or_acquire_lock(
+        hooked, 'k', 'me', 30, 'sig', validate=True, timeout=0, clock=clock, sleep=asyncio.sleep
+    )
+
+    assert result is None
+    assert hooked.counts['acquire_lock'] == 1
+
+
 # --------------------------------------------------------------------------- 6. release failures
 
 
