@@ -685,6 +685,45 @@ async def test_hidden_response_parameter_is_not_documented(responses_app):
     assert 'requestBody' not in operation
 
 
+async def direct_item(request: Request, item: Item) -> Item:
+    return item
+
+
+def sync_direct_item(request: Request, item: Item) -> Item:
+    return item
+
+
+def direct_request(headers: list[tuple[bytes, bytes]]) -> Request:
+    """A request to call a decorated endpoint with directly, outside any route."""
+
+    async def receive():
+        return {'type': 'http.request', 'body': b'', 'more_body': False}
+
+    scope = {'type': 'http', 'method': 'POST', 'path': '/direct', 'query_string': b'', 'headers': headers}
+    return Request(scope, receive)
+
+
+@pytest.mark.parametrize('endpoint', [direct_item, sync_direct_item], ids=['async', 'sync'])
+async def test_decorated_endpoint_is_a_coroutine_function_that_returns_a_response(backend, endpoint):
+    # What the annotations of idempotent() declare, and tests/typing checks: the decorated function is a coroutine
+    # function, a plain def endpoint's too, and returns a Response, except with required=False for a request without
+    # an Idempotency-Key, which gets the endpoint's own return value.
+    item = Item(name='direct', calls=1)
+    decorated = idempotent(storage_backend=backend)(endpoint)
+    optional = idempotent(storage_backend=backend, required=False)(endpoint)
+
+    assert inspect.iscoroutinefunction(decorated)
+    assert inspect.iscoroutinefunction(optional)
+    first = await decorated(direct_request([(b'idempotency-key', b'key-1')]), item)
+    second = await decorated(direct_request([(b'idempotency-key', b'key-1')]), item)
+    assert isinstance(first, Response)
+    assert json.loads(first.body) == {'name': 'direct', 'calls': 1}
+    assert isinstance(second, Response)
+    assert second.body == first.body
+    assert second.headers['X-Idempotency-Status'] == 'hit'
+    assert await optional(direct_request([]), item) is item
+
+
 @pytest.mark.parametrize('url', ['/sync-dict', '/sync-json'])
 async def test_sync_endpoint_runs_in_threadpool_and_is_replayed(client, calls, threads, url):
     first, second = await post_twice(client, url)

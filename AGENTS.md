@@ -26,14 +26,15 @@ with the same key.
 
 ## Commands
 
-Requires Poetry. Use the `Makefile` targets; `test`, `test-cov`, `lint` and `format` stop with "dev dependencies are
-not installed" until `make install` has run.
+Requires Poetry. Use the `Makefile` targets; `test`, `test-cov`, `lint`, `typecheck` and `format` stop with "dev
+dependencies are not installed" until `make install` has run.
 
 ```bash
 make install    # poetry install (runtime + dev dependencies)
 make test       # pytest tests/
 make test-cov   # pytest with a coverage report of missing lines (what CI runs)
 make lint       # ruff check src tests scripts
+make typecheck  # mypy --strict on the type checking cases in tests/typing
 make format     # ruff format src tests scripts
 make check-translations  # every README.<language>.md matches README.md (standard library only, no install needed)
 make build      # poetry build
@@ -80,7 +81,12 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
 - Don't add `lupa` (or `fakeredis[lua]`) to the dev dependencies: CI checks that it is absent, so that fakeredis
   exercises the `WATCH`/`MULTI` fallback.
-- Don't upgrade the ruff version in `pyproject.toml` or the ruff hook `rev` in `.pre-commit-config.yaml` on your own.
+- The package ships `py.typed`, so annotations of the public API are part of it: annotate every public name fully
+  (no bare `dict` or `Callable`). `tests/typing/` states what users' type checkers must infer (`assert_type`) and
+  report (`# type: ignore[<code>]`); a change to a public signature updates those cases, and `make typecheck` must
+  pass. `@idempotent` has two `@overload`s besides its implementation: keep their parameters in step with it.
+- Don't upgrade the ruff or mypy version in `pyproject.toml` or the ruff hook `rev` in `.pre-commit-config.yaml` on
+  your own.
 - `poetry.lock` is git-ignored; don't commit it.
 
 ## README translations

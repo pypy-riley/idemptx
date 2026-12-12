@@ -20,7 +20,7 @@ from fastapi.utils import is_body_allowed_for_status_code
 
 from .exceptions import IdempotencyException
 
-logger = logging.getLogger(__name__)
+logger: logging.Logger = logging.getLogger(__name__)
 
 # Version of the cache record written by `ResponseCapture`. Records without a version were written by
 # idemptx <= 0.2.x and only hold a decoded JSON body (`data`).

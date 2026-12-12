@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Annotated
+from typing import Annotated, Any
 
 
 class StorageBackend(ABC):
@@ -20,7 +20,7 @@ class StorageBackend(ABC):
     """
 
     @abstractmethod
-    def get(self, key: Annotated[str, 'The cache key to retrieve']) -> dict | None:
+    def get(self, key: Annotated[str, 'The cache key to retrieve']) -> dict[str, Any] | None:
         """
         Retrieve a cached response by key.
 
@@ -33,7 +33,7 @@ class StorageBackend(ABC):
     def set(
         self,
         key: Annotated[str, 'The cache key to store under'],
-        value: Annotated[dict, 'The response payload to cache'],
+        value: Annotated[dict[str, Any], 'The response payload to cache'],
         ttl: Annotated[float, 'Time-to-live for the cached value (in seconds)'],
     ) -> None:
         """
@@ -105,7 +105,7 @@ class StorageBackend(ABC):
     def commit_result(
         self,
         key: Annotated[str, 'The cache key to store under'],
-        value: Annotated[dict, 'The response payload to cache'],
+        value: Annotated[dict[str, Any], 'The response payload to cache'],
         ttl: Annotated[float, 'Time-to-live for the cached value (in seconds)'],
         token: Annotated[str, 'Owner token used to acquire the lock'],
     ) -> bool:
@@ -139,7 +139,7 @@ class AsyncStorageBackend(ABC):
     """
 
     @abstractmethod
-    async def get(self, key: Annotated[str, 'Cache key']) -> dict | None:
+    async def get(self, key: Annotated[str, 'Cache key']) -> dict[str, Any] | None:
         """
         Asynchronously retrieve a cached response by key.
 
@@ -149,7 +149,7 @@ class AsyncStorageBackend(ABC):
         pass
 
     @abstractmethod
-    async def set(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float) -> None:
+    async def set(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float) -> None:
         """
         Asynchronously store a response in the cache with TTL.
 
@@ -202,7 +202,9 @@ class AsyncStorageBackend(ABC):
         pass
 
     @abstractmethod
-    async def commit_result(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float, token: str) -> bool:
+    async def commit_result(
+        self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float, token: str
+    ) -> bool:
         """
         Atomically store the response for ``key`` unless it would overwrite another request's work.
 

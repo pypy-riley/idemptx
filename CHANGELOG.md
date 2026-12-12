@@ -11,12 +11,31 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ### Added
 
+- `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
+  imported without its metadata, e.g. from a source tree). It is not in `__all__`, so `from idemptx import *` does
+  not import it (#14).
 - CI tests Python 3.14 and 3.15, which the package's classifiers already listed, with the lowest and the newest
   supported redis-py and FastAPI (#12).
 - The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
   (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
   top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
   for the current `README.md`.
+
+### Changed
+
+- More precise type annotations. Nothing changes at runtime, but a type checker may report errors in your code that
+  it did not report with 0.3.0rc1 (#14):
+  - `@idempotent(...)` gives the decorated function the type it has at runtime: a coroutine function with the
+    endpoint's parameters, for a plain `def` endpoint too, that returns a `Response`. With `required=False`, its
+    result is typed `Any`, since a request without an `Idempotency-Key` gets the endpoint's own return value. Until
+    now the decorated function kept the endpoint's type. Code that calls it directly, e.g. in a test, and uses the
+    result as the endpoint's return value, or calls a decorated plain `def` endpoint without `await`, now gets an
+    error: at runtime it gets a `Response`, or a coroutine.
+  - The backend interface (`StorageBackend`, `AsyncStorageBackend`) and the bundled backends take and return the
+    cached record as `dict[str, Any]` instead of a bare `dict`.
+  - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
+    `logger` are annotated, so that `pyright --verifytypes idemptx` finds the public API fully typed (100%, from
+    59.6%).
 
 ## [0.3.0rc1] - 2026-12-12
 
