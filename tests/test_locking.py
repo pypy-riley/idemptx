@@ -261,6 +261,10 @@ async def lock_backend(request):
             client = aioredis.Redis.from_url(url)
             yield AsyncRedisBackend(client, prefix=prefix)
             await client.aclose()
+        # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
+        with redis.Redis.from_url(url) as cleanup_client:
+            for key in cleanup_client.scan_iter(match=f'{prefix}*'):
+                cleanup_client.delete(key)
 
 
 async def force_expire_lock(storage, key: str) -> None:
