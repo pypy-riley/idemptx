@@ -947,6 +947,29 @@ async def test_cleanup_finishes_even_if_cancelled_while_holding_lock():
 
 
 @pytest.mark.asyncio
+async def test_lock_cleanup_gives_up_after_its_time_limit(monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    hooked.before['release_lock'] = _block_forever  # the backend never answers the release
+    handler = Handler()
+    handler.errors[1] = HTTPException(status_code=503)
+
+    async with client_for(build_app(hooked, handler)) as client:
+        resp = await asyncio.wait_for(send(client, 'stuck-cleanup'), STEP_TIMEOUT)
+
+        assert running_heartbeats() == []
+        retry = await send(client, 'stuck-cleanup')
+
+    assert resp.status_code == 503  # the request is not held hostage by its cleanup
+    assert logged(caplog, 'did not finish within')
+    assert len(inner._locks) == 1  # never released, so it is left to expire after lock_ttl
+    assert is_in_progress(retry)
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_cancel_mid_handler_stops_heartbeat_and_releases_lock():
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
