@@ -7,6 +7,7 @@ make install    # poetry install (runtime + dev dependencies)
 make test       # pytest
 make test-cov   # pytest with a coverage report of missing lines
 make lint       # ruff check
+make typecheck  # mypy --strict on the type checking cases in tests/typing
 make format     # ruff format
 make check-translations  # check that every README translation matches README.md (see README translations)
 ```
@@ -24,6 +25,22 @@ tests in `tests/test_locking.py` start a throwaway `redis-server` if one is inst
 cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, at the start, when
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
+
+### Type checking
+
+idemptx ships `py.typed`, so its annotations are part of its public API. The files in `tests/typing/` show what a
+user's type checker must make of it: each `assert_type` states a type it must infer, and each
+`# type: ignore[<code>]` an error it must report on that line. `make typecheck` checks them with mypy `--strict`
+for Python 3.10 (configured under `[tool.mypy]` in `pyproject.toml`), and fails on an ignore that is not needed. They
+are imported by the tests as well, so they must also run. When you change a public signature, update them.
+
+pyright is not part of CI, since it needs Node.js, but the files ask it for the same strict checks. With pyright
+installed (for instance `pipx install 'pyright[nodejs]'`), run it in the Poetry environment so that it finds idemptx:
+
+```bash
+poetry run pyright tests/typing
+poetry run pyright --verifytypes idemptx --ignoreexternal   # completeness of the public API's types: keep it at 100%
+```
 
 ### Other redis-py and FastAPI versions
 
@@ -49,7 +66,7 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 
 `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and, before publishing, on releases:
 
-- **Lint**: `make lint`.
+- **Lint**: `make lint` and `make typecheck`.
 - **README translations**: `make check-translations`, on Python 3.10 (see [README translations](#readme-translations)).
 - **Test**, twelve jobs, named after what they install: a Python version (3.10 to 3.15), a redis-py version (4.5.5,
   the newest 5.x, 6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a

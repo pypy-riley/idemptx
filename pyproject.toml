@@ -42,6 +42,10 @@ pytest-cov = "^6.1.1"
 # Imported by .github/workflows/redis-canary.yml to compare redis-py versions. No caret: the major version of
 # packaging is the year, so ^ would cap it there. pytest asks for >=20 as well.
 packaging = ">=20"
+# `make typecheck`. A new mypy release can report new errors, so only its patch version moves, as with ruff.
+mypy = "~2.4"
+# assert_type in tests/typing: typing.assert_type needs Python 3.11.
+typing-extensions = ">=4.2"
 
 [tool.ruff]
 line-length = 120
@@ -52,6 +56,12 @@ format.quote-style = "single"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+
+# `make typecheck`: the public API as a user's type checker sees it, on the oldest supported Python.
+[tool.mypy]
+files = ["tests/typing"]
+python_version = "3.10"
+strict = true
 
 [build-system]
 requires = ["poetry-core>=1.0.0,<3.0.0"]

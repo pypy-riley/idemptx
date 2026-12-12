@@ -33,6 +33,8 @@ jobs:
         run: make install
       - name: Ruff
         run: make lint
+      - name: Mypy
+        run: make typecheck
 
   readme-translations:
     name: README translations

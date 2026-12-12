@@ -1,4 +1,4 @@
-.PHONY: install check-env test test-cov lint format check-translations build publish clean
+.PHONY: install check-env test test-cov lint typecheck format check-translations build publish clean
 
 install:
 	poetry install
@@ -7,7 +7,7 @@ install:
 # letting `poetry run` create an empty virtualenv) when `make install` has not been run.
 check-env:
 	@command -v poetry >/dev/null 2>&1 || { echo "error: poetry is not installed, see https://python-poetry.org/docs/#installation" >&2; exit 1; }
-	@if [ -z "$$(poetry env info --path 2>/dev/null)" ] || ! poetry run python -c 'import pytest, pytest_asyncio, pytest_cov, ruff' >/dev/null 2>&1; then \
+	@if [ -z "$$(poetry env info --path 2>/dev/null)" ] || ! poetry run python -c 'import pytest, pytest_asyncio, pytest_cov, ruff, mypy' >/dev/null 2>&1; then \
 		echo "error: dev dependencies are not installed. Run 'make install' first." >&2; \
 		exit 1; \
 	fi
@@ -20,6 +20,10 @@ test-cov: check-env
 
 lint: check-env
 	poetry run ruff check src tests scripts
+
+# mypy --strict on the type checking cases in tests/typing (configured under [tool.mypy] in pyproject.toml).
+typecheck: check-env
+	poetry run mypy
 
 format: check-env
 	poetry run ruff format src tests scripts
