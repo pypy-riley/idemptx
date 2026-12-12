@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
+<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -37,7 +37,7 @@ pip install idemptx
 
 需要 Python 3.10 及以上版本，并会安装 redis-py `>=4.5.5,<9`。支持哪些 Redis 服务器、哪些客户端配置需要注意，请参阅 [Redis 兼容性](#-redis-兼容性)。
 
-pip 只有在明确要求时才会安装预发布版本，例如候选版本 `0.3.0rc1`：要安装最新的预发布版本，请使用 `pip install --pre idemptx`，或者指定 `pip install idemptx==0.3.0rc1`。
+pip 只有在需求（requirement）中明确指定了预发布版本时才会安装它，例如 0.3.0 的候选版本：`pip install "idemptx>=0.3.0rc2"`。请不要为此使用 `pip install --pre idemptx`：`--pre` 还会让 pip 安装依赖包的预发布版本，例如 redis-py 的 beta 版。
 
 ---
 
@@ -313,7 +313,7 @@ async def create_something(request: Request):
 - **`wait_timeout=0`（默认）绝不会第二次获取同一个键**。如果租约在端点开始之前就丢失，请求会重放已存储的响应，或者返回 `409`。`wait_timeout` 只限定一个请求等待另一个请求的时间上限；它不会提前中止后端调用（参见 [Redis 兼容性](#-redis-兼容性)中的“重试和超时”）。
 - **回复丢失时，结果无法确定**。抛出异常、或者报告没有做任何修改的缓存写入或释放，并不能证明什么都没有改变：回复丢失的那条命令，可能已经存储了响应，或者释放了锁。请求结束时释放或保留锁是尽力而为，最多用时 5 秒。
 - **`key_ttl` 从最后一次成功写入开始计算**。如果 Redis 客户端重试一次回复丢失的缓存写入，而这次重试在第一次尝试所存储的响应过期之后才到达 Redis，它会再次存储响应，并保留完整的 `key_ttl`，除非届时另一个请求持有这个键或已存储响应。只要有一次重试因为客户端的重试和退避或者进程卡住，延迟超过了 `key_ttl` 的剩余时间，就会发生这种情况，因此任何 `key_ttl` 都可能出现，包括默认的 3600 秒：idemptx 不限制缓存写入的耗时。
-- **自定义后端**必须遵守 `src/idemptx/backend/base.py` 中的锁契约：以原子方式比较所有者令牌，并且在同一个令牌已持有锁时，让 `acquire_lock` 返回 `True`，且不延长锁的有效期。否则，`acquire_lock` 命令因回复丢失而被重试的请求，会因为自己的锁而得到 `409`。
+- **自定义后端**必须遵守 `idemptx.backend.base`（[源代码](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)）中的锁契约：以原子方式比较所有者令牌，并且在同一个令牌已持有锁时，让 `acquire_lock` 返回 `True`，且不延长锁的有效期。否则，`acquire_lock` 命令因回复丢失而被重试的请求，会因为自己的锁而得到 `409`。
 
 ---
 

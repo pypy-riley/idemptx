@@ -36,8 +36,9 @@ pip install idemptx
 Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
 supported Redis servers and the client settings that matter.
 
-pip installs a pre-release, such as the release candidate `0.3.0rc1`, only when asked to: `pip install --pre idemptx`
-for the newest one, or `pip install idemptx==0.3.0rc1`.
+pip installs a pre-release, such as a release candidate of 0.3.0, only when the requirement names one:
+`pip install "idemptx>=0.3.0rc2"`. Don't use `pip install --pre idemptx` for this: `--pre` also lets pip install
+pre-releases of the dependencies, such as a beta of redis-py.
 
 ---
 
@@ -473,7 +474,8 @@ transaction, or with fencing tokens checked by that system.
   a retry delayed by longer than what was left of `key_ttl`, by the client's retries and backoff or a stalled
   process, so it can happen with any `key_ttl`, the default 3600 s included: idemptx does not limit how long a cache
   write takes.
-- **Custom backends** must follow the lock contract in `src/idemptx/backend/base.py`: compare the owner token
+- **Custom backends** must follow the lock contract in `idemptx.backend.base`
+  ([source](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)): compare the owner token
   atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
   it. Otherwise a request whose `acquire_lock` command was retried after its reply was lost gets `409` for its own
   lock.

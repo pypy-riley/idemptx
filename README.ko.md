@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
+<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -37,7 +37,7 @@ pip install idemptx
 
 Python 3.10 이상이 필요하며, redis-py `>=4.5.5,<9`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
 
-pip은 명시적으로 요청한 경우에만 릴리스 후보 `0.3.0rc1`과 같은 사전 릴리스를 설치합니다. 최신 사전 릴리스는 `pip install --pre idemptx`로, 특정 버전은 `pip install idemptx==0.3.0rc1`로 설치합니다.
+pip은 요구 사항(requirement)에 사전 릴리스를 지정한 경우에만 0.3.0의 릴리스 후보와 같은 사전 릴리스를 설치합니다. 예: `pip install "idemptx>=0.3.0rc2"`. 이를 위해 `pip install --pre idemptx`를 사용하지 마십시오. `--pre`를 쓰면 pip이 redis-py의 베타 버전 같은 의존성 패키지의 사전 릴리스도 설치할 수 있게 됩니다.
 
 ---
 
@@ -313,7 +313,7 @@ async def create_something(request: Request):
 - **`wait_timeout=0`(기본값)은 키를 두 번 획득하지 않습니다.** 엔드포인트가 시작되기 전에 리스를 잃으면, 요청은 저장된 응답을 재생하거나 `409`로 응답합니다. `wait_timeout`은 한 요청이 다른 요청을 기다리는 시간의 상한일 뿐, 백엔드 호출을 중간에 끊지 않습니다([Redis 호환성](#-redis-호환성)의 ‘재시도와 타임아웃’ 참고).
 - **회신이 유실되면 결과를 알 수 없습니다.** 예외를 발생시키거나 아무것도 바꾸지 않았다고 보고한 캐시 쓰기나 해제도, 아무것도 바뀌지 않았다는 증거가 되지 않습니다. 회신이 유실된 명령이 응답을 저장했거나 락을 해제했을 수 있습니다. 요청이 끝날 때 락을 해제하거나 유지하는 것은 최선의 노력(best effort)이며 최대 5초가 걸립니다.
 - **`key_ttl`은 마지막으로 성공한 쓰기부터 계산됩니다.** Redis 클라이언트가 회신이 유실된 캐시 쓰기를 재시도하고, 그 재시도가 첫 번째 시도가 저장한 응답이 만료된 뒤에 Redis에 도달하면, 그때 다른 요청이 키를 보유하고 있거나 응답을 저장한 경우가 아닌 한, 응답을 다시 저장하여 `key_ttl` 전체 기간 동안 유지합니다. 클라이언트의 재시도와 백오프, 또는 멈춘 프로세스 때문에 `key_ttl`의 남은 시간보다 오래 지연된 재시도가 한 번만 있어도 이런 일이 일어나므로, 기본값 3600초를 포함해 어떤 `key_ttl`에서도 일어날 수 있습니다. idemptx는 캐시 쓰기에 걸리는 시간을 제한하지 않습니다.
-- **사용자 정의 백엔드**는 `src/idemptx/backend/base.py`의 락 계약을 따라야 합니다. 즉 소유자 토큰을 원자적으로 비교해야 하고, 같은 토큰이 이미 락을 보유하고 있으면 `acquire_lock`이 락을 연장하지 않고 `True`를 반환해야 합니다. 그렇지 않으면 회신이 유실되어 `acquire_lock` 명령이 재시도된 요청이 자기 자신의 락 때문에 `409`를 받게 됩니다.
+- **사용자 정의 백엔드**는 `idemptx.backend.base`([소스 코드](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py))의 락 계약을 따라야 합니다. 즉 소유자 토큰을 원자적으로 비교해야 하고, 같은 토큰이 이미 락을 보유하고 있으면 `acquire_lock`이 락을 연장하지 않고 `True`를 반환해야 합니다. 그렇지 않으면 회신이 유실되어 `acquire_lock` 명령이 재시도된 요청이 자기 자신의 락 때문에 `409`를 받게 됩니다.
 
 ---
 

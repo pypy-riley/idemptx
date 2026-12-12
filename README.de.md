@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
+<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -37,7 +37,7 @@ pip install idemptx
 
 Erfordert Python 3.10 oder neuer und installiert redis-py `>=4.5.5,<9`. Welche Redis-Server unterstützt werden und auf welche Client-Einstellungen es ankommt, steht unter [Redis-Kompatibilität](#-redis-kompatibilität).
 
-pip installiert eine Vorabversion wie den Release Candidate `0.3.0rc1` nur auf ausdrücklichen Wunsch: `pip install --pre idemptx` für die neueste oder `pip install idemptx==0.3.0rc1`.
+pip installiert eine Vorabversion, etwa einen Release Candidate von 0.3.0, nur dann, wenn die Anforderung eine nennt: `pip install "idemptx>=0.3.0rc2"`. Verwenden Sie dafür nicht `pip install --pre idemptx`: `--pre` erlaubt pip auch, Vorabversionen der Abhängigkeiten zu installieren, etwa eine Beta von redis-py.
 
 ---
 
@@ -313,7 +313,7 @@ Der Lock ist eine Lease: Er lebt `lock_ttl` lang, sofern der Request, der ihn h�
 - **`wait_timeout=0` (der Standard) beansprucht einen Schlüssel nie ein zweites Mal.** Geht die Lease vor dem Start des Endpoints verloren, liefert der Request eine gespeicherte Response aus oder antwortet mit `409`. `wait_timeout` begrenzt nur, wie lange ein Request auf einen anderen wartet; es bricht keinen Backend-Aufruf ab (siehe *Retries und Timeouts* unter [Redis-Kompatibilität](#-redis-kompatibilität)).
 - **Eine verlorene Antwort lässt das Ergebnis offen.** Ein Cache-Schreibvorgang oder eine Freigabe, die eine Exception auslöst oder meldet, nichts geändert zu haben, beweist nicht, dass nichts geändert wurde: Die Response kann gespeichert oder der Lock freigegeben worden sein, durch den Befehl, dessen Antwort verloren ging. Das Freigeben oder Halten des Locks am Ende eines Requests geschieht nach bestem Bemühen (Best Effort) und dauert höchstens 5 Sekunden.
 - **`key_ttl` zählt ab dem letzten erfolgreichen Schreibvorgang.** Wiederholt ein Redis-Client einen Cache-Schreibvorgang, dessen Antwort verloren ging, und erreicht diese Wiederholung Redis erst, nachdem die vom ersten Versuch gespeicherte Response abgelaufen ist, speichert sie die Response erneut für ein volles `key_ttl`, sofern bis dahin nicht ein anderer Request den Schlüssel hält oder eine Response gespeichert hat. Dafür genügt eine Wiederholung, die durch die Retries und das Backoff des Clients oder durch einen hängenden Prozess um mehr als die verbleibende Zeit von `key_ttl` verzögert wird; es kann also mit jedem `key_ttl` passieren, auch mit dem Standard von 3600 s: idemptx begrenzt nicht, wie lange ein Cache-Schreibvorgang dauert.
-- **Eigene Backends** müssen den Lock-Vertrag in `src/idemptx/backend/base.py` einhalten: das Token des Besitzers atomar vergleichen und `acquire_lock` `True` zurückgeben lassen, ohne den Lock zu verlängern, wenn dasselbe Token ihn bereits hält. Andernfalls erhält ein Request, dessen `acquire_lock`-Befehl nach dem Verlust seiner Antwort wiederholt wurde, `409` für seinen eigenen Lock.
+- **Eigene Backends** müssen den Lock-Vertrag in `idemptx.backend.base` ([Quellcode](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)) einhalten: das Token des Besitzers atomar vergleichen und `acquire_lock` `True` zurückgeben lassen, ohne den Lock zu verlängern, wenn dasselbe Token ihn bereits hält. Andernfalls erhält ein Request, dessen `acquire_lock`-Befehl nach dem Verlust seiner Antwort wiederholt wurde, `409` für seinen eigenen Lock.
 
 ---
 

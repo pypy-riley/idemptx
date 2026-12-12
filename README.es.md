@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
+<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -37,7 +37,7 @@ pip install idemptx
 
 Requiere Python 3.10 o posterior e instala redis-py `>=4.5.5,<9`. Consulte [Compatibilidad con Redis](#-compatibilidad-con-redis) para ver los servidores Redis compatibles y la configuración del cliente que importa.
 
-pip solo instala una versión preliminar, como la versión candidata `0.3.0rc1`, cuando se le pide expresamente: `pip install --pre idemptx` para la más reciente, o `pip install idemptx==0.3.0rc1`.
+pip solo instala una versión preliminar, como una versión candidata de 0.3.0, cuando el requisito la nombra: `pip install "idemptx>=0.3.0rc2"`. No use `pip install --pre idemptx` para esto: `--pre` también permite que pip instale versiones preliminares de las dependencias, como una beta de redis-py.
 
 ---
 
@@ -313,7 +313,7 @@ El bloqueo es una concesión temporal: dura `lock_ttl` a menos que la solicitud 
 - **`wait_timeout=0` (el valor por defecto) nunca reclama una clave por segunda vez.** Si la concesión se pierde antes de que empiece el endpoint, la solicitud reproduce una respuesta almacenada o responde `409`. `wait_timeout` solo limita cuánto tiempo espera una solicitud a otra; no interrumpe una llamada al backend (véase *Los reintentos y los tiempos de espera* en [Compatibilidad con Redis](#-compatibilidad-con-redis)).
 - **Una respuesta perdida de Redis deja el resultado sin determinar.** Una escritura en caché o una liberación que lanza una excepción, o que informa de que no cambió nada, no prueba que no se haya cambiado nada: la respuesta puede haberse almacenado, o el bloqueo haberse liberado, por el comando cuya respuesta se perdió. Liberar o mantener el bloqueo cuando termina una solicitud se hace en la medida de lo posible (best effort) y lleva como máximo 5 segundos.
 - **`key_ttl` cuenta desde la última escritura correcta.** Si un cliente de Redis reintenta una escritura en caché cuya respuesta se perdió, y el reintento llega a Redis después de que haya expirado la respuesta que almacenó el primer intento, vuelve a almacenar la respuesta durante un `key_ttl` completo, a menos que para entonces otra solicitud tenga la clave o haya almacenado una respuesta. Basta con un reintento retrasado más allá de lo que quedaba de `key_ttl`, por los reintentos y el backoff del cliente o por un proceso atascado, así que puede ocurrir con cualquier `key_ttl`, incluido el valor por defecto de 3600 s: idemptx no limita cuánto tarda una escritura en caché.
-- **Los backends personalizados** deben seguir el contrato del bloqueo de `src/idemptx/backend/base.py`: comparar el token del propietario de forma atómica, y hacer que `acquire_lock` devuelva `True`, sin prolongar el bloqueo, cuando el mismo token ya lo tiene. De lo contrario, una solicitud cuyo comando `acquire_lock` se reintentó tras perderse su respuesta recibe `409` por su propio bloqueo.
+- **Los backends personalizados** deben seguir el contrato del bloqueo de `idemptx.backend.base` ([código fuente](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)): comparar el token del propietario de forma atómica, y hacer que `acquire_lock` devuelva `True`, sin prolongar el bloqueo, cuando el mismo token ya lo tiene. De lo contrario, una solicitud cuyo comando `acquire_lock` se reintentó tras perderse su respuesta recibe `409` por su propio bloqueo.
 
 ---
 

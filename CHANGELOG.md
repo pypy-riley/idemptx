@@ -56,11 +56,19 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   to 12 times what it was (it is about cached responses per second × memory per response × `key_ttl`). To keep the
   old default, pass `key_ttl=300`.
 
+### Fixed
+
+- Documentation: the README and the notes of 0.3.0rc1 referred to the backend interface as
+  `src/idemptx/backend/base.py`, a path that only the source tree has; they now name the module
+  `idemptx.backend.base` and link to its source. They also suggested `pip install --pre idemptx`, which lets pip
+  install pre-releases of the dependencies too (a beta of redis-py, for instance); the README now asks for the
+  release candidate by version.
+
 ## [0.3.0rc1] - 2026-12-12
 
 First release candidate of 0.3.0. It changes how responses are cached and how the lock works, and it does not read
 the data that 0.2.x stored: read [Upgrading from 0.2.x](#upgrading-from-02x) before you deploy it. pip installs a
-release candidate only when asked to: `pip install --pre idemptx` or `pip install idemptx==0.3.0rc1`.
+release candidate only when asked to: `pip install idemptx==0.3.0rc1`.
 
 ### Upgrading from 0.2.x
 
@@ -70,8 +78,9 @@ one, and how to switch a running deployment.
 #### 1. Changes your code may need
 
 - **Custom storage backends.** A subclass of `StorageBackend` or `AsyncStorageBackend` must implement the new
-  interface; `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend` already do. `src/idemptx/backend/base.py` is
-  the reference. idemptx passes `ttl` and `token` as keyword arguments.
+  interface; `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend` already do. The module `idemptx.backend.base`
+  ([source](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)) is the reference. idemptx
+  passes `ttl` and `token` as keyword arguments.
   - Locks have owners. `acquire_lock(key, ttl, token)` stores the caller's token with the lock and returns whether
     `token` holds it. `release_lock(key, token)` deletes the lock only while `token` holds it (an atomic
     compare-and-delete) and returns whether it did.
