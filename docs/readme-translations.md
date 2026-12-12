@@ -39,7 +39,7 @@ translate it, and keep the glossaries of all languages to the same list of terms
 
 Kept in English in every language: names of products and protocols (Redis, redis-py, FastAPI, Pydantic, uvicorn,
 hiredis, Lua, ACL, RESP2, RESP3, TLS, Redis Cluster, Redis Sentinel, JSON, OpenAPI, CVE, IETF), `dict` and `list`
-as Python types, cookie, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated, with
+as Python types, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated, with
 the English term in parentheses. A language may keep more terms in English, as its section says.
 
 ### 繁體中文 (`README.zh-TW.md`)
@@ -109,6 +109,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | 盡力而為 |
 | stall, stalled | 停滯 |
 | OpenAPI schema | OpenAPI schema |
+| cookie | cookie |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -177,6 +178,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | 尽力而为 |
 | stall, stalled | 卡住 |
 | OpenAPI schema | OpenAPI schema |
+| cookie | cookie |
 
 ### Español (`README.es.md`)
 
@@ -246,6 +248,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | en la medida de lo posible (best effort) |
 | stall, stalled | atascarse, atascado |
 | OpenAPI schema | esquema de OpenAPI |
+| cookie | cookie |
 
 ### 日本語 (`README.ja.md`)
 
@@ -318,3 +321,77 @@ the English term in parentheses. A language may keep more terms in English, as i
 | stall, stalled | 停止する、停止した |
 | OpenAPI schema | OpenAPI スキーマ |
 | parameter (of a function) | 引数 |
+| cookie | Cookie |
+
+### 한국어 (`README.ko.md`)
+
+- 합니다체 in sentences, and -십시오 for instructions (참고하십시오); list items that are noun phrases in `README.md`
+  (the features) stay noun phrases.
+- Loanwords as Korean developers write them (캐시, 락, 엔드포인트, 데코레이터, 핸들러, 백엔드). *retry* is always 재시도,
+  never 리트라이.
+- Half-width punctuation, as Korean normally uses. A parenthesis follows the word before it without a space
+  (`검증(메서드 …)`, also in headings).
+- Particles attach directly to inline code and follow the pronunciation of its last word (`key_ttl`은, `True`를,
+  `RequestInProgressException`(409)으로). Where that is unclear, add a noun (`install_exception_handlers(app)` 함수는).
+- Section names are quoted with ‘ ’ (아래 ‘스토리지 장애’).
+- *response* (HTTP) is 응답 and *reply* (Redis) is 회신, so that the two stay apart.
+
+| English | 한국어 |
+|---|---|
+| idempotency / idempotency key | 멱등성 / 멱등성 키 |
+| decorator | 데코레이터 |
+| endpoint | 엔드포인트 |
+| request / response | 요청 / 응답 |
+| header | 헤더 |
+| body | 본문 |
+| status code | 상태 코드 |
+| query parameters | 쿼리 매개변수 |
+| request signature | 요청 시그니처 |
+| hash | 해시 |
+| cache, cached | 캐시, 캐시된 |
+| replay | 재생 |
+| retry | 재시도 |
+| (storage) backend | (스토리지) 백엔드 |
+| lock | 락 |
+| lease | 리스 |
+| owner token | 소유자 토큰 |
+| take / hold / release a lock | 락을 획득 / 보유 / 해제하다 |
+| refresh a lock | 갱신하다 |
+| take over a key | 넘겨받다 |
+| expire | 만료되다 |
+| exception / raise | 예외 / 발생시키다 |
+| exception handler | 핸들러 |
+| default | 기본값 |
+| timeout | 타임아웃 |
+| worker thread / threadpool | 워커 스레드 / 스레드 풀 |
+| event loop | 이벤트 루프 |
+| process | 프로세스 |
+| concurrency | 동시성 |
+| connection / connection pool | 연결 / 연결 풀 |
+| server / client | 서버 / 클라이언트 |
+| user / tenant | 사용자 / 테넌트 |
+| credentials | 자격 증명 |
+| command (Redis) | 명령 |
+| reply (Redis) | 회신 |
+| Lua scripting / script | Lua 스크립트 |
+| transaction | 트랜잭션 |
+| fallback | 폴백 |
+| permission | 권한 |
+| prefix | 접두사 |
+| slot / hash tag | 슬롯(slot) / 해시 태그(hash tag) |
+| persistence / failover / replica / eviction | 영속성 / 페일오버 / 레플리카 / 축출 |
+| side effect | 부수 효과 |
+| exactly once | 정확히 한 번 |
+| streaming / file response | 스트리밍 응답 / 파일 응답 |
+| sync / async | 동기 / 비동기 |
+| in-memory | 인메모리 |
+| dependency (FastAPI) | 의존성 |
+| pre-release / release candidate | 사전 릴리스 / 릴리스 후보 |
+| changelog | 변경 내역 |
+| compatibility | 호환성 |
+| log (an error) | 로그에 기록하다 |
+| best effort | 최선의 노력(best effort) |
+| stall, stalled | 멈추다, 멈춘 |
+| OpenAPI schema | OpenAPI 스키마 |
+| parameter (of a function) | 매개변수 |
+| cookie | 쿠키 |
