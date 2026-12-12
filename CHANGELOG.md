@@ -13,6 +13,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 - CI tests Python 3.14 and 3.15, which the package's classifiers already listed, with the lowest and the newest
   supported redis-py and FastAPI (#12).
+- The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
+  (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
+  top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
+  for the current `README.md`.
 
 ## [0.3.0rc1] - 2026-12-12
 

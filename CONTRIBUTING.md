@@ -8,6 +8,7 @@ make test       # pytest
 make test-cov   # pytest with a coverage report of missing lines
 make lint       # ruff check
 make format     # ruff format
+make check-translations  # check that every README translation matches README.md (see README translations)
 ```
 
 Tests use an in-memory backend and fakeredis. To also run every backend test against a real Redis server, point
@@ -49,6 +50,7 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and, before publishing, on releases:
 
 - **Lint**: `make lint`.
+- **README translations**: `make check-translations`, on Python 3.10 (see [README translations](#readme-translations)).
 - **Test**, twelve jobs, named after what they install: a Python version (3.10 to 3.15), a redis-py version (4.5.5,
   the newest 5.x, 6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a
   FastAPI version (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
@@ -87,6 +89,63 @@ For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
    - update README.md: the range under Installation and Redis Compatibility, and the notes there on what changed
      (defaults for retries, timeouts, connections and protocol).
 3. Release it, with the change in `CHANGELOG.md`.
+
+## README translations
+
+`README.md` is the authoritative README, and the only one PyPI shows. Its translations sit next to it as
+`README.<language>.md`, e.g. `README.zh-TW.md`, and the language links at the top of every README list them all.
+Where a translation and `README.md` disagree, `README.md` is right, and each translation says so at its top.
+[docs/readme-translations.md](docs/readme-translations.md) has the rules for translating it, and the style and
+glossary of each language.
+
+### Keeping translations up to date
+
+The first line of each translation records which `README.md` it was translated from:
+
+```text
+<!-- source: README.md sha256:<hash> -->
+```
+
+`<hash>` is the SHA-256 of `README.md`, as 64 lowercase hexadecimal digits, computed over the bytes of the whole file
+after replacing every CRLF line ending with LF, and nothing else: no other whitespace, Unicode or Markdown
+normalization. On a checkout with LF line endings, it is what `sha256sum README.md` (`shasum -a 256 README.md` on
+macOS) prints. `make check-translations` runs `scripts/check_readme_translations.py`, which needs only Python's
+standard library: it fails if a `README.*.md` does not start with that line, or names another hash than the current
+`README.md`'s. The README translations job of CI runs it, and picks up a new `README.<language>.md` without any change
+to the workflow.
+
+So a pull request that changes `README.md` also updates every translation, in the same pull request:
+
+1. Change `README.md`.
+2. In each `README.<language>.md`, translate what changed, following
+   [docs/readme-translations.md](docs/readme-translations.md). To see what changed in `README.md` since a translation
+   was last updated:
+
+   ```bash
+   git diff "$(git log -1 --format=%H -- README.zh-TW.md)" -- README.md
+   ```
+
+3. Then replace the hash in the first line of each translation you updated with the one that
+   `python3 scripts/check_readme_translations.py --print-hash` prints.
+4. Run `make check-translations`.
+
+The script never changes a file, and has no option to rewrite the hashes: a hash records that the translation covers
+that version of `README.md`, so update it only together with the translation. If you cannot write one of the
+languages, say so in the pull request: CI fails until every translation is updated.
+
+### Adding a language
+
+1. Name the file `README.<language>.md`, with a [BCP 47](https://www.rfc-editor.org/info/bcp47) language tag such
+   as `fr` or `pt-BR`.
+2. Add a section for the language to [docs/readme-translations.md](docs/readme-translations.md): its style
+   conventions and a glossary of the terms in the table there, and translate `README.md` following them.
+3. Add the language to the language links at the top of `README.md` and of every translation, in the same order
+   everywhere. In `README.md`, link to `https://github.com/pypy-riley/idemptx/blob/main/README.<language>.md`: PyPI
+   shows `README.md` too, and a relative link breaks there. The translations link to each other with relative
+   links.
+4. Since `README.md` changed, update the hash in every translation, the new one included, and run
+   `make check-translations`.
+5. Add an entry under `## [Unreleased]` in `CHANGELOG.md`.
 
 ## Branches, commits and pull requests
 

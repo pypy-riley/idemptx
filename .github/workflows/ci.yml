@@ -34,6 +34,20 @@ jobs:
       - name: Ruff
         run: make lint
 
+  readme-translations:
+    name: README translations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The oldest Python idemptx supports; the check needs only the standard library.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      # Every README.<language>.md must name the hash of the current README.md in its first line: a change to
+      # README.md needs the same change in each translation (see "README translations" in CONTRIBUTING.md).
+      - name: Check that each translation matches README.md
+        run: make check-translations
+
   test:
     name: >-
       Test (Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},

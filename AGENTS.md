@@ -33,8 +33,9 @@ not installed" until `make install` has run.
 make install    # poetry install (runtime + dev dependencies)
 make test       # pytest tests/
 make test-cov   # pytest with a coverage report of missing lines (what CI runs)
-make lint       # ruff check src tests
-make format     # ruff format src tests
+make lint       # ruff check src tests scripts
+make format     # ruff format src tests scripts
+make check-translations  # every README.<language>.md matches README.md (standard library only, no install needed)
 make build      # poetry build
 ```
 
@@ -73,7 +74,7 @@ wait-for-result logic, or a backend must come with tests that prove it under con
 - Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.10.
   Run `make format` and `make lint` before committing.
 - Code must run on Python 3.10 (CI tests 3.10–3.15): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
-  `asyncio.TaskGroup` in `src/` or `tests/`.
+  `asyncio.TaskGroup` in `src/`, `tests/` or `scripts/`.
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
@@ -81,6 +82,21 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   exercises the `WATCH`/`MULTI` fallback.
 - Don't upgrade the ruff version in `pyproject.toml` or the ruff hook `rev` in `.pre-commit-config.yaml` on your own.
 - `poetry.lock` is git-ignored; don't commit it.
+
+## README translations
+
+`README.md` is the authoritative README (PyPI shows it). Its translations are the `README.<language>.md` files next
+to it; "README translations" in CONTRIBUTING.md describes the process and
+[docs/readme-translations.md](docs/readme-translations.md) the rules and per-language glossaries.
+
+- A pull request that changes `README.md` must, in the same pull request, translate the changed parts into every
+  `README.<language>.md` and then set the hash in each one's first line
+  (`<!-- source: README.md sha256:<hash> -->`) to the one `python3 scripts/check_readme_translations.py --print-hash`
+  prints. `make check-translations`, which CI runs, fails until every translation names the current hash.
+- Never update a hash without translating the change: the hash records that the translation covers that version of
+  `README.md`. Don't add a way to rewrite the hashes automatically.
+- Translate each language from `README.md`, not from another translation, and keep code blocks and inline code
+  exactly as in `README.md`.
 
 ## Branches, commits and pull requests
 

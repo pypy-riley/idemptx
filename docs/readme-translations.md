@@ -1,0 +1,474 @@
+# Translating the README
+
+How to translate `README.md` into a `README.<language>.md`, and the style and glossary of each language. How the
+translations are kept in sync with `README.md` (the hash in their first line, the CI check) and how to add a language
+is in [CONTRIBUTING.md](../CONTRIBUTING.md#readme-translations).
+
+## Rules for every language
+
+- Translate from `README.md`, and translate each language on its own: don't derive one translation from another,
+  e.g. Simplified Chinese from Traditional Chinese with a character converter. Their terms differ.
+- Translate the prose only. Keep code blocks exactly as they are, comments included, so that what readers copy is the
+  same in every language. Keep inline code as it is: option and parameter names, exceptions and classes, headers,
+  commands, values and version ranges. Badges and the license line stay as they are.
+- Keep the structure of `README.md`: the same headings with the same emoji, and the same lists, tables and code
+  blocks, in the same order.
+- Translate sentence by sentence and leave nothing out, least of all where correctness depends on it: the error
+  response table, *Storage failures*, *Redis Compatibility* (*ACL permissions* included), *Limitations* (the upgrade
+  from 0.2.x included) and *Known limitations of the lock*. Keep every condition, number and warning, and don't soften
+  what `README.md` says, such as that the lock does not make side effects happen exactly once, or that 0.2.x and 0.3.0
+  must not serve the same requests at the same time.
+- Use the terms of the language's glossary below, the same way throughout. The first time a term appears, its English
+  name may follow in parentheses, e.g. 冪等鍵（idempotency key）.
+- Translate headings. A link to a heading of the same README points to the anchor that GitHub makes from the translated
+  heading: GitHub lowercases it, removes punctuation and emoji and turns each space into a hyphen, and keeps letters
+  with accents or umlauts, Chinese characters, kana and Hangul, so `## 🧩 Redis 相容性` gets `#-redis-相容性`. Check
+  every such link in GitHub's rendering of the file. Links to `CHANGELOG.md` keep pointing to the English changelog.
+- Where `README.md` names another section in italics (*Storage failures*), name the translated heading or label. In
+  Chinese, Japanese and Korean, put it in the quotation marks of the language instead of italics.
+- Write each paragraph and each list item on a single line: in Chinese and Japanese, a line break inside a paragraph
+  shows as a space.
+- Start the file with the hash line, then the language links (the file's own language in bold, without a link), then
+  a note, in the language, that the file is a translation of `README.md` and that `README.md` prevails where they
+  differ, with a link to it.
+
+## Languages
+
+Each section gives the style conventions of a language and its glossary. Add a term to the glossary when you first
+translate it, and keep the glossaries of all languages to the same list of terms where you can.
+
+Kept in English in every language: names of products and protocols (Redis, redis-py, FastAPI, Pydantic, uvicorn,
+hiredis, Lua, ACL, RESP2, RESP3, TLS, Redis Cluster, Redis Sentinel, JSON, OpenAPI, CVE, IETF), `dict` and `list`
+as Python types, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated, with
+the English term in parentheses. A language may keep more terms in English, as its section says.
+
+### 繁體中文 (`README.zh-TW.md`)
+
+- Taiwanese usage, as in the glossary below; never Mainland terms or simplified characters.
+- Full-width punctuation: ，。、；：（）「」. Section names are quoted with 「」 (下方「儲存失敗」).
+- A half-width space between Chinese and Latin letters, digits or inline code (``預設 `300` ``), but none next to
+  full-width punctuation.
+- The reader is 你.
+- Bold labels end before the full-width punctuation that follows them (`**鎖與並行**：`, `**…執行**。`): GitHub does
+  not render `**…。**` as bold when a Chinese character follows it.
+
+| English | 繁體中文 |
+|---|---|
+| idempotency / idempotency key | 冪等性／冪等鍵 |
+| decorator | 裝飾器 |
+| endpoint | 端點 |
+| request / response | 請求／回應 |
+| header | 標頭 |
+| body | 主體 |
+| status code | 狀態碼 |
+| query parameters | 查詢參數 |
+| request signature | 請求簽章 |
+| hash | 雜湊 |
+| cache, cached | 快取 |
+| replay | 重播 |
+| retry | 重試 |
+| (storage) backend | （儲存）後端 |
+| lock | 鎖 |
+| lease | 租約 |
+| owner token | 擁有者權杖 |
+| take / hold / release a lock | 取得／持有／釋放鎖 |
+| refresh a lock | 續期 |
+| take over a key | 接手 |
+| expire | 過期 |
+| exception / raise | 例外／拋出 |
+| exception handler | 處理器 |
+| default | 預設 |
+| timeout | 逾時 |
+| worker thread / threadpool | 工作執行緒／執行緒池 |
+| event loop | 事件迴圈 |
+| process | 行程 |
+| concurrency | 並行 |
+| connection / connection pool | 連線／連線池 |
+| server / client | 伺服器／用戶端 |
+| user / tenant | 使用者／租戶 |
+| credentials | 憑證 |
+| command (Redis) | 指令 |
+| reply (Redis) | 回覆 |
+| Lua scripting / script | Lua 腳本 |
+| transaction | 交易 |
+| fallback | 備援方案 |
+| permission | 權限 |
+| prefix | 前綴 |
+| slot / hash tag | 雜湊槽（slot）／雜湊標籤（hash tag） |
+| persistence / failover / replica / eviction | 持久化／容錯移轉／副本／逐出 |
+| side effect | 副作用 |
+| exactly once | 恰好只發生一次 |
+| streaming / file response | 串流回應／檔案回應 |
+| sync / async | 同步／非同步 |
+| in-memory | 記憶體 |
+| dependency (FastAPI) | 相依項目 |
+| pre-release / release candidate | 預發行版本／候選版本 |
+| changelog | 變更記錄 |
+| compatibility | 相容性 |
+| log (an error) | 記錄到日誌 |
+| best effort | 盡力而為 |
+| stall, stalled | 停滯 |
+| OpenAPI schema | OpenAPI schema |
+| parameter (of a function) | 參數 |
+| cookie | cookie |
+
+### 简体中文 (`README.zh-CN.md`)
+
+- Mainland Chinese usage, as in the glossary below; translated from `README.md` itself, not converted from the
+  Traditional Chinese translation. No traditional characters.
+- Full-width punctuation: ，。、；：（）“”. Section names are quoted with “” (下文“存储失败”).
+- A half-width space between Chinese and Latin letters, digits or inline code, but none next to full-width
+  punctuation, as in Traditional Chinese.
+- The reader is 你.
+- Bold labels end before the full-width punctuation that follows them, as in Traditional Chinese.
+
+| English | 简体中文 |
+|---|---|
+| idempotency / idempotency key | 幂等性／幂等键 |
+| decorator | 装饰器 |
+| endpoint | 端点 |
+| request / response | 请求／响应 |
+| header | 请求头、响应头 |
+| body | 请求体、响应体 |
+| status code | 状态码 |
+| query parameters | 查询参数 |
+| request signature | 请求签名 |
+| hash | 哈希 |
+| cache, cached | 缓存 |
+| replay | 重放 |
+| retry | 重试 |
+| (storage) backend | （存储）后端 |
+| lock | 锁 |
+| lease | 租约 |
+| owner token | 所有者令牌 |
+| take / hold / release a lock | 获取／持有／释放锁 |
+| refresh a lock | 续期 |
+| take over a key | 接管 |
+| expire | 过期 |
+| exception / raise | 异常／抛出 |
+| exception handler | 处理器 |
+| default | 默认 |
+| timeout | 超时 |
+| worker thread / threadpool | 工作线程／线程池 |
+| event loop | 事件循环 |
+| process | 进程 |
+| concurrency | 并发 |
+| connection / connection pool | 连接／连接池 |
+| server / client | 服务器／客户端 |
+| user / tenant | 用户／租户 |
+| credentials | 凭据 |
+| command (Redis) | 命令 |
+| reply (Redis) | 回复 |
+| Lua scripting / script | Lua 脚本 |
+| transaction | 事务 |
+| fallback | 回退方案 |
+| permission | 权限 |
+| prefix | 前缀 |
+| slot / hash tag | 哈希槽（slot）／哈希标签（hash tag） |
+| persistence / failover / replica / eviction | 持久化／故障转移／副本／淘汰 |
+| side effect | 副作用 |
+| exactly once | 恰好只发生一次 |
+| streaming / file response | 流式响应／文件响应 |
+| sync / async | 同步／异步 |
+| in-memory | 内存 |
+| dependency (FastAPI) | 依赖项 |
+| pre-release / release candidate | 预发布版本／候选版本 |
+| changelog | 更新日志 |
+| compatibility | 兼容性 |
+| log (an error) | 记录到日志 |
+| best effort | 尽力而为 |
+| stall, stalled | 卡住 |
+| OpenAPI schema | OpenAPI schema |
+| parameter (of a function) | 参数 |
+| cookie | cookie |
+
+### Español (`README.es.md`)
+
+- Neutral international Spanish: no regional forms (no *vosotros*, no *voseo*) and words understood in Spain and in
+  Latin America alike (*solicitud* rather than *petición*, *el precio* rather than *el coste* or *el costo*).
+- Formal register: the reader is *usted* (*Consulte*, *su endpoint*); otherwise impersonal *se*.
+- Terms that Spanish-speaking developers use in English stay in English: endpoint, backend, hash, token, pool,
+  streaming, parser, proxy, backoff, script. *lease*, *slot*, *hash tag* and *best effort* follow their translation
+  in parentheses the first time.
+- Section names in italics, as in `README.md` (*Fallos del almacenamiento*).
+- Numbers keep the decimal point, as in code (`0.1 s`); *e.g.* is *p. ej.*
+
+| English | Español |
+|---|---|
+| idempotency / idempotency key | idempotencia / clave de idempotencia |
+| decorator | decorador |
+| endpoint | endpoint |
+| request / response | solicitud / respuesta |
+| header | encabezado |
+| body | cuerpo |
+| status code | código de estado |
+| query parameters | parámetros de consulta |
+| request signature | firma de la solicitud |
+| hash | hash |
+| cache, cached | caché (*la caché*), almacenar en caché, en caché |
+| replay | reproducir |
+| retry | reintento, reintentar |
+| (storage) backend | backend (de almacenamiento) |
+| lock | bloqueo |
+| lease | concesión temporal (lease) |
+| owner token | token del propietario |
+| take / hold / release a lock | adquirir / tener / liberar un bloqueo |
+| refresh a lock | renovar |
+| take over a key | hacerse cargo de la clave |
+| expire | expirar |
+| exception / raise | excepción / lanzar |
+| exception handler | manejador |
+| default | por defecto, valor por defecto |
+| timeout | tiempo de espera |
+| worker thread / threadpool | hilo de trabajo / pool de hilos |
+| event loop | bucle de eventos |
+| process | proceso |
+| concurrency | concurrencia |
+| connection / connection pool | conexión / pool de conexiones |
+| server / client | servidor / cliente |
+| user / tenant | usuario / inquilino |
+| credentials | credenciales |
+| command (Redis) | comando |
+| reply (Redis) | respuesta (de Redis) |
+| Lua scripting / script | scripts de Lua / script de Lua |
+| transaction | transacción |
+| fallback | mecanismo alternativo |
+| permission | permiso |
+| prefix | prefijo |
+| slot / hash tag | ranura (slot) / etiqueta hash (hash tag) |
+| persistence / failover / replica / eviction | persistencia / conmutación por error / réplica / desalojo |
+| side effect | efecto secundario |
+| exactly once | exactamente una vez |
+| streaming / file response | respuesta en streaming / respuesta de archivo |
+| sync / async | síncrono / asíncrono |
+| in-memory | en memoria |
+| dependency (FastAPI) | dependencia |
+| pre-release / release candidate | versión preliminar / versión candidata |
+| changelog | registro de cambios |
+| compatibility | compatibilidad |
+| log (an error) | registrar |
+| best effort | en la medida de lo posible (best effort) |
+| stall, stalled | atascarse, atascado |
+| OpenAPI schema | esquema de OpenAPI |
+| parameter (of a function) | parámetro |
+| cookie | cookie |
+
+### 日本語 (`README.ja.md`)
+
+- Polite form (です・ます調) in sentences; list items that are noun phrases in `README.md` (the features) may end
+  without it.
+- Loanwords as Japanese developers write them, with the long-vowel mark (キャッシュ, ロック, リトライ, エンドポイント,
+  サーバー, ユーザー, ヘッダー, ハンドラー, デコレーター, パラメーター); Python's own terms as in the Japanese Python
+  documentation (例外を送出する, キーワード専用引数, 型注釈).
+- Full-width punctuation: 、。（）「」：. Section names are quoted with 「」 (下記「ストレージ障害」).
+- A half-width space between Japanese and Latin letters, digits or inline code, but none next to full-width
+  punctuation.
+- Bold labels end before the full-width punctuation that follows them, as in Chinese.
+- *response* (HTTP) is レスポンス and *reply* (Redis) is 応答, so that the two stay apart.
+
+| English | 日本語 |
+|---|---|
+| idempotency / idempotency key | 冪等性 / 冪等キー |
+| decorator | デコレーター |
+| endpoint | エンドポイント |
+| request / response | リクエスト / レスポンス |
+| header | ヘッダー |
+| body | ボディ |
+| status code | ステータスコード |
+| query parameters | クエリパラメーター |
+| request signature | リクエストシグネチャ |
+| hash | ハッシュ |
+| cache, cached | キャッシュ、キャッシュされた |
+| replay | リプレイ |
+| retry | リトライ |
+| (storage) backend | （ストレージ）バックエンド |
+| lock | ロック |
+| lease | リース |
+| owner token | 所有者トークン |
+| take / hold / release a lock | ロックを取得 / 保持 / 解放する |
+| refresh a lock | 更新する |
+| take over a key | 引き継ぐ |
+| expire | 期限が切れる、期限切れになる |
+| exception / raise | 例外 / 送出する |
+| exception handler | ハンドラー |
+| default | デフォルト |
+| timeout | タイムアウト |
+| worker thread / threadpool | ワーカースレッド / スレッドプール |
+| event loop | イベントループ |
+| process | プロセス |
+| concurrency | 同時実行 |
+| connection / connection pool | 接続 / コネクションプール |
+| server / client | サーバー / クライアント |
+| user / tenant | ユーザー / テナント |
+| credentials | 認証情報 |
+| command (Redis) | コマンド |
+| reply (Redis) | 応答 |
+| Lua scripting / script | Lua スクリプト |
+| transaction | トランザクション |
+| fallback | フォールバック |
+| permission | 権限 |
+| prefix | プレフィックス |
+| slot / hash tag | スロット（slot） / ハッシュタグ（hash tag） |
+| persistence / failover / replica / eviction | 永続化 / フェイルオーバー / レプリカ / エビクション |
+| side effect | 副作用 |
+| exactly once | 厳密に 1 回だけ |
+| streaming / file response | ストリーミングレスポンス / ファイルレスポンス |
+| sync / async | 同期 / 非同期 |
+| in-memory | インメモリ |
+| dependency (FastAPI) | 依存関係 |
+| pre-release / release candidate | プレリリース / リリース候補 |
+| changelog | 変更履歴 |
+| compatibility | 互換性 |
+| log (an error) | ログに記録する |
+| best effort | ベストエフォート |
+| stall, stalled | 停止する、停止した |
+| OpenAPI schema | OpenAPI スキーマ |
+| parameter (of a function) | 引数 |
+| cookie | Cookie |
+
+### 한국어 (`README.ko.md`)
+
+- 합니다체 in sentences, and -십시오 for instructions (참고하십시오); list items that are noun phrases in `README.md`
+  (the features) stay noun phrases.
+- Loanwords as Korean developers write them (캐시, 락, 엔드포인트, 데코레이터, 핸들러, 백엔드). *retry* is always 재시도,
+  never 리트라이.
+- Half-width punctuation, as Korean normally uses. A parenthesis follows the word before it without a space
+  (`검증(메서드 …)`, also in headings).
+- Particles attach directly to inline code and follow the pronunciation of its last word (`key_ttl`은, `True`를,
+  `RequestInProgressException`(409)으로). Where that is unclear, add a noun (`install_exception_handlers(app)` 함수는).
+- Section names are quoted with ‘ ’ (아래 ‘스토리지 장애’).
+- *response* (HTTP) is 응답 and *reply* (Redis) is 회신, so that the two stay apart.
+
+| English | 한국어 |
+|---|---|
+| idempotency / idempotency key | 멱등성 / 멱등성 키 |
+| decorator | 데코레이터 |
+| endpoint | 엔드포인트 |
+| request / response | 요청 / 응답 |
+| header | 헤더 |
+| body | 본문 |
+| status code | 상태 코드 |
+| query parameters | 쿼리 매개변수 |
+| request signature | 요청 시그니처 |
+| hash | 해시 |
+| cache, cached | 캐시, 캐시된 |
+| replay | 재생 |
+| retry | 재시도 |
+| (storage) backend | (스토리지) 백엔드 |
+| lock | 락 |
+| lease | 리스 |
+| owner token | 소유자 토큰 |
+| take / hold / release a lock | 락을 획득 / 보유 / 해제하다 |
+| refresh a lock | 갱신하다 |
+| take over a key | 넘겨받다 |
+| expire | 만료되다 |
+| exception / raise | 예외 / 발생시키다 |
+| exception handler | 핸들러 |
+| default | 기본값 |
+| timeout | 타임아웃 |
+| worker thread / threadpool | 워커 스레드 / 스레드 풀 |
+| event loop | 이벤트 루프 |
+| process | 프로세스 |
+| concurrency | 동시성 |
+| connection / connection pool | 연결 / 연결 풀 |
+| server / client | 서버 / 클라이언트 |
+| user / tenant | 사용자 / 테넌트 |
+| credentials | 자격 증명 |
+| command (Redis) | 명령 |
+| reply (Redis) | 회신 |
+| Lua scripting / script | Lua 스크립트 |
+| transaction | 트랜잭션 |
+| fallback | 폴백 |
+| permission | 권한 |
+| prefix | 접두사 |
+| slot / hash tag | 슬롯(slot) / 해시 태그(hash tag) |
+| persistence / failover / replica / eviction | 영속성 / 페일오버 / 레플리카 / 축출 |
+| side effect | 부수 효과 |
+| exactly once | 정확히 한 번 |
+| streaming / file response | 스트리밍 응답 / 파일 응답 |
+| sync / async | 동기 / 비동기 |
+| in-memory | 인메모리 |
+| dependency (FastAPI) | 의존성 |
+| pre-release / release candidate | 사전 릴리스 / 릴리스 후보 |
+| changelog | 변경 내역 |
+| compatibility | 호환성 |
+| log (an error) | 로그에 기록하다 |
+| best effort | 최선의 노력(best effort) |
+| stall, stalled | 멈추다, 멈춘 |
+| OpenAPI schema | OpenAPI 스키마 |
+| parameter (of a function) | 매개변수 |
+| cookie | 쿠키 |
+
+### Deutsch (`README.de.md`)
+
+- Formal register: the reader is *Sie* (*Ihr Endpoint*, *Lesen Sie*); otherwise impersonal or passive.
+- Terms that German-speaking developers use in English stay in English, with a fixed gender: der Request, die
+  Response, der Endpoint, der Lock, der Cache (*cachen*, *gecacht*), das Backend, der Header, der Body, der Hash, das
+  Token, der Retry, der Timeout, die Lease, der Slot, der Hash-Tag, der Fallback, der Worker-Thread, der Event-Loop,
+  der Threadpool, das Backoff, der Traceback.
+- Nouns are capitalized. Compounds with an English part or with inline code take a hyphen (*Request-Signatur*,
+  *Storage-Backend*, *Lock-Erneuerung*, `Idempotency-Key`-Header, `def`-Endpoint, `WATCH`/`MULTI`-Fallback); German
+  compounds are written as one word (*Statuscode*, *Idempotenzschlüssel*, *Datenbanktransaktion*).
+- Section names in italics, as in `README.md` (*Storage-Ausfälle*).
+- Decimal comma in prose (`0,1 s`); code stays as it is. *e.g.* is *z. B.*
+- *response* (HTTP) is Response and *reply* (Redis) is Antwort, so that the two stay apart; *key* is Schlüssel.
+
+| English | Deutsch |
+|---|---|
+| idempotency / idempotency key | Idempotenz / Idempotenzschlüssel |
+| decorator | Dekorator |
+| endpoint | Endpoint |
+| request / response | Request / Response |
+| header | Header |
+| body | Body |
+| status code | Statuscode |
+| query parameters | Query-Parameter |
+| request signature | Request-Signatur |
+| hash | Hash |
+| cache, cached | Cache, gecacht |
+| replay | (aus dem Cache) ausliefern |
+| retry | Retry; wiederholen |
+| (storage) backend | (Storage-)Backend |
+| lock | Lock |
+| lease | Lease |
+| owner token | Token des Besitzers |
+| take / hold / release a lock | einen Lock nehmen / halten / freigeben |
+| refresh a lock | erneuern |
+| take over a key | den Schlüssel übernehmen |
+| expire | ablaufen |
+| exception / raise | Exception / auslösen |
+| exception handler | Handler |
+| default | Standard, Standardwert |
+| timeout | Timeout |
+| worker thread / threadpool | Worker-Thread / Threadpool |
+| event loop | Event-Loop |
+| process | Prozess |
+| concurrency | Nebenläufigkeit |
+| connection / connection pool | Verbindung / Connection-Pool |
+| server / client | Server / Client |
+| user / tenant | Benutzer / Mandant |
+| credentials | Zugangsdaten |
+| command (Redis) | Befehl |
+| reply (Redis) | Antwort |
+| Lua scripting / script | Lua-Skripting / Lua-Skript |
+| transaction | Transaktion |
+| fallback | Fallback |
+| permission | Berechtigung |
+| prefix | Präfix |
+| slot / hash tag | Slot / Hash-Tag |
+| persistence / failover / replica / eviction | Persistenz / Failover / Replica / Verdrängung |
+| side effect | Seiteneffekt |
+| exactly once | genau einmal |
+| streaming / file response | Streaming-Response / File-Response |
+| sync / async | synchron / asynchron |
+| in-memory | In-Memory |
+| dependency (FastAPI) | Abhängigkeit |
+| pre-release / release candidate | Vorabversion / Release Candidate |
+| changelog | Changelog |
+| compatibility | Kompatibilität |
+| log (an error) | protokollieren |
+| best effort | nach bestem Bemühen (Best Effort) |
+| stall, stalled | hängen, hängend |
+| OpenAPI schema | OpenAPI-Schema |
+| parameter (of a function) | Parameter |
+| cookie | Cookie |
