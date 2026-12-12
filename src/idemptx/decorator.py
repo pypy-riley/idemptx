@@ -20,9 +20,9 @@ logger = logging.getLogger(__name__)
 F = TypeVar('F', bound=Callable)
 
 
-# Headers included in the request signature by default. Authorization keeps a reused Idempotency-Key from
-# replaying another caller's response; volatile headers (tracing, User-Agent, Cookie, ...) are left out.
-DEFAULT_SIGNATURE_HEADERS: tuple[str, ...] = ('authorization',)
+# Headers included in the request signature by default: the usual credentials, so that a reused Idempotency-Key
+# conflicts instead of replaying another caller's response. Volatile headers (tracing, User-Agent, ...) are left out.
+DEFAULT_SIGNATURE_HEADERS: tuple[str, ...] = ('authorization', 'cookie')
 
 
 def hash_request(request: Request, body: bytes, headers: Iterable[str] = DEFAULT_SIGNATURE_HEADERS) -> str:

@@ -222,6 +222,21 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
         calls['echo'] += 1
         return {'query': sorted(request.query_params.multi_items()), 'calls': calls['echo']}
 
+    @app.post('/private')
+    @idempotent(storage_backend=backend)
+    async def private(request: Request):
+        calls['private'] += 1
+        owner = request.cookies.get('session') or request.headers.get('Authorization')
+        response = JSONResponse({'owner': owner})
+        response.set_cookie('session', f'{owner}-renewed', httponly=True)
+        return response
+
+    @app.post('/authorization-only')
+    @idempotent(storage_backend=backend, signature_headers=('Authorization',))
+    async def authorization_only(request: Request):
+        calls['authorization-only'] += 1
+        return {'calls': calls['authorization-only']}
+
     @app.post('/tenant')
     @idempotent(storage_backend=backend, signature_headers=('X-Tenant',))
     async def tenant(request: Request):
@@ -487,10 +502,10 @@ async def test_signature_is_not_computed_without_validation(client, monkeypatch)
 async def test_volatile_headers_do_not_conflict(client, calls):
     headers = {'Idempotency-Key': 'key-1'}
     first = await client.post(
-        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'one', 'User-Agent': 'a', 'Cookie': 'tracking=1'}
+        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'one', 'User-Agent': 'a', 'traceparent': 't1'}
     )
     second = await client.post(
-        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'two', 'User-Agent': 'b', 'Cookie': 'tracking=2'}
+        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'two', 'User-Agent': 'b', 'traceparent': 't2'}
     )
 
     assert_replayed(first, second)
@@ -527,6 +542,33 @@ async def test_authorization_is_part_of_the_signature_by_default(client, calls):
     assert calls['echo'] == 1
 
 
+@pytest.mark.parametrize(
+    ('alice', 'bob'),
+    [
+        ({'Cookie': 'session=alice'}, {'Cookie': 'session=bob'}),
+        ({'Authorization': 'Bearer alice'}, {'Authorization': 'Bearer bob'}),
+    ],
+    ids=['cookie', 'authorization'],
+)
+async def test_users_sharing_a_key_do_not_get_each_others_response(client, calls, alice, bob):
+    headers = {'Idempotency-Key': 'shared-key'}
+
+    async def post(credentials):
+        client.cookies.clear()
+        return await client.post('/private', json={'amount': 10}, headers={**headers, **credentials})
+
+    first = await post(alice)
+    retry = await post(alice)
+    other_user = await post(bob)
+
+    assert 'alice' in first.json()['owner']
+    assert_replayed(first, retry)
+    assert other_user.status_code == 409
+    assert 'alice' not in other_user.text
+    assert 'set-cookie' not in other_user.headers
+    assert calls['private'] == 1
+
+
 async def test_signature_headers_are_configurable(client, calls):
     headers = {'Idempotency-Key': 'key-1'}
 
@@ -536,6 +578,11 @@ async def test_signature_headers_are_configurable(client, calls):
     assert_replayed(first, same_tenant)
     assert other_tenant.status_code == 409
     assert calls['tenant'] == 1
+
+    first = await client.post('/authorization-only', headers={**headers, 'Cookie': 'session=a; tracking=1'})
+    second = await client.post('/authorization-only', headers={**headers, 'Cookie': 'session=a; tracking=2'})
+    assert_replayed(first, second)
+    assert calls['authorization-only'] == 1
 
     first = await client.post('/no-signature-headers', headers={**headers, 'Authorization': 'Bearer user-a'})
     second = await client.post('/no-signature-headers', headers={**headers, 'Authorization': 'Bearer user-b'})
