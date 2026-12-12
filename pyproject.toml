@@ -15,7 +15,7 @@ packages = [
 ]
 
 [tool.poetry.dependencies]
-python = "^3.9"
+python = "^3.10"
 fastapi = ">=0.110.1"
 redis = ">=4.2,<6.0"
 
@@ -30,10 +30,14 @@ pytest-cov = "^6.1.1"
 
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py310"
 lint.select = ["E", "F", "I", "W", "YTT", "RUF", "UP", "C90"]
 lint.ignore = ["E501"]
 format.quote-style = "single"
+
+[tool.ruff.lint.per-file-ignores]
+# py310 target flags `from typing import Callable`; drop this once decorator.py imports it from collections.abc.
+"src/idemptx/decorator.py" = ["UP035"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
