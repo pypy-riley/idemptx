@@ -131,12 +131,21 @@ async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: di
     return await _maybe_await(result)
 
 
+class _LeaseLostBeforeStart(Exception):
+    """Raised instead of starting an endpoint whose lease was lost before it could start."""
+
+
 async def _call_endpoint_to_completion(
-    func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]
+    func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any], may_start: Callable[[], bool]
 ) -> tuple[Any, bool]:
     """
-    Calls the endpoint like _call_endpoint, but does not let a cancellation abandon a plain-function endpoint
-    that is already running.
+    Calls the endpoint like _call_endpoint, but only while `may_start()` holds when it starts, and does not let a
+    cancellation abandon a plain-function endpoint that is already running.
+
+    A plain-function endpoint may wait for a worker thread for a long time (all threads busy) after the request
+    confirmed its lease. `may_start()` is therefore checked in the worker thread, right before the endpoint is
+    called: if it is false (the lease was lost meanwhile), the endpoint is not called and _LeaseLostBeforeStart is
+    raised. An async endpoint starts on the event loop right after the check.
 
     A worker thread cannot be interrupted: cancelling the call would only stop waiting for it, and the endpoint
     would keep running while its request gives up the idempotency key. So once the endpoint has started in its
@@ -148,6 +157,8 @@ async def _call_endpoint_to_completion(
     CancelledError is raised from its exception.
     """
     if is_async:
+        if not may_start():
+            raise _LeaseLostBeforeStart
         return await _call_endpoint(func, is_async, args, kwargs), False
 
     guard = threading.Lock()
@@ -157,6 +168,8 @@ async def _call_endpoint_to_completion(
         with guard:
             if state['cancelled']:
                 raise asyncio.CancelledError
+            if not may_start():
+                raise _LeaseLostBeforeStart
             state['started'] = True
         return func(*args, **kwargs)
 
@@ -439,7 +452,7 @@ async def _settle_lock(heartbeat: asyncio.Task, lease: _Lease, lock_action: str)
 
 async def _run_under_lease(
     lease: _Lease,
-    call: Callable[[], Awaitable[tuple[Response, bool]]],
+    call: Callable[[Callable[[], bool]], Awaitable[tuple[Response, bool]]],
     *,
     response_capture: ResponseCapture,
     idempotency_key: str,
@@ -451,8 +464,10 @@ async def _run_under_lease(
     """
     Runs the endpoint while holding `lease` and caches its response.
 
-    `call` runs the endpoint and renders its return value into the final Response. It returns that response and
-    whether the request was cancelled while a plain-function endpoint kept running in its worker thread.
+    `call(may_start)` runs the endpoint and renders its return value into the final Response. It returns that
+    response and whether the request was cancelled while a plain-function endpoint kept running in its worker
+    thread. It starts the endpoint only if `may_start()` (here: the lease is still valid) holds at that moment,
+    and raises _LeaseLostBeforeStart otherwise.
 
     The response is stored with the backend's commit_result, which checks the lock token atomically, so a
     request whose lease ran out never overwrites the response of a request that claimed the key after it.
@@ -467,7 +482,9 @@ async def _run_under_lease(
     response like any other, and only then re-raises CancelledError. Either way the lock is settled (bounded by
     _CLEANUP_TIMEOUT, even if cancelled again meanwhile) before CancelledError propagates.
 
-    Returns None, without running the endpoint, if the lease turns out to be lost before it could start.
+    Returns None, without running the endpoint, if the lease turns out to be lost before it could start: when it is
+    confirmed with the backend after the cache re-check, or, for a plain-function endpoint, when its worker thread
+    starts (the heartbeat may have found the lock gone, or the lease may have run out, while it waited for a thread).
     """
     storage_backend, cache_key = lease.storage_backend, lease.key
     heartbeat = asyncio.create_task(_keep_lock_alive(lease), name=f'idemptx-heartbeat:{cache_key}')
@@ -486,7 +503,13 @@ async def _run_under_lease(
             logger.warning('Idempotency lock %s expired before the handler started; claiming the key again.', cache_key)
             return None
 
-        response, cancelled = await call()
+        try:
+            response, cancelled = await call(lambda: lease.valid)
+        except _LeaseLostBeforeStart:
+            logger.warning(
+                'Idempotency lock %s was lost while the handler waited to start; the handler did not run.', cache_key
+            )
+            return None
         response.headers['Idempotency-Key'] = idempotency_key
         if req_signature is not None:
             response.headers['X-Idempotency-Signature'] = req_signature
@@ -605,8 +628,8 @@ def idempotent(  # noqa: C901
             )
             cache_key = _storage_key(request.method, request.url.path, idempotency_key)
 
-            async def call_endpoint() -> tuple[Response, bool]:
-                result, cancelled = await _call_endpoint_to_completion(func, is_async, args, kwargs)
+            async def call_endpoint(may_start: Callable[[], bool]) -> tuple[Response, bool]:
+                result, cancelled = await _call_endpoint_to_completion(func, is_async, args, kwargs, may_start)
                 response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
                 return response, cancelled
 

@@ -6,6 +6,7 @@ Concurrent scenarios are scheduled explicitly with asyncio.Event gates and backe
 """
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -19,6 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter, defaultdict
+from functools import partial
 from types import SimpleNamespace
 
 import anyio.to_thread
@@ -1240,6 +1242,138 @@ async def test_sync_endpoint_cancelled_before_its_thread_starts_never_runs():
     assert status(retry) == 'new'
     assert retry.json() == {'call': 1}
     assert len(calls) == 1  # the cancelled request never ran the endpoint
+
+
+def capture_leases(monkeypatch, **lease_options) -> list:
+    """Records every lease the decorator creates, constructed with `lease_options` added (e.g. a fake clock)."""
+    leases = []
+
+    class RecordedLease(decorator_module._Lease):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs, **lease_options)
+            leases.append(self)
+
+    monkeypatch.setattr(decorator_module, '_Lease', RecordedLease)
+    return leases
+
+
+def run_decorator_on_clock(monkeypatch, clock: FakeClock) -> list:
+    """Makes the decorator measure all time (leases, wait deadlines) with `clock`; returns the leases it creates."""
+    monkeypatch.setattr(decorator_module, 'time', SimpleNamespace(monotonic=clock))
+    replay_or_acquire = partial(decorator_module._replay_or_acquire_lock, clock=clock)
+    monkeypatch.setattr(decorator_module, '_replay_or_acquire_lock', replay_or_acquire)
+    return capture_leases(monkeypatch, clock=clock)
+
+
+@contextlib.asynccontextmanager
+async def one_busy_endpoint_thread():
+    """
+    Shrinks Starlette's threadpool for plain-function endpoints to one worker thread and keeps that thread busy, so
+    the next plain-function endpoint queues for it. Yields a namespace with the limiter and `free()`, which lets
+    the queued endpoint have the thread.
+    """
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    total_tokens = limiter.total_tokens
+    limiter.total_tokens = 1
+    blocker = threading.Event()
+    occupant = asyncio.create_task(anyio.to_thread.run_sync(blocker.wait, STEP_TIMEOUT))
+
+    async def free() -> None:
+        blocker.set()
+        await occupant
+
+    try:
+        await wait_until(lambda: limiter.borrowed_tokens == 1)
+        yield SimpleNamespace(limiter=limiter, free=free)
+    finally:
+        await free()
+        limiter.total_tokens = total_tokens
+
+
+async def run_queued_sync_endpoint_after_takeover(
+    storage, b_state: str, lose_lease, *, lock_ttl: float
+) -> SimpleNamespace:
+    """
+    Request A takes the lock and its plain-function endpoint queues for a worker thread. While it waits,
+    `lose_lease()` makes A lose its lock, and request B (an async endpoint for the same key) takes the key and
+    either keeps running (b_state='running') or stores its response ('stored'). Then A's endpoint gets the thread.
+    """
+    a_calls = []
+
+    def pay(request: Request):
+        a_calls.append(request)
+        return {'worker': 'A'}
+
+    handler_b = Handler()
+    gate_b = handler_b.block(1) if b_state == 'running' else None
+    app_a = build_sync_app(storage, pay, lock_ttl=lock_ttl)
+    app_b = build_app(storage, handler_b, lock_ttl=lock_ttl)
+
+    async with one_busy_endpoint_thread() as pool, client_for(app_a) as client_a, client_for(app_b) as client_b:
+        task_a = asyncio.create_task(send(client_a, 'queued'))
+        await wait_until(lambda: pool.limiter.statistics().tasks_waiting == 1)  # A holds the lock and waits
+        await lose_lease()
+        task_b = asyncio.create_task(send(client_b, 'queued'))
+        if b_state == 'running':
+            await wait_for(handler_b.started[1])
+        else:
+            await asyncio.wait_for(asyncio.shield(task_b), STEP_TIMEOUT)
+        await pool.free()  # A's endpoint gets its worker thread
+        resp_a = await asyncio.wait_for(task_a, STEP_TIMEOUT)
+        if gate_b is not None:
+            gate_b.set()
+        resp_b = await asyncio.wait_for(task_b, STEP_TIMEOUT)
+        replay = await send(client_a, 'queued')
+
+    return SimpleNamespace(a_calls=a_calls, b_calls=handler_b.calls, resp_a=resp_a, resp_b=resp_b, replay=replay)
+
+
+def assert_only_b_ran(result: SimpleNamespace, b_state: str) -> None:
+    assert result.a_calls == []  # A's endpoint never started: only B's ran for this key
+    assert result.b_calls == 1
+    assert status(result.resp_b) == 'new'
+    if b_state == 'running':
+        assert is_in_progress(result.resp_a)
+    else:
+        assert status(result.resp_a) == 'hit'
+        assert result.resp_a.json() == {'call': 1}
+    assert status(result.replay) == 'hit'
+    assert result.replay.json() == result.resp_b.json() == {'call': 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('b_state', ['running', 'stored'])
+async def test_queued_sync_endpoint_does_not_start_after_its_heartbeat_lost_the_lock(
+    lock_backend, monkeypatch, b_state
+):
+    leases = capture_leases(monkeypatch)
+    cache_key = decorator_module._storage_key('POST', '/pay', 'queued')
+
+    async def lose_lease():
+        await force_expire_lock(lock_backend, cache_key)
+        await wait_until(lambda: leases[0].lost)  # A's own heartbeat finds that the lock is gone
+
+    result = await run_queued_sync_endpoint_after_takeover(lock_backend, b_state, lose_lease, lock_ttl=0.3)
+
+    assert_only_b_ran(result, b_state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('b_state', ['running', 'stored'])
+async def test_queued_sync_endpoint_does_not_start_after_its_lease_ran_out(monkeypatch, b_state):
+    clock = FakeClock()
+    leases = run_decorator_on_clock(monkeypatch, clock)
+
+    async def lose_lease():
+        clock.advance(31)  # A's lease runs out, and so does its lock in the backend
+
+    # With lock_ttl=30 no heartbeat beats during the test: only the lease's own clock says it ran out.
+    storage = ClockedMemoryBackend(clock)
+    result = await run_queued_sync_endpoint_after_takeover(storage, b_state, lose_lease, lock_ttl=30)
+
+    assert not leases[0].lost
+
+    assert_only_b_ran(result, b_state)
 
 
 # --------------------------------------------------------------------------- 4. key namespaces and composition
