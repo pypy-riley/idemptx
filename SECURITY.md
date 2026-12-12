@@ -62,7 +62,8 @@ example:
 - **Secrets leak**: the raw `Idempotency-Key`, the scope that `key_scope` returns, or the value of a header in
   `signature_headers` such as `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the
   Redis keys it writes, where idemptx only puts hashes of them; or the message of an exception that `key_scope` raised,
-  or the request's path, appears in the error idemptx logs when `key_scope` fails.
+  or the request's path or a part of it (such as what the path of an `app.mount()` matched), appears in the error
+  idemptx logs when `key_scope` fails.
 - **A dependency range allows a vulnerable version**: the requirements of idemptx allow a version of a dependency with
   a known vulnerability that affects idemptx, as redis-py's CVE-2023-28858 and CVE-2023-28859 did in 0.2.x.
 
@@ -77,8 +78,9 @@ Not vulnerabilities, so please open a normal issue if you think something should
   apart, but which requests get the same scope is up to the application. A scope taken from a header or a parameter
   that the client chooses without the application verifying it, the same scope for different users (e.g. a fallback
   such as `'anonymous'`), a scope that changes between the attempts of an operation, a change of `key_scope` while
-  requests are in progress, or authorization checks in the endpoint's body, which a replay does not run, are not
-  vulnerabilities in idemptx: the README warns against each of them.
+  requests are in progress, authorization checks in the endpoint's body, which a replay does not run, or the raw
+  `Idempotency-Key` passed on to a service that several scopes share, are not vulnerabilities in idemptx: the README
+  warns against each of them.
 - **Unsupported setups**: those listed as not tested and not supported under
   [Redis Compatibility](README.md#-redis-compatibility) (Redis Cluster, Redis Sentinel, TLS, ...), and
   `InMemoryBackend` anywhere but in tests and local use.

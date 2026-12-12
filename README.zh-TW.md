@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:409f7d7d607e9cc5d99ba16a6973ae2212ce5479c0ef18c37d8a1cc7e88c9786 -->
+<!-- source: README.md sha256:e6b2056d2d81e69e1a8777d4dc6f9c8ed84dcb6d9b23573dc471341c16f35648 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -81,12 +81,12 @@ async def create_order(request: Request):
 | 情況 | 例外 | 狀態碼 | 額外標頭 |
 |---|---|---|---|
 | 缺少 `Idempotency-Key` 標頭（且 `required=True`） | `MissingKeyException` | `400` | |
-| 以不同的請求重複使用同一個鍵 | `ConflictRequestException` | `422` | |
+| 以簽章不同的請求重複使用同一個鍵（且 `validate_signature=True`） | `ConflictRequestException` | `422` | |
 | 這個鍵仍在由另一個請求處理中 | `RequestInProgressException` | `409` | `Retry-After: 1` |
 
 回應主體採用 FastAPI 一貫的錯誤格式，例如 `{"detail": "Missing Idempotency-Key"}`。每個例外也都提供 `status_code`、`detail` 與 `headers`，你可以用它們自行組出回應。
 
-`key_scope` 拋出 `HTTPException` 以外的例外，或回傳無效的範圍時，請求會以 `RuntimeError` 失敗；無論是否安裝了處理器，結果都是 `500`：請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
+`key_scope` 拋出的 `HTTPException` 會原樣送達用戶端。它拋出的其他任何例外，或它回傳的值不是有效的範圍（不是空白、且能以 UTF-8 編碼的字串）時，請求會以 `RuntimeError` 失敗；無論是否安裝了處理器，結果都是 `500`：請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
 
 請求比對的對象是其鍵所儲存的回應，因此帶有該鍵的第一個請求仍在執行時，送來的另一個不同請求會得到 `409`（若設定了 `wait_timeout` 則會等待），而不是 `422`。第一個回應儲存之後，它才會得到 `422`；如果那個回應不會被快取（請參閱 `cache_status_codes`），它則會被當成新的請求執行。
 
@@ -118,12 +118,12 @@ async def create_order(request: Request):
 - `key_ttl`（預設 `3600`，即 1 小時）：已完成的回應保留在快取中供重播的秒數。必須大於 0。請參閱[如何選擇 `key_ttl`](#如何選擇-key_ttl)。
 - `wait_timeout`（預設 `0`）：當另一個請求持有同一個鍵的鎖時，最多等待這麼多秒（每 0.1 秒檢查一次）：該請求的快取回應一出現就立即重播；如果那個請求釋放了鍵卻沒有快取任何回應（它失敗了，或它的回應不會被快取），這個請求會接手這個鍵並執行端點。`0` 會立即以 `RequestInProgressException`（409）回應；等待結束時另一個請求仍持有鎖的話，也是如此。
 - `validate_signature`（預設 `True`）：將請求的雜湊與該鍵所儲存的雜湊比對，兩者不同時拋出 `ConflictRequestException`（422）。雜湊涵蓋 HTTP 方法、路徑、依名稱排序的查詢參數、原始主體位元組，以及 `signature_headers` 列出的標頭。設為 `False` 時不計算雜湊，任何重複使用某個鍵的請求都會拿到快取的回應，不論是誰送出的（使用 `key_scope` 時，則是任何範圍相同的請求）。
-- `signature_headers`（預設 `('authorization', 'cookie')`）：納入簽章的請求標頭（不分大小寫）。使用預設值時，其他使用者重複使用某個鍵，會得到 422，而不是第一個使用者的回應；除非 `key_scope` 讓這兩個使用者的範圍不同，這時第二個使用者的請求會作為新的請求執行。縮減這個清單之前，請先閱讀下方「限制」中的「使用者之間的隔離」，並加入你的用戶端用來驗證身分的其他任何標頭。它必須是由名稱組成的序列，不能是單一字串。
+- `signature_headers`（預設 `('authorization', 'cookie')`）：納入簽章的請求標頭（不分大小寫）。使用預設值時，以其他憑證（另一個使用者的權杖或工作階段 cookie）重複使用某個鍵的請求，會得到 422，而不是第一個回應；除非 `key_scope` 讓這兩個請求的範圍不同，這時第二個請求會作為新的請求執行。送出相同憑證的使用者，例如共用同一個 API 金鑰的團隊成員，簽章也相同。縮減這個清單之前，請先閱讀下方「限制」中的「使用者之間的隔離」，並加入你的用戶端用來驗證身分的其他任何標頭。它必須是由名稱組成的序列，不能是單一字串。
 - `cache_status_codes`（預設 `range(100, 500)`，也就是 5xx 以外的全部）：回應會被快取並重播的狀態碼。其他狀態碼的回應仍會回傳，但不會被快取，因此以同一個鍵重試時會再次執行端點。例如 `range(200, 300)` 只快取成功的回應，`range(100, 600)` 則全部快取。
 - `lock_ttl`（預設 `30`）：端點執行期間，請求對其鍵所持有的鎖的存活時間，單位為秒（須大於 0）。只要請求仍在處理，鎖就會每 `lock_ttl / 3` 秒續期一次，所以端點的執行時間可以超過 `lock_ttl`；`lock_ttl` 只限制當掉或停滯的行程最多會讓這個鍵被封鎖多久。在那之後，以同一個鍵重試會再次執行端點。
 - `on_cache_error`（預設 `'hold_lock'`）：端點回傳了要快取的回應，但無法確認回應已經儲存時（因為後端拋出例外，或請求在此期間被取消，請參閱下方「儲存失敗」），鎖要如何處理。`'hold_lock'` 會嘗試保留鎖直到 `lock_ttl` 到期，因此在這段期間內的重試會得到 `RequestInProgressException`（409），而不是再次執行端點。`'release_lock'` 會嘗試立即釋放鎖（fail-open：除非回應其實已經儲存，否則重試會再次執行端點）。兩者都只作用於這個請求仍持有的鎖。
 - `required`（預設 `True`）：設為 `False` 時，沒有 `Idempotency-Key` 標頭的請求會照常執行端點，不加鎖也不快取，而不是拋出 `MissingKeyException`（400）。
-- `key_scope`（預設 `None`，僅限關鍵字）：一個函式，接收請求並回傳它的範圍，也就是一個字串，例如已驗證身分的使用者或租戶的 ID。範圍不同的請求絕不會共用鎖或快取的回應。每個帶有 `Idempotency-Key` 的請求都會呼叫它一次。設為 `None` 時，鍵與不使用這個選項時相同。請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
+- `key_scope`（預設 `None`，僅限關鍵字）：一個函式，接收請求並回傳它的範圍：一個不是空白、且能以 UTF-8 編碼的字串，例如已驗證身分的使用者或租戶的 ID。範圍不同的請求絕不會共用鎖或快取的回應。每個帶有 `Idempotency-Key` 的請求都會呼叫它一次。設為 `None` 時，鍵與不使用這個選項時相同。請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
 
 ### 如何選擇 `key_ttl`
 
@@ -231,13 +231,17 @@ async def create_order(request: Request):
     return {'status': 'created'}
 ```
 
+在預設的簽章檢查（`validate_signature=True`）下，並已呼叫 `install_exception_handlers(app)` 時，請求的處理方式如下：
+
 | 請求 | 結果 |
 |---|---|
 | 沒有 `Idempotency-Key` | 不會呼叫 `key_scope`。`required=True` 時回應 `400`；`required=False` 時執行端點，不加鎖也不快取。 |
-| `key_scope` 拋出 `HTTPException` | 該例外的回應，例如帶有 `WWW-Authenticate` 標頭的 `401`。請求不會讀取快取、取得鎖或執行端點。 |
-| `key_scope` 拋出其他例外，或回傳的不是非空白字串 | `500`（`RuntimeError`，無論是否使用 `install_exception_handlers`），並在日誌中記錄一個錯誤。請求不會讀取快取、取得鎖或執行端點。 |
-| 範圍與鍵都和已儲存的回應相同 | 重播已儲存的回應（`X-Idempotency-Status: hit`）；若請求與已儲存的請求不同，則為 `422`。第一個請求執行期間：`409`，或在設定 `wait_timeout` 時等待。 |
+| `key_scope` 拋出 `HTTPException` | 該例外的回應，例如帶有 `WWW-Authenticate` 標頭的 `401`，idemptx 的日誌中不會有任何記錄。請求不會讀取快取、取得鎖或執行端點。 |
+| `key_scope` 拋出其他例外，或沒有回傳有效的範圍 | `500`（`RuntimeError`，無論是否使用 `install_exception_handlers`），並在日誌中記錄一個錯誤。請求不會讀取快取、取得鎖或執行端點。 |
+| 範圍與鍵都和已儲存的回應相同 | 重播已儲存的回應（`X-Idempotency-Status: hit`）；若請求的簽章與已儲存的請求不同，則為 `422`。第一個請求執行期間：`409`，或在設定 `wait_timeout` 時等待。 |
 | 範圍不同、鍵相同 | 新的請求（`new`）：它不會等待另一個範圍的請求，不會與之衝突，也不會重播它。 |
+
+有效的範圍是既不是空字串、也不是只有空白字元，而且能以 UTF-8 編碼的字串：例如含有孤立代理字元（lone surrogate）的字串就不是。沒有使用 `install_exception_handlers` 時，`400`、`409` 與 `422` 都會變成 `500`（請參閱[錯誤回應](#-錯誤回應)）。設定 `validate_signature=False` 時，範圍與鍵都和已儲存的回應相同的請求會拿到該回應，不論它的簽章為何。
 
 需要注意的事項：
 
@@ -251,7 +255,7 @@ async def create_order(request: Request):
 - **一個 `Request` 參數**。和任何使用 `@idempotent` 的端點一樣，端點需要一個標註為 `Request` 的參數；函式收到的就是那個請求。
 - **掛載的應用程式**。以 `app.mount(...)` 掛載的子應用程式，不會執行它所掛載的應用程式的相依項目（`FastAPI(dependencies=[...])`）：請在子應用程式或它的路由上宣告設定 `request.state` 的相依項目，否則它每個帶有鍵的請求都會得到 `500`。中介軟體則涵蓋掛載的應用程式。
 - **除非會阻塞，否則使用 `async def`**。`async def` 函式在事件迴圈上執行。一般的 `def` 函式在工作執行緒中執行，每個事件迴圈同時最多 40 個，與執行一般 `def` 端點及相依項目的執行緒池分開。只讀取 `request.state` 或 `request.user` 的函式，最好寫成 `async def`。如果函式回傳可等待物件（awaitable），idemptx 會等待它一次。每個帶有鍵的請求都會執行它，重播也包括在內，所以請讓它保持快速且沒有副作用。
-- **隱私**。idemptx 只把範圍雜湊進鍵中：它不會把範圍寫入日誌，也不會儲存它。函式失敗時，idemptx 會在日誌中記錄一個錯誤，包含函式的名稱、路由的路徑範本、出了什麼問題，以及例外或回傳值的型別，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含範圍、例外的訊息或它的 traceback。
+- **隱私**。idemptx 只把範圍雜湊進鍵中：它不會把範圍寫入日誌，也不會儲存它。函式失敗時（拋出 `HTTPException` 以外的例外，或沒有回傳有效的範圍；`HTTPException` 會原樣送達用戶端，也不會記錄到日誌），idemptx 會在日誌中記錄一個錯誤，包含函式的名稱、路由本身的路徑範本、出了什麼問題，以及例外或回傳值的型別，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含範圍、例外的訊息或它的 traceback。路徑範本是路由在它自己的應用程式中的範本：對於以 `app.mount('/tenants/{tenant}', ...)` 掛載的應用程式，掛載所比對到的那段路徑（例如租戶的名稱）不會記錄到日誌。
 
 **搭配 `key_scope` 的 `signature_headers`**：在同一個範圍內，簽章檢查仍然適用，所以除非你有理由更改，請保留預設值 `('authorization', 'cookie')`。使用預設值時，以更新後的存取權杖送出的重試會得到 `422`，和沒有 `key_scope` 時一樣。如果範圍是已驗證身分的使用者，你可以把 `authorization` 拿掉，即 `signature_headers=('cookie',)`，讓這樣的重試改為拿到已儲存的回應，但前提是回應可以交給該使用者的每一個權杖與工作階段：重試收到的回應與儲存時完全相同，包括主體與 `Set-Cookie` 標頭，因此權限較少的工作階段，或另一台裝置上的工作階段，會收到第一個工作階段拿到的內容。只有在相同的條件下才把 `cookie` 拿掉，並保留你的回應所依賴的其他任何標頭。
 
@@ -259,7 +263,8 @@ async def create_order(request: Request):
 
 - 同時變更服務該端點的每一個行程，或安排請求的路由，讓同一個操作的所有嘗試都到達設定相同的行程：設定不同的行程看不到彼此的鎖。
 - 在該端點沒有請求正在處理時進行變更，或在用戶端可能重試的期間內，持續把變更之前開始的操作的請求送往使用舊設定的行程。
-- 如[鎖的已知限制](#鎖的已知限制)所述，在記錄該副作用的系統中也要防止不能發生兩次的事：把 `Idempotency-Key` 傳給支援冪等鍵的支付服務供應商，或在同一個資料庫交易中記錄該操作的唯一 ID，讓再次執行端點的重試無法重複它的副作用。
+- 如[鎖的已知限制](#鎖的已知限制)所述，在記錄該副作用的系統中也要防止不能發生兩次的事，讓再次執行端點的重試無法重複它的副作用：在同一個資料庫交易中記錄該操作的唯一 ID，或把該操作的 ID 交給支援冪等鍵的支付服務供應商。只有在服務供應商以和你的範圍相同的身分把鍵分開時，例如每個租戶都有自己的服務供應商帳戶，才把 `Idempotency-Key` 原樣傳給它：透過多個租戶共用的帳戶，送出相同鍵的兩個租戶會拿到同一個操作的結果。否則，請傳遞一個在租戶之間、操作之間都不同，且每次嘗試都相同的 ID，例如 `json.dumps([tenant_id, idempotency_key])`，或用戶端每次嘗試都會送出的訂單 ID。
+- 變更之前開始的操作沿用它們原本的下游 ID：如果你傳給服務供應商的值會隨設定改變，那麼不論是啟用 `key_scope` 還是再次停用它，這些操作的重試都要繼續使用先前的 ID。
 
 ### 鎖與並行
 
@@ -424,7 +429,7 @@ async def create_something(request: Request):
 - **Request 參數**：端點需要一個型別註記為 `Request` 的參數，名稱不拘。`async def` 與一般 `def` 端點都支援（一般函式和在 FastAPI 中一樣，在執行緒池中執行）。
 - **回傳值**：你回傳的 `Response` 會原樣快取。其他任何值（dict、list、Pydantic 模型）會由裝飾器以 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 選項）、`response_class` 與 `status_code`。由端點（`response: Response`）或其相依項目在 FastAPI 的暫時 `Response` 上設定的狀態碼、標頭與 cookie，會完全依照 FastAPI 的方式套用，而且在那裡設定的 5xx 不會被快取。為了在端點沒有宣告那個回應時也能取得它，裝飾器會在 FastAPI 檢查的函式簽章中加入一個隱藏的僅限關鍵字參數（`_idemptx_response`，如果端點已經有同名的參數，則加上數字後綴）；它不會出現在 OpenAPI schema 中。和 FastAPI 一樣，當端點自己回傳 `Response` 時，對那個暫時回應所做的變更會被忽略。被裝飾的函式一律是協程函式（coroutine function），端點是一般 `def` 時也一樣，因此直接呼叫它會回傳一個協程。await 這個協程會得到 `Response`；如果在被裝飾的函式自己的路由之外呼叫它，端點回傳的值若不是 `Response`，會以一般 JSON 輸出。例外是 `required=False` 且請求沒有 `Idempotency-Key` 的情況：此時端點會在不加鎖也不快取的情況下執行（請參閱 `required`），而 await 得到的是端點自己的回傳值，原封不動，例如一個 `dict`。
 - **重播的內容**：完全相同的主體位元組、狀態碼與標頭，並保持原本的順序（包括重複的標頭，例如多個 `Set-Cookie`）。只有 `Content-Length` 不會儲存：它會根據主體重新計算，並排在儲存的標頭之後。`StreamingResponse` 與 `FileResponse` 絕不會被快取：它們會直接傳遞，每個端點會記錄一次警告，因此重試會再次執行端點。拋出的例外（例如 `HTTPException`）也不會被快取。
-- **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。在回應沒有被快取、或端點拋出例外之後，重試會再次執行端點，因此會重複第一次嘗試在失敗前已經做過的事，例如一筆確認訊息遺失的扣款：若執行這類變更的服務支援冪等鍵，請把 `Idempotency-Key` 傳給它，或在記錄這項變更的地方去除重複。
+- **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。在回應沒有被快取、或端點拋出例外之後，重試會再次執行端點，因此會重複第一次嘗試在失敗前已經做過的事，例如一筆確認訊息遺失的扣款：若執行這類變更的服務支援冪等鍵，請把 `Idempotency-Key` 傳給它，或在記錄這項變更的地方去除重複。使用 `key_scope` 時，只有在該服務以和範圍相同的身分把鍵分開時，才把鍵原樣傳給它（請參閱「啟用、變更或停用 `key_scope`」）。
 - **請求簽章**：HTTP 方法、路徑、查詢參數（依名稱排序）、原始主體，以及 `signature_headers` 列出的標頭（預設：`('authorization', 'cookie')`）。其他標頭（`User-Agent`、追蹤 ID 等）在重試之間可能改變。設定 `validate_signature=False` 時不計算簽章，新的回應也不會帶有 `X-Idempotency-Signature`。
 - **使用者之間的隔離**：沒有 `key_scope` 時，快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。這時，兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效。使用 `key_scope` 時，範圍不同的請求絕不會共用快取的回應，以下內容只適用於範圍相同的請求（請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)）：
   - `Cookie` 列在預設值中，讓基於 cookie 的工作階段（session）和 `Authorization` 一樣受到隔離：其他使用者重複使用該鍵時，會得到 `ConflictRequestException`（搭配 `install_exception_handlers` 時為 422），而不是第一個使用者的回應。
@@ -437,7 +442,7 @@ async def create_something(request: Request):
 
 ### 鎖的已知限制
 
-鎖是一種租約：除非持有它的請求及時續期，否則它只存活 `lock_ttl`。idemptx 只在請求的租約有效時才啟動端點，但租約無法讓端點的副作用恰好只發生一次。如果某件事絕不能發生兩次（向信用卡請款、出貨），請同時在儲存該副作用的系統中強制保證，例如在同一個資料庫交易中對冪等鍵設定唯一約束，或使用由該系統檢查的 fencing token。
+鎖是一種租約：除非持有它的請求及時續期，否則它只存活 `lock_ttl`。idemptx 只在請求的租約有效時才啟動端點，但租約無法讓端點的副作用恰好只發生一次。如果某件事絕不能發生兩次（向信用卡請款、出貨），請同時在儲存該副作用的系統中強制保證，例如在同一個資料庫交易中對冪等鍵設定唯一約束（使用 `key_scope` 時，則是對鍵加上範圍中的身分，例如租戶 ID，一起設定），或使用由該系統檢查的 fencing token。
 
 - **鎖遺失時，第二個請求就能執行**。如果鎖在端點執行期間消失，以同一個鍵重試會在同一時間再次執行端點。以下情況會發生這種事：Redis 遺失了鎖（未啟用持久化而重新啟動、容錯移轉到尚未收到該鎖的副本、在 `maxmemory` 下被逐出）、Redis 無法連線的時間超過鎖的剩餘存活時間、有其他東西刪除了鎖，或行程停滯（長時間暫停、事件迴圈被阻塞、Redis 連線停滯）過久而來不及續期租約。idemptx 會記錄遺失的鎖（`Lost idempotency lock ...`），而遺失鎖的請求，在另一個請求持有鎖或已儲存回應時，不會儲存自己的回應。若要避免 Redis 逐出鎖，請參閱 [Redis 相容性](#-redis-相容性)中的「記憶體上限與逐出」。
 - **端點開始前的最後一次檢查只在本地進行**。請求在啟動端點之前，會向後端確認它的鎖。一般 `def` 端點若之後還要等待工作執行緒，在取得執行緒時會再檢查一次，但只依據請求自己所知道的資訊：它最後一次續期成功的時間，以及是否有某次續期發現鎖已不存在。在這之間從 Redis 刪除的鎖，在那裡不會被察覺。

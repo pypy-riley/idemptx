@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:409f7d7d607e9cc5d99ba16a6973ae2212ce5479c0ef18c37d8a1cc7e88c9786 -->
+<!-- source: README.md sha256:e6b2056d2d81e69e1a8777d4dc6f9c8ed84dcb6d9b23573dc471341c16f35648 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -81,12 +81,12 @@ async def create_order(request: Request):
 | 场景 | 异常 | 状态码 | 额外响应头 |
 |---|---|---|---|
 | 缺少 `Idempotency-Key` 请求头（且 `required=True`） | `MissingKeyException` | `400` | |
-| 同一个键被用于不同的请求 | `ConflictRequestException` | `422` | |
+| 同一个键被用于签名不同的请求（且 `validate_signature=True`） | `ConflictRequestException` | `422` | |
 | 该键仍在被另一个请求处理 | `RequestInProgressException` | `409` | `Retry-After: 1` |
 
 响应体采用 FastAPI 惯用的错误格式，例如 `{"detail": "Missing Idempotency-Key"}`。每个异常还提供 `status_code`、`detail` 和 `headers`，你可以用它们自行构造响应。
 
-如果 `key_scope` 抛出 `HTTPException` 以外的异常，或者返回无效的范围，请求会以 `RuntimeError` 失败；无论是否安装了处理器，结果都是 `500`：参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
+`key_scope` 抛出的 `HTTPException` 会原样到达客户端。如果它抛出其他任何异常，或者返回的值不是有效的范围（不是空白、并且能以 UTF-8 编码的字符串），请求会以 `RuntimeError` 失败；无论是否安装了处理器，结果都是 `500`：参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
 
 请求比较的对象是其键所存储的响应，因此在带有该键的第一个请求仍在执行时，发来的另一个不同请求会得到 `409`（设置了 `wait_timeout` 时则会等待），而不是 `422`。第一个响应存储之后，它才会得到 `422`；如果那个响应不会被缓存（参见 `cache_status_codes`），它则会作为一个新请求执行。
 
@@ -118,12 +118,12 @@ async def create_order(request: Request):
 - `key_ttl`（默认 `3600`，即 1 小时）：已完成的响应保留在缓存中以供重放的秒数。必须大于 0。参见[如何选择 `key_ttl`](#如何选择-key_ttl)。
 - `wait_timeout`（默认 `0`）：当另一个请求持有同一个键的锁时，最多等待这么多秒（每 0.1 秒检查一次）：该请求的缓存响应一出现就立即重放；如果那个请求释放了键却没有缓存任何响应（它失败了，或者它的响应不会被缓存），本请求会接管这个键并执行端点。`0` 会立即以 `RequestInProgressException`（409）响应；等待结束时另一个请求仍持有锁的，也是如此。
 - `validate_signature`（默认 `True`）：将请求的哈希与该键存储的哈希进行比较，两者不同时抛出 `ConflictRequestException`（422）。哈希涵盖 HTTP 方法、路径、按名称排序的查询参数、原始请求体字节，以及 `signature_headers` 中列出的请求头。设为 `False` 时不计算哈希，任何复用某个键的请求都会拿到缓存的响应，无论是谁发送的（使用 `key_scope` 时，则是任何范围相同的请求）。
-- `signature_headers`（默认 `('authorization', 'cookie')`）：纳入签名的请求头（不区分大小写）。使用默认值时，其他用户复用某个键会得到 422，而不是第一个用户的响应；除非 `key_scope` 让这两个用户的范围不同，这时第二个用户的请求会作为新请求执行。缩减这个列表之前，请先阅读下文“限制”中的“用户之间的隔离”，并加入你的客户端用于身份验证的其他任何请求头。它必须是由名称组成的序列，不能是单个字符串。
+- `signature_headers`（默认 `('authorization', 'cookie')`）：纳入签名的请求头（不区分大小写）。使用默认值时，用其他凭据（另一个用户的令牌或会话 cookie）复用某个键的请求会得到 422，而不是第一个响应；除非 `key_scope` 让这两个请求的范围不同，这时第二个请求会作为新请求执行。发送相同凭据的用户，例如共用同一个 API 密钥的团队成员，签名也相同。缩减这个列表之前，请先阅读下文“限制”中的“用户之间的隔离”，并加入你的客户端用于身份验证的其他任何请求头。它必须是由名称组成的序列，不能是单个字符串。
 - `cache_status_codes`（默认 `range(100, 500)`，即 5xx 以外的全部）：其响应会被缓存并重放的状态码。其他状态码的响应仍会返回，但不会被缓存，因此用同一个键重试时会再次执行端点。例如 `range(200, 300)` 只缓存成功的响应，`range(100, 600)` 则缓存全部。
 - `lock_ttl`（默认 `30`）：端点执行期间，请求对其键所持有的锁的存活时间，单位为秒（须大于 0）。只要请求仍在处理，锁就会每 `lock_ttl / 3` 秒续期一次，因此端点的执行时间可以超过 `lock_ttl`；`lock_ttl` 只限定崩溃或卡住的进程最多让这个键保持锁定多久。在那之后，用同一个键重试会再次执行端点。
 - `on_cache_error`（默认 `'hold_lock'`）：端点返回了要缓存的响应，但无法确认响应已存储时（因为后端抛出了异常，或者请求在此期间被取消，参见下文“存储失败”），锁如何处理。`'hold_lock'` 会尝试保留锁直到 `lock_ttl` 到期，因此在这段时间内的重试会得到 `RequestInProgressException`（409），而不是再次执行端点。`'release_lock'` 会尝试立即释放锁（fail-open：除非响应实际上已经存储，否则重试会再次执行端点）。两者都只作用于本请求仍持有的锁。
 - `required`（默认 `True`）：设为 `False` 时，没有 `Idempotency-Key` 请求头的请求会照常执行端点，不加锁也不缓存，而不是抛出 `MissingKeyException`（400）。
-- `key_scope`（默认 `None`，仅限关键字）：一个函数，接收请求并返回它的范围，即一个字符串，例如已认证的用户或租户的 ID。范围不同的请求绝不会共用锁或缓存的响应。每个带有 `Idempotency-Key` 的请求都会调用它一次。设为 `None` 时，键与不使用这个选项时相同。参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
+- `key_scope`（默认 `None`，仅限关键字）：一个函数，接收请求并返回它的范围：一个不是空白、并且能以 UTF-8 编码的字符串，例如已认证的用户或租户的 ID。范围不同的请求绝不会共用锁或缓存的响应。每个带有 `Idempotency-Key` 的请求都会调用它一次。设为 `None` 时，键与不使用这个选项时相同。参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
 
 ### 如何选择 `key_ttl`
 
@@ -231,13 +231,17 @@ async def create_order(request: Request):
     return {'status': 'created'}
 ```
 
+在默认的签名检查（`validate_signature=True`）下，并且已调用 `install_exception_handlers(app)` 时，请求的处理方式如下：
+
 | 请求 | 结果 |
 |---|---|
 | 没有 `Idempotency-Key` | 不调用 `key_scope`。`required=True` 时返回 `400`；`required=False` 时执行端点，不加锁也不缓存。 |
-| `key_scope` 抛出 `HTTPException` | 该异常的响应，例如带有 `WWW-Authenticate` 响应头的 `401`。请求不会读取缓存、获取锁或执行端点。 |
-| `key_scope` 抛出其他异常，或者返回的不是非空白字符串 | `500`（`RuntimeError`，无论是否使用 `install_exception_handlers`），并在日志中记录一个错误。请求不会读取缓存、获取锁或执行端点。 |
-| 范围和键都与已存储的响应相同 | 重放已存储的响应（`X-Idempotency-Status: hit`）；如果请求与已存储的请求不同，则为 `422`。第一个请求执行期间：`409`，或者在设置了 `wait_timeout` 时等待。 |
+| `key_scope` 抛出 `HTTPException` | 该异常的响应，例如带有 `WWW-Authenticate` 响应头的 `401`，idemptx 的日志中不会有任何记录。请求不会读取缓存、获取锁或执行端点。 |
+| `key_scope` 抛出其他异常，或者没有返回有效的范围 | `500`（`RuntimeError`，无论是否使用 `install_exception_handlers`），并在日志中记录一个错误。请求不会读取缓存、获取锁或执行端点。 |
+| 范围和键都与已存储的响应相同 | 重放已存储的响应（`X-Idempotency-Status: hit`）；如果请求的签名与已存储的请求不同，则为 `422`。第一个请求执行期间：`409`，或者在设置了 `wait_timeout` 时等待。 |
 | 范围不同、键相同 | 新请求（`new`）：它不会等待另一个范围的请求，不会与之冲突，也不会重放它。 |
+
+有效的范围是既不是空字符串、也不是只有空白字符，并且能以 UTF-8 编码的字符串：例如含有孤立代理字符（lone surrogate）的字符串就不是。没有使用 `install_exception_handlers` 时，`400`、`409` 和 `422` 都会变成 `500`（参见[错误响应](#-错误响应)）。设置 `validate_signature=False` 时，范围和键都与已存储的响应相同的请求会得到该响应，无论它的签名是什么。
 
 需要注意的事项：
 
@@ -251,7 +255,7 @@ async def create_order(request: Request):
 - **一个 `Request` 参数**。和任何使用 `@idempotent` 的端点一样，端点需要一个标注为 `Request` 的参数；函数收到的就是那个请求。
 - **挂载的应用**。用 `app.mount(...)` 挂载的子应用不会运行它所挂载到的应用的依赖项（`FastAPI(dependencies=[...])`）：请在子应用或它的路由上声明设置 `request.state` 的依赖项，否则它每个带有键的请求都会得到 `500`。中间件则会覆盖挂载的应用。
 - **除非会阻塞，否则使用 `async def`**。`async def` 函数在事件循环上运行。普通的 `def` 函数在工作线程中运行，每个事件循环同时最多 40 个，与运行普通 `def` 端点和依赖项的线程池相互独立。只读取 `request.state` 或 `request.user` 的函数最好写成 `async def`。如果函数返回可等待对象（awaitable），idemptx 会等待它一次。每个带有键的请求都会运行它，重放也包括在内，所以请让它保持快速并且没有副作用。
-- **隐私**。idemptx 只把范围哈希进键中：它既不会把范围写入日志，也不会存储它。函数失败时，idemptx 会在日志中记录一个错误，包含函数的名称、路由的路径模板、出了什么问题，以及异常或返回值的类型，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含范围、异常的消息或它的 traceback。
+- **隐私**。idemptx 只把范围哈希进键中：它既不会把范围写入日志，也不会存储它。函数失败时（抛出 `HTTPException` 以外的异常，或者没有返回有效的范围；`HTTPException` 会原样到达客户端，也不会记录到日志），idemptx 会在日志中记录一个错误，包含函数的名称、路由自身的路径模板、出了什么问题，以及异常或返回值的类型，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含范围、异常的消息或它的 traceback。路径模板是路由在它自己的应用中的模板：对于用 `app.mount('/tenants/{tenant}', ...)` 挂载的应用，挂载匹配到的那段路径（例如租户的名称）不会记录到日志。
 
 **配合 `key_scope` 使用 `signature_headers`**：在同一个范围内，签名检查仍然适用，所以除非你有理由更改，请保留默认值 `('authorization', 'cookie')`。使用默认值时，用更新后的访问令牌发送的重试会得到 `422`，和没有 `key_scope` 时一样。如果范围是已认证的用户，你可以去掉 `authorization`，即 `signature_headers=('cookie',)`，让这样的重试改为拿到已存储的响应，但前提是响应可以交给该用户的每一个令牌和会话：重试收到的响应与存储时完全相同，包括响应体和 `Set-Cookie` 响应头，因此权限较少的会话，或者另一台设备上的会话，会收到第一个会话拿到的内容。只有在相同的条件下才去掉 `cookie`，并保留你的响应所依赖的其他任何请求头。
 
@@ -259,7 +263,8 @@ async def create_order(request: Request):
 
 - 同时更改为该端点提供服务的每一个进程，或者对请求进行路由，让同一个操作的所有尝试都到达设置相同的进程：设置不同的进程看不到彼此的锁。
 - 在该端点没有请求正在处理时进行更改，或者在客户端可能重试的期间内，持续把更改之前开始的操作的请求发送到使用旧设置的进程。
-- 如[锁的已知限制](#锁的已知限制)所述，在记录该副作用的系统中也要防止不能发生两次的事情：把 `Idempotency-Key` 传给支持幂等键的支付服务商，或者在同一个数据库事务中记录该操作的唯一 ID，让再次执行端点的重试无法重复它的副作用。
+- 如[锁的已知限制](#锁的已知限制)所述，在记录该副作用的系统中也要防止不能发生两次的事情，让再次执行端点的重试无法重复它的副作用：在同一个数据库事务中记录该操作的唯一 ID，或者把该操作的 ID 交给支持幂等键的支付服务商。只有当服务商按与你的范围相同的身份把键分开时，例如每个租户都有自己的服务商账户，才把 `Idempotency-Key` 原样传给它：通过多个租户共用的账户，发送相同键的两个租户会得到同一个操作的结果。否则，请传递一个在租户之间、操作之间都不同，并且每次尝试都相同的 ID，例如 `json.dumps([tenant_id, idempotency_key])`，或者客户端每次尝试都会发送的订单 ID。
+- 变更之前开始的操作沿用它们原来的下游 ID：如果你传给服务商的值会随设置改变，那么无论是启用 `key_scope` 还是再次停用它，这些操作的重试都要继续使用之前的 ID。
 
 ### 锁与并发
 
@@ -424,7 +429,7 @@ async def create_something(request: Request):
 - **Request 参数**：端点需要一个类型注解为 `Request` 的参数，名称无所谓。`async def` 和普通 `def` 端点都受支持（普通函数与在 FastAPI 中一样，在线程池中运行）。
 - **返回值**：你返回的 `Response` 会原样缓存。其他任何值（dict、list、Pydantic 模型）都会由装饰器按 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 选项）、`response_class` 和 `status_code`。由端点（`response: Response`）或其依赖项在 FastAPI 的临时 `Response` 上设置的状态码、响应头和 cookie，会完全按照 FastAPI 的方式应用，而且在那里设置的 5xx 不会被缓存。为了在端点没有声明那个响应时也能拿到它，装饰器会在 FastAPI 检查的函数签名中加入一个隐藏的仅限关键字参数（`_idemptx_response`，如果端点已经有同名参数，则加上数字后缀）；它不会出现在 OpenAPI schema 中。与 FastAPI 一样，当端点自己返回 `Response` 时，对那个临时响应所做的修改会被忽略。被装饰的函数始终是协程函数（coroutine function），端点是普通 `def` 时也一样，因此直接调用它会返回一个协程。await 这个协程会得到 `Response`；如果在被装饰的函数自身的路由之外调用它，端点返回的值如果不是 `Response`，会被渲染为普通 JSON。例外是 `required=False` 且请求没有 `Idempotency-Key` 的情况：此时端点会在不加锁、也不缓存的情况下执行（参见 `required`），而 await 得到的是端点自己的返回值，原样不变，例如一个 `dict`。
 - **重放的内容**：完全相同的响应体字节、状态码和响应头，并保持原来的顺序（包括重复的响应头，例如多个 `Set-Cookie`）。只有 `Content-Length` 不会存储：它会根据响应体重新计算，并排在存储的响应头之后。`StreamingResponse` 和 `FileResponse` 绝不会被缓存：它们会被直接透传，每个端点记录一次警告，因此重试会再次执行端点。抛出的异常（例如 `HTTPException`）也不会被缓存。
-- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。在响应没有被缓存、或端点抛出异常之后，重试会再次执行端点，因此会重复第一次尝试在失败前已经做过的事，例如一笔确认信息丢失的扣款：如果执行这类变更的服务支持幂等键，请把 `Idempotency-Key` 传给它，或者在记录这项变更的地方去重。
+- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。在响应没有被缓存、或端点抛出异常之后，重试会再次执行端点，因此会重复第一次尝试在失败前已经做过的事，例如一笔确认信息丢失的扣款：如果执行这类变更的服务支持幂等键，请把 `Idempotency-Key` 传给它，或者在记录这项变更的地方去重。使用 `key_scope` 时，只有当该服务按与范围相同的身份把键分开时，才把键原样传给它（参见“启用、更改或停用 `key_scope`”）。
 - **请求签名**：HTTP 方法、路径、查询参数（按名称排序）、原始请求体，以及 `signature_headers` 中列出的请求头（默认：`('authorization', 'cookie')`）。其他请求头（`User-Agent`、追踪 ID 等）在重试之间可能会变化。设置 `validate_signature=False` 时不计算签名，新的响应也不会带有 `X-Idempotency-Signature`。
 - **用户之间的隔离**：没有 `key_scope` 时，缓存键只由 HTTP 方法、路径和 `Idempotency-Key` 组成，并不包含用户。这时，两个用户发送相同的键时，防止一个用户拿到另一个用户的缓存响应（包括响应体和 `Set-Cookie`，均原样重放）的机制是签名检查，而它只有在凭据位于 `signature_headers` 中时才有效。使用 `key_scope` 时，范围不同的请求绝不会共用缓存的响应，下面的内容只适用于范围相同的请求（参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)）：
   - `Cookie` 包含在默认值中，使基于 cookie 的会话和 `Authorization` 一样得到隔离：其他用户复用该键时会得到 `ConflictRequestException`（配合 `install_exception_handlers` 时为 422），而不是第一个用户的响应。
@@ -437,7 +442,7 @@ async def create_something(request: Request):
 
 ### 锁的已知限制
 
-锁是一种租约：除非持有它的请求及时续期，否则它只存活 `lock_ttl`。idemptx 只在请求的租约有效时才启动端点，但租约无法让端点的副作用恰好只发生一次。如果某件事绝不能发生两次（从银行卡扣款、发货），请同时在存储该副作用的系统中强制保证，例如在同一个数据库事务中对幂等键设置唯一约束，或者使用由该系统检查的 fencing token。
+锁是一种租约：除非持有它的请求及时续期，否则它只存活 `lock_ttl`。idemptx 只在请求的租约有效时才启动端点，但租约无法让端点的副作用恰好只发生一次。如果某件事绝不能发生两次（从银行卡扣款、发货），请同时在存储该副作用的系统中强制保证，例如在同一个数据库事务中对幂等键设置唯一约束（使用 `key_scope` 时，则是对键加上范围中的身份，例如租户 ID，一起设置），或者使用由该系统检查的 fencing token。
 
 - **锁丢失时，第二个请求就会执行**。如果锁在端点执行期间消失，用同一个键重试会在同一时间再次执行端点。以下情况会导致这种结果：Redis 丢失了锁（未开启持久化时重启、故障转移到尚未收到该锁的副本、在 `maxmemory` 下被淘汰）、Redis 无法连接的时间超过锁的剩余存活时间、有其他程序删除了锁，或者进程卡住（长时间暂停、事件循环被阻塞、Redis 连接卡住）太久而来不及续期租约。idemptx 会记录丢失的锁（`Lost idempotency lock ...`），而丢失锁的请求，在另一个请求持有锁或已存储响应时，不会存储自己的响应。要防止 Redis 淘汰锁，参见 [Redis 兼容性](#-redis-兼容性)中的“内存上限与淘汰”。
 - **端点开始前的最后一次检查只在本地进行**。请求在启动端点之前，会向后端确认它的锁。普通 `def` 端点如果之后还要等待工作线程，在获得线程时会再检查一次，但只依据请求自己掌握的信息：它最后一次续期成功的时间，以及是否有某次续期发现锁已不存在。在此期间从 Redis 删除的锁，在那里不会被发现。

@@ -86,17 +86,18 @@ answers them with the status codes recommended by the IETF draft
 [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
 Without it, FastAPI treats them as unhandled errors and the client gets a `500 Internal Server Error`.
 
-| Situation                                              | Exception                    | Status | Extra headers    |
-|--------------------------------------------------------|------------------------------|--------|------------------|
-| `Idempotency-Key` header missing (and `required=True`) | `MissingKeyException`        | `400`  |                  |
-| Key reused with a different request                    | `ConflictRequestException`   | `422`  |                  |
-| Key still being processed by another request           | `RequestInProgressException` | `409`  | `Retry-After: 1` |
+| Situation                                                                 | Exception                    | Status | Extra headers    |
+|---------------------------------------------------------------------------|------------------------------|--------|------------------|
+| `Idempotency-Key` header missing (and `required=True`)                    | `MissingKeyException`        | `400`  |                  |
+| Key reused with another request signature (and `validate_signature=True`) | `ConflictRequestException`   | `422`  |                  |
+| Key still being processed by another request                              | `RequestInProgressException` | `409`  | `Retry-After: 1` |
 
 The body has FastAPI's usual error shape, e.g. `{"detail": "Missing Idempotency-Key"}`. Every exception also exposes
 `status_code`, `detail` and `headers`, so you can build your own response from them.
 
-A `key_scope` that raises an exception other than `HTTPException`, or returns an invalid scope, makes the request fail
-with a `RuntimeError`, a `500` whether the handler is installed or not: see
+An `HTTPException` that `key_scope` raises reaches the client as it is. Any other exception it raises, or a value it
+returns that is not a valid scope (a string that is not blank and can be encoded as UTF-8), makes the request fail with
+a `RuntimeError`, a `500` whether the handler is installed or not: see
 [Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope).
 
 A request is compared with the response stored for its key, so a different request sent while the first one with
@@ -147,10 +148,11 @@ passed by name; `user_scope` stands for a function such as the one in
   request that reuses a key gets the cached response, whoever sends it (with `key_scope`, any request with the same
   scope).
 - `signature_headers` (default `('authorization', 'cookie')`): Request headers (case-insensitive) included in the
-  signature. With the default, another user who reuses a key gets a 422 instead of the first user's response, unless
-  `key_scope` gives the two users different scopes: the second user's request then runs as a new one. Read
-  *Isolation between users* under Limitations below before narrowing it, and add any other header your clients
-  authenticate with. It must be a sequence of names, not a single string.
+  signature. With the default, a request that reuses a key with other credentials (another user's token or session
+  cookie) gets a 422 instead of the first response, unless `key_scope` gives the two requests different scopes: the
+  second one then runs as a new request. Users who send the same credentials, such as an API key that a team shares,
+  have the same signature. Read *Isolation between users* under Limitations below before narrowing it, and add any
+  other header your clients authenticate with. It must be a sequence of names, not a single string.
 - `cache_status_codes` (default `range(100, 500)`, i.e. everything but 5xx): Status codes whose responses are cached
   and replayed. A response with another status is still returned, but not cached, so a retry with the same key runs
   the endpoint again. For example `range(200, 300)` caches only successes and `range(100, 600)` caches everything.
@@ -166,10 +168,11 @@ passed by name; `user_scope` stands for a function such as the one in
   lock that this request still holds.
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
-- `key_scope` (default `None`, keyword-only): A function that takes the request and returns its scope, a string such
-  as the ID of the authenticated user or tenant. Requests with different scopes never share a lock or a cached
-  response. It is called once for each request with an `Idempotency-Key`. With `None`, keys are the same as without
-  this option. See [Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope).
+- `key_scope` (default `None`, keyword-only): A function that takes the request and returns its scope: a string that
+  is not blank and can be encoded as UTF-8, such as the ID of the authenticated user or tenant. Requests with
+  different scopes never share a lock or a cached response. It is called once for each request with an
+  `Idempotency-Key`. With `None`, keys are the same as without this option. See
+  [Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope).
 
 ### Choosing `key_ttl`
 
@@ -312,13 +315,21 @@ async def create_order(request: Request):
     return {'status': 'created'}
 ```
 
-| Request                                                                      | What happens                                                                                                                                                                                |
-|------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| No `Idempotency-Key`                                                         | `key_scope` is not called. With `required=True`, a `400`; with `required=False`, the endpoint runs, with no lock and no caching.                                                            |
-| `key_scope` raises an `HTTPException`                                        | That exception's response, e.g. a `401` with its `WWW-Authenticate` header. The request does not read the cache, take the lock or run the endpoint.                                         |
-| `key_scope` raises anything else, or returns anything but a non-blank string | A `500` (a `RuntimeError`, whether `install_exception_handlers` is used or not), and an error in the log. The request does not read the cache, take the lock or run the endpoint.           |
-| Same scope and key as a stored response                                      | The stored response is replayed (`X-Idempotency-Status: hit`), or a `422` if the request differs from the stored one. While the first request runs: a `409`, or a wait with `wait_timeout`. |
-| Another scope, same key                                                      | A new request (`new`): it does not wait for, conflict with or replay the other scope's request.                                                                                             |
+With the default signature check (`validate_signature=True`) and `install_exception_handlers(app)`, a request goes as
+follows:
+
+| Request                                                     | What happens                                                                                                                                                                                                       |
+|-------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| No `Idempotency-Key`                                        | `key_scope` is not called. With `required=True`, a `400`; with `required=False`, the endpoint runs, with no lock and no caching.                                                                                   |
+| `key_scope` raises an `HTTPException`                       | That exception's response, e.g. a `401` with its `WWW-Authenticate` header, and nothing in idemptx's log. The request does not read the cache, take the lock or run the endpoint.                                  |
+| `key_scope` raises anything else, or returns no valid scope | A `500` (a `RuntimeError`, whether `install_exception_handlers` is used or not), and an error in the log. The request does not read the cache, take the lock or run the endpoint.                                  |
+| Same scope and key as a stored response                     | The stored response is replayed (`X-Idempotency-Status: hit`), or a `422` if the request's signature differs from the stored one's. While the first request runs: a `409`, or a wait with `wait_timeout`.          |
+| Another scope, same key                                     | A new request (`new`): it does not wait for, conflict with or replay the other scope's request.                                                                                                                    |
+
+A valid scope is a string that is neither empty nor whitespace only, and that can be encoded as UTF-8: a string with
+a lone surrogate, for example, is not one. Without `install_exception_handlers`, the `400`, `409` and `422` are `500`s
+(see [Error Responses](#-error-responses)). With `validate_signature=False`, a request with the same scope and key as
+a stored response gets that response, whatever its signature.
 
 What to keep in mind:
 
@@ -355,10 +366,14 @@ What to keep in mind:
   dependencies. A function that only reads `request.state` or `request.user` is best written as `async def`. If the
   function returns an awaitable, idemptx awaits it once. It runs for each request with a key, replays included, so keep
   it fast and free of side effects.
-- **Privacy.** idemptx only hashes the scope into the key: it neither logs nor stores it. When the function fails,
-  idemptx logs one error with the function's name, the route's path template, what went wrong and the type of the
-  exception or of the value returned, e.g. `key_scope user_scope failed for POST /payments: raised (LookupError)`, but
-  not the scope, the exception's message or its traceback.
+- **Privacy.** idemptx only hashes the scope into the key: it neither logs nor stores it. When the function fails
+  (raises anything but an `HTTPException`, which reaches the client as it is and is not logged, or returns no valid
+  scope), idemptx logs one error with the function's name, the route's own path template, what went wrong and the
+  type of the exception or of the value returned, e.g.
+  `key_scope user_scope failed for POST /payments: raised (LookupError)`, but not the scope, the exception's message or
+  its traceback. The path template is that of the route in its own application: for an application mounted with
+  `app.mount('/tenants/{tenant}', ...)`, the part of the path that the mount matched, such as the tenant's name, is not
+  logged.
 
 **`signature_headers` with `key_scope`.** Within a scope, the signature check still applies, so keep the default,
 `('authorization', 'cookie')`, unless you have a reason to change it. With the default, a retry sent with a renewed
@@ -382,9 +397,16 @@ as long as it runs, and a client may retry later than `key_ttl`. So:
 - Make the change while no request of the endpoint is in progress, or keep sending the requests of operations started
   before the change to processes with the old setting, for as long as clients may retry them.
 - Protect what must not happen twice in the system that records it as well, as described under
-  [Known limitations of the lock](#known-limitations-of-the-lock): pass the `Idempotency-Key` on to a payment provider
-  that supports idempotency keys, or record a unique ID of the operation in the same database transaction, so that a
-  retry that runs the endpoint again cannot repeat its side effect.
+  [Known limitations of the lock](#known-limitations-of-the-lock), so that a retry that runs the endpoint again cannot
+  repeat its side effect: record a unique ID of the operation in the same database transaction, or give a payment
+  provider that supports idempotency keys an ID of the operation. Pass it the `Idempotency-Key` as it is only if the
+  provider keeps keys apart by the same identity as your scope, e.g. each tenant has a provider account of its own:
+  through an account that several tenants share, two tenants that send the same key would get one operation's result.
+  Otherwise, pass an ID that differs between tenants and between operations and stays the same for every attempt,
+  such as `json.dumps([tenant_id, idempotency_key])` or the ID of an order that the client sends with each attempt.
+- Operations started before the change keep their downstream ID: if what you pass to the provider changes with the
+  setting, keep passing the earlier ID for the retries of those operations, whether you turn `key_scope` on or turn it
+  off again.
 
 ### Lock and concurrency
 
@@ -679,7 +701,7 @@ before `validate_signature` was turned off.
 - **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
 - **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. The decorated function is always a coroutine function, also when the endpoint is a plain `def`, so calling it directly returns a coroutine. Awaiting it gives the `Response`; if the function is called outside its own route, a value the endpoint returns other than a `Response` is rendered as plain JSON. The exception is `required=False` with a request that has no `Idempotency-Key`: the endpoint then runs with no lock and no caching (see `required`), and awaiting gives the endpoint's own return value as it is, e.g. a `dict`.
 - **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
-- **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything. A retry after a response that was not cached, or after the endpoint raised an exception, runs the endpoint again, and so repeats whatever the first attempt did before it failed, e.g. a charge whose confirmation was lost: pass the `Idempotency-Key` on to the service that makes such a change if it supports idempotency keys, or deduplicate where the change is recorded.
+- **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything. A retry after a response that was not cached, or after the endpoint raised an exception, runs the endpoint again, and so repeats whatever the first attempt did before it failed, e.g. a charge whose confirmation was lost: pass the `Idempotency-Key` on to the service that makes such a change if it supports idempotency keys, or deduplicate where the change is recorded. With `key_scope`, pass the key on as it is only if that service keeps keys apart by the same identity as the scope (see *Turning `key_scope` on, changing it or turning it off*).
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.
 - **Isolation between users**: without `key_scope`, the cache key is only the method, the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is then the signature check, which only works if the credentials are in `signature_headers`. With `key_scope`, requests with different scopes never share a cached response, and what follows applies only to requests with the same scope (see [Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope)):
   - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
@@ -695,8 +717,9 @@ before `validate_signature` was turned off.
 The lock is a lease: it lives for `lock_ttl` unless the request that holds it refreshes it in time. idemptx starts the
 endpoint only while its request's lease is valid, but a lease cannot make the endpoint's side effects happen exactly
 once. If something must never happen twice (charging a card, shipping an order), enforce it also in the system that
-stores that side effect, for example with a unique constraint on the idempotency key in the same database
-transaction, or with fencing tokens checked by that system.
+stores that side effect, for example with a unique constraint on the idempotency key (with `key_scope`, on the key
+together with the identity in the scope, such as the tenant ID) in the same database transaction, or with fencing
+tokens checked by that system.
 
 - **A lost lock lets a second request run.** If the lock disappears while the endpoint runs, a retry with the same
   key runs the endpoint again, at the same time. This happens when Redis loses the lock (a restart without
