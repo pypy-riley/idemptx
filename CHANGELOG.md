@@ -13,27 +13,30 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ### Fixed
 
-- The response of a plain `def` endpoint was not stored when an anyio cancel scope cancelled its request while the
-  endpoint ran: a request-timeout middleware built on `anyio.CancelScope`, or Starlette's `BaseHTTPMiddleware` when
-  its `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising
-  `TimeoutError`). The endpoint ran to its end, but a retry with the same key got `409` until `lock_ttl` expired and
-  then ran the endpoint again (`on_cache_error='hold_lock'`, the default), or ran it again at once
-  (`'release_lock'`). anyio cancels a request again at every await for as long as it is in the cancelled scope, and
-  that interrupted storing the response; the server cancels a request once (e.g. when it shuts down), and its
-  cancellation did not (#20).
+- In 0.3.0, cancelling an anyio cancel scope while a plain `def` endpoint was running could interrupt storage of its
+  response. Such a cancellation can come from a request-timeout middleware built on `anyio.CancelScope`, or from
+  Starlette's `BaseHTTPMiddleware` when its `dispatch` gives up on `call_next` (e.g.
+  `asyncio.wait_for(call_next(request), timeout)` raising `TimeoutError`). A write already sent could still succeed.
+  If no response was stored, a retry could run the endpoint again after the lock expired (the default `hold_lock`
+  policy) or as soon as the lock was released (`release_lock`). anyio cancels a request again at each unshielded
+  cancellation checkpoint for as long as it is in the cancelled scope, and that could interrupt storing the response;
+  the server cancels a request once (e.g. when it shuts down), and its cancellation did not (#20).
   - The request now tries to store the response before the cancellation goes through, whatever cancelled it, and a
     retry replays it if it was stored; if storing it cannot be confirmed, `on_cache_error` applies. The same goes for
     an `async def` endpoint that returns its value although an anyio cancel scope cancelled its request, as one does
-    whose last `await` is `run_in_threadpool`; one that awaits again after that work is interrupted there, as before.
+    whose last `await` is `run_in_threadpool`. If the endpoint reaches another unshielded cancellation checkpoint
+    before returning, it is interrupted there, as before.
   - The request waits at most 5 seconds for serializing and storing that response, then, as before, at most 5
     seconds for settling the lock: at most 10 seconds in all once the endpoint has returned, not counting the time the
     endpoint itself runs. These limits hold while the event loop can run other work: code that blocks it, such as a
     response class whose `render` runs for a long time, delays them, so the response may still be stored once the
-    time is up, and the lock is settled that much later. Since the request now stores that response before the
-    cancellation goes through, a timeout middleware that waits for the whole app answers a few milliseconds later than
-    before with a local Redis. A request cancelled by the server used to wait for that write without limit. If the
-    request stops waiting before the response is serialized, `on_cache_error` applies as well, and the response is not
-    stored afterwards.
+    time is up, and the lock is settled that much later. A timeout middleware that waits for the whole app to finish
+    may respond later because the request now waits for the attempt to store the response. A request cancelled by the
+    server used to wait for that write without limit. If the request stops waiting while rendering is still in
+    progress, `on_cache_error` applies as well: the default `hold_lock` policy now tries to keep the lock until it
+    expires instead of releasing it. No write starts afterwards. A return value that fails to render while the request
+    is still waiting releases the lock, as before, and a write already sent when the request stops waiting may still
+    complete.
   - While a `def` endpoint kept running after such a cancellation, its request woke up on every iteration of the
     event loop, keeping it busy. Fixed.
 - A request cancelled while it settled its lock, or while its endpoint ran, did not always end with that
