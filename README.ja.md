@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
+<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -217,6 +217,37 @@ idemptx は、渡されたクライアントをそのまま使います。プロ
   | 8.x | 10 | なし | 5 秒 |
 
   リクエストは `lock_ttl / 3` 秒ごとにロックを更新します（デフォルトの `lock_ttl=30` では 10 秒）。1 つのコマンドがすべてのリトライを含めてその時間内に余裕をもって終わるように、`socket_timeout` を選んでください。そうしないと、停止した接続がロックの期限切れまで更新を妨げ、その後の同じキーでのリトライがエンドポイントを 2 回目に実行することになります。リトライは、到達できない Redis への呼び出しが失敗するまでの時間も長くします。また、`wait_timeout` が呼び出しを途中で打ち切ることはありません。バージョン間で変わるデフォルトに頼るのではなく、`retry` と `socket_timeout` をクライアントに自分で設定してください。
+
+  リトライは、Redis の再起動やフェイルオーバーのときにも重要です。そのときクライアントのコネクションプールにある接続は閉じられ、リトライがないと、それぞれの接続での最初のコマンドが `ConnectionError` で失敗することがあります。idemptx にとってこれはストレージ障害です（「ストレージ障害」を参照）。リクエストはエンドポイントの実行前に `500` を受け取るため、何かが 2 回実行されることはありませんが、各プロセスは接続が置き換わるまで、いくつかのリクエストに `500` で応答します。テストでは、redis-py 4.5.5、4.6、5.3 の非同期クライアント（5.3 は `Redis(...)` で作成した場合のみ）と、redis-py 8.1 の `redis.asyncio.Redis.from_url(...)` でこれが起きました。同期クライアントは自動的に再接続しました。`ConnectionError` と `TimeoutError` に対してリトライすると、テストしたすべての redis-py バージョンでこれを回避できました。たとえば次のように、20～100 ms の間隔で 2 回リトライします。
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  非同期クライアントには `redis.asyncio.retry` の `Retry` が、同期クライアントには `redis.retry` の `Retry` が必要です。`Redis.from_url(...)` も同じ引数を受け取ります。`retry_on_error` は省かないでください。redis-py 4.x では、`retry` だけでは失敗を防げませんでした。これらのタイムアウトでは、コマンドとその 2 回のリトライは約 6 秒以内に終わります（3 回の試行で、それぞれ接続に最大 1 秒、読み取りに最大 1 秒）。これは、デフォルトの `lock_ttl=30` でのロック更新の間隔である 10 秒を十分に下回ります。`socket_connect_timeout` も設定してください。設定しないと、redis-py 8 は接続に最大 5 秒待ちます。
 - **メモリ上限とエビクション**：idemptx が保存するすべてのキーには TTL（キャッシュされたレスポンスには `key_ttl`、ロックには `lock_ttl`）があるため、Redis が `maxmemory` に達すると、`noeviction` 以外のどの `maxmemory-policy` でも、`volatile-*` ポリシーを含め、それらのキーがエビクションされる可能性があります。レスポンスがエビクションされると、リトライがエンドポイントを再度実行します。ロックがエビクションされると、最初のリクエストがまだエンドポイントを実行している間に、リトライがエンドポイントを実行します。最初のリクエストは、次の更新の時点でエンドポイントがまだ実行中であれば `Lost idempotency lock ...` をログに記録します。Redis 7.4 と 8.12 を `maxmemory` を超えるまで埋めたテストでは、エビクションを行うすべてのポリシーで保存済みのレスポンスがエビクションされ、`allkeys-lfu` と `volatile-lfu` 以外のすべてのポリシーでは、エンドポイントを実行中のリクエストのロックもエビクションされ、リトライがエンドポイントを 2 回目に実行しました。
 
   `noeviction` では、Redis はすべてのキーを保持し、代わりにメモリをさらに使う可能性のあるコマンドを拒否します。Redis は `OOM command not allowed when used memory > 'maxmemory'` と応答し、redis-py はこれを `ResponseError` の一種である `OutOfMemoryError` として送出します（redis-py 4.5.5 は通常の `ResponseError` を送出します）。

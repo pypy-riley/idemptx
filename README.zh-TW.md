@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
+<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -217,6 +217,37 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
   | 8.x | 10 | 無 | 5 秒 |
 
   請求每 `lock_ttl / 3` 秒續期一次鎖（預設 `lock_ttl=30` 時為 10 秒）。請選擇適當的 `socket_timeout`，讓一個指令連同所有重試都能遠在這段時間內結束：否則停滯的連線可能拖住續期，直到鎖過期，之後以同一個鍵重試就會第二次執行端點。重試也會讓對無法連線的 Redis 的呼叫拖得更久才失敗，而 `wait_timeout` 不會提前中止呼叫。與其依賴在不同版本間會改變的預設值，不如自行在用戶端上設定 `retry` 與 `socket_timeout`。
+
+  Redis 重新啟動或容錯移轉時，重試同樣重要：此時用戶端連線池中的連線都會被關閉，若沒有重試，每條連線上的第一個指令都可能以 `ConnectionError` 失敗。對 idemptx 而言，這屬於儲存失敗（請參閱「儲存失敗」）：請求會在端點執行之前得到 `500`，因此不會有任何東西執行兩次，但在連線被替換之前，每個行程都會以 `500` 回應幾個請求。在測試中，redis-py 4.5.5、4.6 與 5.3 的非同步用戶端（5.3 只在以 `Redis(...)` 建立時），以及 redis-py 8.1 的 `redis.asyncio.Redis.from_url(...)` 都發生了這種情況；同步用戶端則會自行重新連線。針對 `ConnectionError` 與 `TimeoutError` 進行重試，在測試過的每個 redis-py 版本上都避免了這個問題，例如重試兩次，間隔 20 到 100 毫秒：
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  非同步用戶端需要 `redis.asyncio.retry` 的 `Retry`，同步用戶端則需要 `redis.retry` 的 `Retry`，而 `Redis.from_url(...)` 接受相同的參數。請保留 `retry_on_error`：在 redis-py 4.x 上，只設定 `retry` 無法避免這個失敗。使用這些逾時設定時，一個指令連同 2 次重試會在約 6 秒內結束（三次嘗試，每次最多 1 秒連線、1 秒讀取），遠低於預設 `lock_ttl=30` 時兩次鎖續期之間的 10 秒。也請設定 `socket_connect_timeout`：否則 redis-py 8 最多會等待 5 秒來建立連線。
 - **記憶體上限與逐出**：idemptx 儲存的每個鍵都有 TTL（快取的回應是 `key_ttl`，鎖是 `lock_ttl`），因此一旦 Redis 達到 `maxmemory`，除了 `noeviction` 以外的任何 `maxmemory-policy` 都可能逐出它們，`volatile-*` 策略也不例外。回應被逐出後，重試會再次執行端點。鎖被逐出後，重試會在第一個請求仍在執行端點時執行端點；如果第一個請求的端點在下一次續期時仍在執行，第一個請求會記錄 `Lost idempotency lock ...`。在將 Redis 7.4 與 8.12 填滿超過 `maxmemory` 的測試中，每一種會逐出鍵的策略都逐出了已儲存的回應，而除了 `allkeys-lfu` 與 `volatile-lfu` 之外，也都逐出了端點正在執行的請求的鎖，使得重試第二次執行了端點。
 
   使用 `noeviction` 時，Redis 會保留每個鍵，改為拒絕可能使用更多記憶體的指令。它會回覆 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 會將其拋出為 `OutOfMemoryError`，也就是一種 `ResponseError`（redis-py 4.5.5 拋出的是一般的 `ResponseError`）：

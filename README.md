@@ -321,6 +321,47 @@ follows is what those settings mean for it.
   Retries also make a call to an unreachable Redis take longer before it fails, and `wait_timeout` does not cut a
   call short. Rather than rely on defaults that change between versions, set `retry` and `socket_timeout` on the
   client yourself.
+
+  Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
+  without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
+  failure (see *Storage failures*): the request gets a `500` before the endpoint runs, so nothing runs twice, but
+  every process answers a few requests with `500` until its connections are replaced. In a test, this happened with
+  the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with `Redis(...)`) and with
+  `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself. Retrying on
+  `ConnectionError` and `TimeoutError` avoided it with every redis-py version tested, e.g. twice, 20 to 100 ms apart:
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  The async client needs the `Retry` of `redis.asyncio.retry`, the sync client the one of `redis.retry`, and
+  `Redis.from_url(...)` takes the same arguments. Keep `retry_on_error`: with redis-py 4.x, `retry` alone did not
+  prevent the failure. With these timeouts, a command and its 2 retries end within about 6 s (three attempts of at
+  most 1 s to connect and 1 s to read), well within the 10 s between lock refreshes of the default `lock_ttl=30`.
+  Set `socket_connect_timeout` as well: redis-py 8 waits up to 5 s to connect otherwise.
 - **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
   a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
   policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it

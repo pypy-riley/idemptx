@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
+<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -217,6 +217,37 @@ idemptx verwendet den Client, den Sie übergeben, so wie er ist: Es ändert nie 
   | 8.x | 10 | keine | 5 s |
 
   Ein Request erneuert seinen Lock alle `lock_ttl / 3` Sekunden (10 s mit dem Standard `lock_ttl=30`). Wählen Sie `socket_timeout` so, dass ein Befehl samt aller Retries deutlich innerhalb dieser Zeit endet: Sonst kann eine hängende Verbindung die Erneuerungen aufhalten, bis der Lock abläuft, und ein Retry mit demselben Schlüssel führt den Endpoint dann ein zweites Mal aus. Retries verlängern auch die Zeit, bis ein Aufruf an ein nicht erreichbares Redis fehlschlägt, und `wait_timeout` bricht keinen Aufruf ab. Statt sich auf Standardwerte zu verlassen, die sich zwischen Versionen ändern, setzen Sie `retry` und `socket_timeout` selbst am Client.
+
+  Retries sind auch wichtig, wenn Redis neu startet oder ein Failover stattfindet: Die Verbindungen im Connection-Pool des Clients werden dann geschlossen, und ohne Retries kann der erste Befehl auf jeder von ihnen mit `ConnectionError` fehlschlagen. Für idemptx ist das ein Storage-Ausfall (siehe *Storage-Ausfälle*): Der Request erhält `500`, bevor der Endpoint läuft, sodass nichts zweimal läuft, aber jeder Prozess beantwortet einige Requests mit `500`, bis seine Verbindungen ersetzt sind. In einem Test geschah das mit dem asynchronen Client von redis-py 4.5.5, 4.6 und 5.3 (5.3 nur, wenn er mit `Redis(...)` erstellt wurde) und mit `redis.asyncio.Redis.from_url(...)` von redis-py 8.1; der synchrone Client verband sich von selbst neu. Retries bei `ConnectionError` und `TimeoutError` verhinderten das mit jeder getesteten redis-py-Version, z. B. zwei Retries im Abstand von 20 bis 100 ms:
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  Der asynchrone Client braucht die `Retry`-Klasse aus `redis.asyncio.retry`, der synchrone die aus `redis.retry`, und `Redis.from_url(...)` nimmt dieselben Argumente. Behalten Sie `retry_on_error` bei: Mit redis-py 4.x verhinderte `retry` allein den Fehler nicht. Mit diesen Timeouts enden ein Befehl und seine 2 Retries nach höchstens etwa 6 s (drei Versuche mit höchstens 1 s für den Verbindungsaufbau und 1 s zum Lesen), weit unter den 10 s zwischen Lock-Erneuerungen beim Standard `lock_ttl=30`. Setzen Sie auch `socket_connect_timeout`: Sonst wartet redis-py 8 bis zu 5 s auf den Verbindungsaufbau.
 - **Speicherlimit und Verdrängung**: Jeder Schlüssel, den idemptx speichert, hat eine TTL (`key_ttl` für eine gecachte Response, `lock_ttl` für einen Lock). Sobald Redis `maxmemory` erreicht, kann daher jede `maxmemory-policy` außer `noeviction` sie verdrängen, die `volatile-*`-Policies eingeschlossen. Eine verdrängte Response lässt einen Retry den Endpoint erneut ausführen. Ein verdrängter Lock lässt einen Retry den Endpoint ausführen, während der erste Request ihn noch ausführt; der erste Request protokolliert `Lost idempotency lock ...`, wenn sein Endpoint bei der nächsten Erneuerung noch läuft. In einem Test mit Redis 7.4 und 8.12, die über `maxmemory` hinaus gefüllt wurden, verdrängte jede verdrängende Policy gespeicherte Responses, und alle außer `allkeys-lfu` und `volatile-lfu` verdrängten auch den Lock eines Requests, dessen Endpoint lief, sodass ein Retry den Endpoint ein zweites Mal ausführte.
 
   Mit `noeviction` behält Redis jeden Schlüssel und lehnt stattdessen die Befehle ab, die mehr Speicher belegen können. Es antwortet `OOM command not allowed when used memory > 'maxmemory'`, was redis-py als `OutOfMemoryError` auslöst, eine Unterklasse von `ResponseError` (redis-py 4.5.5 löst direkt `ResponseError` aus):

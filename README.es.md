@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
+<!-- source: README.md sha256:71b5c7257bd4d5557a69d370a3b5a0f69ba0acbedcb817a6d1bccad8b80c132c -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -217,6 +217,37 @@ idemptx usa el cliente que usted le pasa tal como está: nunca cambia su protoco
   | 8.x | 10 | ninguno | 5 s |
 
   Una solicitud renueva su bloqueo cada `lock_ttl / 3` segundos (10 s con el valor por defecto `lock_ttl=30`). Elija `socket_timeout` de modo que un comando, con todos sus reintentos, termine con holgura dentro de ese plazo: de lo contrario, una conexión atascada puede retrasar las renovaciones hasta que el bloqueo expire, y entonces un reintento con la misma clave ejecuta el endpoint por segunda vez. Los reintentos también hacen que una llamada a un Redis inaccesible tarde más en fallar, y `wait_timeout` no interrumpe una llamada. En lugar de depender de valores por defecto que cambian entre versiones, configure usted mismo `retry` y `socket_timeout` en el cliente.
+
+  Los reintentos también importan cuando Redis se reinicia o hace una conmutación por error: en ese momento se cierran las conexiones del pool del cliente y, sin reintentos, el primer comando en cada una de ellas puede fallar con `ConnectionError`. Para idemptx es un fallo del almacenamiento (véase *Fallos del almacenamiento*): la solicitud obtiene un `500` antes de que se ejecute el endpoint, así que nada se ejecuta dos veces, pero cada proceso responde a unas cuantas solicitudes con `500` hasta que se reemplazan sus conexiones. En una prueba, esto ocurrió con el cliente asíncrono de redis-py 4.5.5, 4.6 y 5.3 (5.3 solo cuando se crea con `Redis(...)`) y con `redis.asyncio.Redis.from_url(...)` de redis-py 8.1; el cliente síncrono se reconectó por sí solo. Reintentar ante `ConnectionError` y `TimeoutError` lo evitó con todas las versiones de redis-py probadas, p. ej., dos veces, con 20 a 100 ms de separación:
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  El cliente asíncrono necesita el `Retry` de `redis.asyncio.retry`, y el cliente síncrono, el de `redis.retry`; `Redis.from_url(...)` acepta los mismos argumentos. Mantenga `retry_on_error`: con redis-py 4.x, `retry` por sí solo no evitó el fallo. Con estos tiempos de espera, un comando y sus 2 reintentos terminan en unos 6 s (tres intentos de como máximo 1 s para conectar y 1 s para leer), muy por debajo de los 10 s entre renovaciones del bloqueo con el valor por defecto `lock_ttl=30`. Configure también `socket_connect_timeout`: de lo contrario, redis-py 8 espera hasta 5 s para conectar.
 - **Límite de memoria y desalojo**: cada clave que almacena idemptx tiene un TTL (`key_ttl` para una respuesta en caché, `lock_ttl` para un bloqueo), de modo que, una vez que Redis alcanza `maxmemory`, cualquier `maxmemory-policy` salvo `noeviction` puede desalojarlas, incluidas las políticas `volatile-*`. Una respuesta desalojada permite que un reintento vuelva a ejecutar el endpoint. Un bloqueo desalojado permite que un reintento lo ejecute mientras la primera solicitud todavía lo está ejecutando; la primera solicitud registra `Lost idempotency lock ...` si su endpoint sigue ejecutándose en su siguiente renovación. En una prueba con Redis 7.4 y 8.12 llenos por encima de `maxmemory`, todas las políticas que desalojan desalojaron respuestas almacenadas, y todas salvo `allkeys-lfu` y `volatile-lfu` desalojaron también el bloqueo de una solicitud cuyo endpoint se estaba ejecutando, de modo que un reintento ejecutó el endpoint por segunda vez.
 
   Con `noeviction`, Redis conserva todas las claves y, en su lugar, rechaza los comandos que pueden usar más memoria. Responde `OOM command not allowed when used memory > 'maxmemory'`, que redis-py lanza como `OutOfMemoryError`, una subclase de `ResponseError` (redis-py 4.5.5 lanza directamente `ResponseError`):

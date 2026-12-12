@@ -29,6 +29,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - README sections *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that cached
   responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses needs
   `maxmemory-policy noeviction` and what idemptx does when that Redis is full.
+- README: without retries on the Redis client, the first command on a pooled connection after Redis restarts or fails
+  over can fail, and that request gets a `500` (the endpoint does not run). *Retries and timeouts* under Redis
+  Compatibility now shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5
+  to 8.2.
 
 ### Changed
 
