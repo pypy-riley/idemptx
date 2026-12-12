@@ -20,9 +20,9 @@ with the same key.
   `install_exception_handlers`.
 - `examples/payments/`: a payment API that runs with Redis in Docker Compose, and a demo client (`client.py`) whose
   `--check` fails when a response differs from what the example's README describes. Its image installs idemptx from
-  the checkout, so `make example` tests the two together: a change to behavior, defaults, headers or the public API
-  may need the example, its README and the expectations in `client.py` updated as well. Neither the wheel nor the
-  sdist includes `examples/`.
+  the checkout, so `make example`, which CI runs, tests the two together: a change to behavior, defaults, headers or
+  the public API may need the example, its README and the expectations in `client.py` updated as well. Neither the
+  wheel nor the sdist includes `examples/`.
 - Public API: the names in `__all__` of `src/idemptx/__init__.py` and `src/idemptx/backend/__init__.py`. The CI wheel
   smoke test imports some of them.
 - Supported redis-py versions: the `redis` range in `pyproject.toml` (`>=4.5.5,<9`). Changing it also means

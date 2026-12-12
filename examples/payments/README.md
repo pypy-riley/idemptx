@@ -30,7 +30,7 @@ If port 8000 is taken on your machine, choose another one for both: `APP_PORT=80
 
 From the root of the repository, `make example` does all of this in one command: it starts the app, runs the demo
 with `--check`, which exits with status 1 if any response differs from the ones described below, and removes the
-containers again.
+containers again. CI runs it for every pull request and release, so this README stays true to what idemptx does.
 
 You can also send requests yourself:
 

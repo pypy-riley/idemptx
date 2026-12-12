@@ -77,7 +77,8 @@ always runs the idemptx it is next to. Neither the wheel nor the sdist includes 
 
 `make example` starts the app with `docker compose up --wait`, runs `client.py --check`, prints the app's logs if
 that fails, and removes the containers, network and volumes in any case. It needs Docker with Compose v2 and Python
-3.10 or later, but not `make install`. If port 8000 is taken, choose another one: `APP_PORT=8001 make example`.
+3.10 or later, but not `make install`. If port 8000 is taken, choose another one: `APP_PORT=8001 make example`. The
+Payments example job of CI runs it, for pull requests and before every release as well.
 
 When you change behavior, defaults, response headers or the public API, run `make example`, and update the example,
 its README and the expectations in `client.py` if they no longer hold. The example's code is linted, formatted and
@@ -89,6 +90,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 
 - **Lint**: `make lint` and `make typecheck`.
 - **README translations**: `make check-translations`, on Python 3.10 (see [README translations](#readme-translations)).
+- **Payments example**: `make example`, with `client.py` on Python 3.10 (see
+  [The payments example](#the-payments-example)).
 - **Test**, twelve jobs, named after what they install: a Python version (3.10 to 3.15), a redis-py version (4.5.5,
   the newest 5.x, 6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a
   FastAPI version (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
