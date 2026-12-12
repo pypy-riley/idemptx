@@ -38,9 +38,9 @@ Each section gives the style conventions of a language and its glossary. Add a t
 translate it, and keep the glossaries of all languages to the same list of terms where you can.
 
 Kept in English in every language: names of products and protocols (Redis, redis-py, FastAPI, Pydantic, uvicorn,
-hiredis, Lua, ACL, RESP2, RESP3, TLS, Redis Cluster, Redis Sentinel, JSON, OpenAPI schema, CVE, IETF), `dict` and
-`list` as Python types, cookie, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated,
-with the English term in parentheses.
+hiredis, Lua, ACL, RESP2, RESP3, TLS, Redis Cluster, Redis Sentinel, JSON, OpenAPI, CVE, IETF), `dict` and `list`
+as Python types, cookie, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated, with
+the English term in parentheses. A language may keep more terms in English, as its section says.
 
 ### 繁體中文 (`README.zh-TW.md`)
 
@@ -88,6 +88,7 @@ with the English term in parentheses.
 | user / tenant | 使用者／租戶 |
 | credentials | 憑證 |
 | command (Redis) | 指令 |
+| reply (Redis) | 回覆 |
 | Lua scripting / script | Lua 腳本 |
 | transaction | 交易 |
 | fallback | 備援方案 |
@@ -107,6 +108,7 @@ with the English term in parentheses.
 | log (an error) | 記錄到日誌 |
 | best effort | 盡力而為 |
 | stall, stalled | 停滯 |
+| OpenAPI schema | OpenAPI schema |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -154,6 +156,7 @@ with the English term in parentheses.
 | user / tenant | 用户／租户 |
 | credentials | 凭据 |
 | command (Redis) | 命令 |
+| reply (Redis) | 回复 |
 | Lua scripting / script | Lua 脚本 |
 | transaction | 事务 |
 | fallback | 回退方案 |
@@ -173,3 +176,73 @@ with the English term in parentheses.
 | log (an error) | 记录到日志 |
 | best effort | 尽力而为 |
 | stall, stalled | 卡住 |
+| OpenAPI schema | OpenAPI schema |
+
+### Español (`README.es.md`)
+
+- Neutral international Spanish: no regional forms (no *vosotros*, no *voseo*) and words understood in Spain and in
+  Latin America alike (*solicitud* rather than *petición*, *el precio* rather than *el coste* or *el costo*).
+- Formal register: the reader is *usted* (*Consulte*, *su endpoint*); otherwise impersonal *se*.
+- Terms that Spanish-speaking developers use in English stay in English: endpoint, backend, hash, token, pool,
+  streaming, parser, proxy, backoff, script. *lease*, *slot*, *hash tag* and *best effort* follow their translation
+  in parentheses the first time.
+- Section names in italics, as in `README.md` (*Fallos del almacenamiento*).
+- Numbers keep the decimal point, as in code (`0.1 s`); *e.g.* is *p. ej.*
+
+| English | Español |
+|---|---|
+| idempotency / idempotency key | idempotencia / clave de idempotencia |
+| decorator | decorador |
+| endpoint | endpoint |
+| request / response | solicitud / respuesta |
+| header | encabezado |
+| body | cuerpo |
+| status code | código de estado |
+| query parameters | parámetros de consulta |
+| request signature | firma de la solicitud |
+| hash | hash |
+| cache, cached | caché (*la caché*), almacenar en caché, en caché |
+| replay | reproducir |
+| retry | reintento, reintentar |
+| (storage) backend | backend (de almacenamiento) |
+| lock | bloqueo |
+| lease | concesión temporal (lease) |
+| owner token | token del propietario |
+| take / hold / release a lock | adquirir / tener / liberar un bloqueo |
+| refresh a lock | renovar |
+| take over a key | hacerse cargo de la clave |
+| expire | expirar |
+| exception / raise | excepción / lanzar |
+| exception handler | manejador |
+| default | por defecto, valor por defecto |
+| timeout | tiempo de espera |
+| worker thread / threadpool | hilo de trabajo / pool de hilos |
+| event loop | bucle de eventos |
+| process | proceso |
+| concurrency | concurrencia |
+| connection / connection pool | conexión / pool de conexiones |
+| server / client | servidor / cliente |
+| user / tenant | usuario / inquilino |
+| credentials | credenciales |
+| command (Redis) | comando |
+| reply (Redis) | respuesta (de Redis) |
+| Lua scripting / script | scripts de Lua / script de Lua |
+| transaction | transacción |
+| fallback | mecanismo alternativo |
+| permission | permiso |
+| prefix | prefijo |
+| slot / hash tag | ranura (slot) / etiqueta hash (hash tag) |
+| persistence / failover / replica / eviction | persistencia / conmutación por error / réplica / desalojo |
+| side effect | efecto secundario |
+| exactly once | exactamente una vez |
+| streaming / file response | respuesta en streaming / respuesta de archivo |
+| sync / async | síncrono / asíncrono |
+| in-memory | en memoria |
+| dependency (FastAPI) | dependencia |
+| pre-release / release candidate | versión preliminar / versión candidata |
+| changelog | registro de cambios |
+| compatibility | compatibilidad |
+| log (an error) | registrar |
+| best effort | en la medida de lo posible (best effort) |
+| stall, stalled | atascarse, atascado |
+| OpenAPI schema | esquema de OpenAPI |
