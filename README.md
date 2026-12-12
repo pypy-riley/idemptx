@@ -27,6 +27,8 @@ Supports Redis as backend for deduplication, distributed locking, and response c
 pip install idemptx
 ```
 
+Requires Python 3.10+.
+
 ---
 
 ## 🚀 Quick Start
@@ -34,10 +36,11 @@ pip install idemptx
 ```python
 import redis
 from fastapi import FastAPI, Request
-from idemptx import idempotent
+from idemptx import idempotent, install_exception_handlers
 from idemptx.backend import RedisBackend
 
 app = FastAPI()
+install_exception_handlers(app)  # turn idempotency errors into 400/409/422 responses instead of 500
 client = redis.Redis(host='localhost', port=6379, db=0)
 redis_backend = RedisBackend(client)
 
@@ -48,6 +51,31 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ You must include `request: Request` in your endpoint parameters!
+
+---
+
+## 🚦 Error Responses
+
+`@idempotent` reports problems by raising exceptions. `install_exception_handlers(app)` registers a handler that
+answers them with the status codes recommended by the IETF draft
+[The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
+Without it, FastAPI treats them as unhandled errors and the client gets a `500 Internal Server Error`.
+
+| Situation                                              | Exception                    | Status | Extra headers    |
+|--------------------------------------------------------|------------------------------|--------|------------------|
+| `Idempotency-Key` header missing (and `required=True`) | `MissingKeyException`        | `400`  |                  |
+| Key reused with a different request                    | `ConflictRequestException`   | `422`  |                  |
+| Key still being processed by another request           | `RequestInProgressException` | `409`  | `Retry-After: 1` |
+
+The body has FastAPI's usual error shape, e.g. `{"detail": "Missing Idempotency-Key"}`. Every exception also exposes
+`status_code`, `detail` and `headers`, so you can build your own response from them.
+
+> ⚠️ Behavior change: a reused key with a different request is now a **422**. Earlier versions shipped no handler, and
+> this project's own tests mapped it to 409. To keep 409, register your own handler for `ConflictRequestException`.
+
+A handler you register yourself for one of these exceptions takes precedence over the one from
+`install_exception_handlers`. To change the `Retry-After` value, set `RequestInProgressException.default_retry_after`
+(in seconds).
 
 ---
 
@@ -62,9 +90,27 @@ async def create_order(request: Request):
 )
 ```
 
-- `key_ttl`: How long to hold cache and lock (in seconds)
-- `wait_timeout`: Wait for lock to be released (0 = immediate failure)
-- `validate_signature`: Whether to compare request content on replays
+- `key_ttl` (default `300`): Seconds a completed response stays cached for replay. The same value is the lifetime of
+  the lock taken while the first request runs, so the lock expires on its own if that request never releases it.
+  Keep it longer than your slowest request: once the lock expires, a retry with the same key runs the endpoint again.
+- `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds for
+  its cached response to appear (checked every 0.1 s). `0` answers immediately with `RequestInProgressException`
+  (409), and so does a wait that ends without a cached response, for example because the first request failed.
+- `validate_signature` (default `True`): Compare a hash of the request (method + URL + headers + body) with the one
+  stored for the key, and raise `ConflictRequestException` (422) when they differ. With `False`, any request that
+  reuses a key gets the cached response.
+- `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
+  normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
+
+### Storage failures
+
+This is what currently happens when the storage backend raises (e.g. Redis is unreachable):
+
+- If reading the cache or taking the lock fails, the exception propagates (a `500`) and the endpoint does not run.
+- If storing the response fails, the error is logged and the client still gets the response with
+  `X-Idempotency-Status: new`, but nothing is cached: a retry with the same key runs the endpoint again.
+- If releasing the lock fails, the exception propagates (a `500`) even though the endpoint already ran, and the
+  lock stays until `key_ttl` expires.
 
 ---
 
