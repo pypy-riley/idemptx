@@ -1,4 +1,4 @@
-.PHONY: install check-env test test-cov lint format build publish clean
+.PHONY: install check-env test test-cov lint format check-translations build publish clean
 
 install:
 	poetry install
@@ -19,10 +19,15 @@ test-cov: check-env
 	poetry run pytest --cov=idemptx --cov-report=term-missing tests/
 
 lint: check-env
-	poetry run ruff check src tests
+	poetry run ruff check src tests scripts
 
 format: check-env
-	poetry run ruff format src tests
+	poetry run ruff format src tests scripts
+
+# Fails when a README.<language>.md was not translated from the current README.md (see CONTRIBUTING.md).
+# Needs only Python's standard library, not `make install`.
+check-translations:
+	python3 scripts/check_readme_translations.py
 
 build:
 	poetry build
