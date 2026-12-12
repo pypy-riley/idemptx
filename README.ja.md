@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:e0b4bbb91f68ef94726ebab2d3428bc56037f0da3651f05990a5ff19cec584be -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ エンドポイントには、`Request` 型の注釈が付いた引数が必要です。名前は何でもかまいません（例：`req: Request`）。
+
+---
+
+## 💡 サンプル
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) は、Docker Compose で Redis とともに動作する決済 API で、この文書が決済向けに推奨する設定を使っています。`docker compose up --build` で起動してから、デモの `python3 client.py` を実行してください。デモは、決済をリトライし、その冪等キーを別の決済に再利用し、まだ処理中の決済をリトライし、冪等キーなしで決済を送信して、各レスポンスと、各決済が何回課金されたかを表示します。各レスポンスと各設定については、サンプルの README で説明しています。
 
 ---
 

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:e0b4bbb91f68ef94726ebab2d3428bc56037f0da3651f05990a5ff19cec584be -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요합니다. 이름은 무엇이든 상관없습니다(예: `req: Request`).
+
+---
+
+## 💡 예제
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments)는 Docker Compose에서 Redis와 함께 실행되는 결제 API로, 이 문서가 결제에 권장하는 설정을 사용합니다. `docker compose up --build`로 시작한 다음, 데모인 `python3 client.py`를 실행하십시오. 데모는 결제를 재시도하고, 그 멱등성 키를 다른 결제에 재사용하고, 아직 처리 중인 결제를 재시도하고, 멱등성 키 없이 결제를 보낸 뒤, 각 응답과 각 결제가 몇 번 청구되었는지를 출력합니다. 예제의 README는 각 응답과 각 설정을 설명합니다.
 
 ---
 

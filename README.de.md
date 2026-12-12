@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:e0b4bbb91f68ef94726ebab2d3428bc56037f0da3651f05990a5ff19cec584be -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ Ihr Endpoint braucht einen Parameter mit der Annotation `Request`. Der Name ist beliebig (z. B. `req: Request`).
+
+---
+
+## 💡 Beispiele
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) ist eine Zahlungs-API, die mit Redis in Docker Compose läuft, mit den Einstellungen, die dieses Dokument für Zahlungen empfiehlt. Starten Sie sie mit `docker compose up --build` und führen Sie dann ihre Demo aus, `python3 client.py`: Die Demo wiederholt eine Zahlung, verwendet deren Idempotenzschlüssel für eine andere Zahlung, wiederholt eine Zahlung, die noch läuft, und sendet eine ohne Idempotenzschlüssel; dabei gibt sie jede Response aus und wie oft jede Zahlung abgebucht wurde. Die README des Beispiels erklärt jede Response und jede Einstellung.
 
 ---
 

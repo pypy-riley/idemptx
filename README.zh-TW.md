@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:e0b4bbb91f68ef94726ebab2d3428bc56037f0da3651f05990a5ff19cec584be -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 端點需要一個型別註記為 `Request` 的參數，名稱不拘（例如 `req: Request`）。
+
+---
+
+## 💡 範例
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) 是一個在 Docker Compose 中搭配 Redis 執行的付款 API，使用本文件為付款建議的設定。用 `docker compose up --build` 啟動它，再執行它的示範程式 `python3 client.py`：示範程式會重試一筆付款、把這筆付款的冪等鍵用於另一筆不同的付款、在一筆付款仍在處理時重試，並送出一筆沒有冪等鍵的付款，最後印出每個回應，以及每筆付款被扣款的次數。範例的 README 說明了每個回應與每項設定。
 
 ---
 

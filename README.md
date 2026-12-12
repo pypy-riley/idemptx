@@ -68,6 +68,16 @@ async def create_order(request: Request):
 
 ---
 
+## 💡 Examples
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) is a payment API that runs
+with Redis in Docker Compose, with the settings this README recommends for payments. Start it with
+`docker compose up --build`, then run its demo, `python3 client.py`: the demo retries a payment, reuses its key for a
+different payment, retries a payment that is still in progress and sends one without a key, and prints each response
+and how often each payment was charged. The example's README explains each response and each setting.
+
+---
+
 ## 🚦 Error Responses
 
 `@idempotent` reports problems by raising exceptions. `install_exception_handlers(app)` registers a handler that
