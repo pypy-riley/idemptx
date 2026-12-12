@@ -1,0 +1,7 @@
+# The build context is the whole repository: send Docker only what the Dockerfile copies.
+*
+!pyproject.toml
+!README.md
+!src/
+!examples/payments/app.py
+**/__pycache__

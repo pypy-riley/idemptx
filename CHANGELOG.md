@@ -9,6 +9,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Added
+
+- [`examples/payments`](examples/payments), a payment API to run with Redis in Docker Compose, with the settings the
+  README recommends for payments. Its demo client shows a retry replayed without a second charge, `422` for a key
+  reused with a different body, `409` with `Retry-After` for a retry while the payment runs, and `400` without a key.
+
 ### Security
 
 - A security policy, [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md): report a

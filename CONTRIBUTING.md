@@ -10,9 +10,10 @@ make install    # poetry install (runtime + dev dependencies)
 make test       # pytest
 make test-cov   # pytest with a coverage report of missing lines
 make lint       # ruff check
-make typecheck  # mypy --strict on the type checking cases in tests/typing
+make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
 make format     # ruff format
 make check-translations  # check that every README translation matches README.md (see README translations)
+make example    # run the payments example in Docker and check its demo (see The payments example)
 ```
 
 Tests use an in-memory backend and fakeredis. To also run every backend test against a real Redis server, point
@@ -36,6 +37,7 @@ user's type checker must make of it: each `assert_type` states a type it must in
 `# type: ignore[<code>]` an error it must report on that line. `make typecheck` checks them with mypy `--strict`
 for Python 3.10 (configured under `[tool.mypy]` in `pyproject.toml`), and fails on an ignore that is not needed. They
 are imported by the tests as well, so they must also run. When you change a public signature, update them.
+`make typecheck` checks the code in `examples/` the same way.
 
 pyright is not part of CI, since it needs Node.js, but the files ask it for the same strict checks. With pyright
 installed (for instance `pipx install 'pyright[nodejs]'`), run it in the Poetry environment so that it finds idemptx:
@@ -64,6 +66,22 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 - Don't run `poetry install` or `poetry sync` afterwards: they put Poetry's versions back. `make install` is how you
   return to them.
 - For another Redis server version, run it in Docker, e.g. `docker run --rm -p 6379:6379 redis:7-alpine`.
+
+### The payments example
+
+`examples/payments/` is a payment API that runs with Redis in Docker Compose, with a demo client, `client.py`, that
+needs only Python's standard library. Its README describes every response of the demo, and `client.py --check` exits
+with status 1 when a response differs from that. Its image installs idemptx from this checkout (the build context is
+the root of the repository; `examples/payments/Dockerfile.dockerignore` keeps the rest of it out), so the example
+always runs the idemptx it is next to. Neither the wheel nor the sdist includes `examples/`.
+
+`make example` starts the app with `docker compose up --wait`, runs `client.py --check`, prints the app's logs if
+that fails, and removes the containers, network and volumes in any case. It needs Docker with Compose v2 and Python
+3.10 or later, but not `make install`. If port 8000 is taken, choose another one: `APP_PORT=8001 make example`.
+
+When you change behavior, defaults, response headers or the public API, run `make example`, and update the example,
+its README and the expectations in `client.py` if they no longer hold. The example's code is linted, formatted and
+type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 
 ### CI
 

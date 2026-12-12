@@ -18,6 +18,11 @@ with the same key.
   summary.
 - `src/idemptx/exceptions.py`: the exception hierarchy, each with its HTTP status code, and
   `install_exception_handlers`.
+- `examples/payments/`: a payment API that runs with Redis in Docker Compose, and a demo client (`client.py`) whose
+  `--check` fails when a response differs from what the example's README describes. Its image installs idemptx from
+  the checkout, so `make example` tests the two together: a change to behavior, defaults, headers or the public API
+  may need the example, its README and the expectations in `client.py` updated as well. Neither the wheel nor the
+  sdist includes `examples/`.
 - Public API: the names in `__all__` of `src/idemptx/__init__.py` and `src/idemptx/backend/__init__.py`. The CI wheel
   smoke test imports some of them.
 - Supported redis-py versions: the `redis` range in `pyproject.toml` (`>=4.5.5,<9`). Changing it also means
@@ -39,10 +44,11 @@ dependencies are not installed" until `make install` has run.
 make install    # poetry install (runtime + dev dependencies)
 make test       # pytest tests/
 make test-cov   # pytest with a coverage report of missing lines (what CI runs)
-make lint       # ruff check src tests scripts
-make typecheck  # mypy --strict on the type checking cases in tests/typing
-make format     # ruff format src tests scripts
+make lint       # ruff check src tests scripts examples
+make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
+make format     # ruff format src tests scripts examples
 make check-translations  # every README.<language>.md matches README.md (standard library only, no install needed)
+make example    # run examples/payments in Docker Compose and check its demo (needs Docker, no install needed)
 make build      # poetry build
 ```
 
@@ -81,7 +87,7 @@ wait-for-result logic, or a backend must come with tests that prove it under con
 - Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.10.
   Run `make format` and `make lint` before committing.
 - Code must run on Python 3.10 (CI tests 3.10–3.15): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
-  `asyncio.TaskGroup` in `src/`, `tests/` or `scripts/`.
+  `asyncio.TaskGroup` in `src/`, `tests/`, `scripts/` or `examples/`.
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
