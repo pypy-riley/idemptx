@@ -1,0 +1,246 @@
+<!-- source: README.md sha256:ae1f3f85d93fb195d4d16c2842f382bde16f2e37d8a6541ae1cd9538f66ce4db -->
+
+[English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
+
+> Dieses Dokument ist eine Übersetzung der englischen [README.md](README.md). Bei Abweichungen gilt die englische Fassung.
+
+# 🧹 idemptx
+
+[![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
+![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
+
+> Ein minimaler Idempotenz-Dekorator für FastAPI mit austauschbaren Backends, entwickelt für Zahlungen und für APIs, bei denen Retries sicher sein müssen.
+
+Unterstützt Redis als Backend für Deduplizierung, verteilte Locks und das Caching von Responses.
+
+---
+
+## ✨ Funktionen
+
+- ✅ Unterstützt den `Idempotency-Key`-Header ohne weitere Konfiguration
+- 🔒 Lock auf Redis-Basis gegen doppelte Ausführung
+- ⚡️ Synchrone und asynchrone Backends mit automatischer Erkennung
+- 🧠 Validierung der Request-Signatur (Methode + Pfad + sortierte Query + Body, standardmäßig dazu die Header `Authorization` und `Cookie`)
+- ⏳ Konfigurierbares Verhalten von `wait_timeout`
+- 🔁 Exakte Auslieferung der Response aus dem Cache (Body-Bytes, Statuscode und Header) für dict, list, Pydantic-Modelle, Routen mit `response_model` und jede `Response`, die nicht streamt
+- 🚫 5xx-Responses werden standardmäßig nicht gecacht, sodass ein Retry nach einem vorübergehenden Fehler gelingen kann
+- 🧵 Funktioniert mit `async def`- und einfachen `def`-Endpoints
+- 🔢 In-Memory-Backend für Tests und lokale Nutzung
+
+---
+
+## 📦 Installation
+
+```bash
+pip install idemptx
+```
+
+Erfordert Python 3.10 oder neuer und installiert redis-py `>=4.5.5,<9`. Welche Redis-Server unterstützt werden und auf welche Client-Einstellungen es ankommt, steht unter [Redis-Kompatibilität](#-redis-kompatibilität).
+
+pip installiert eine Vorabversion wie den Release Candidate `0.3.0rc1` nur auf ausdrücklichen Wunsch: `pip install --pre idemptx` für die neueste oder `pip install idemptx==0.3.0rc1`.
+
+---
+
+## 🚀 Schnellstart
+
+```python
+import redis
+from fastapi import FastAPI, Request
+from idemptx import idempotent, install_exception_handlers
+from idemptx.backend import RedisBackend
+
+app = FastAPI()
+install_exception_handlers(app)  # turn idempotency errors into 400/409/422 responses instead of 500
+client = redis.Redis(host='localhost', port=6379, db=0)
+redis_backend = RedisBackend(client)
+
+@app.post('/orders')
+@idempotent(storage_backend=redis_backend)
+async def create_order(request: Request):
+    return {'status': 'created'}
+```
+
+> ⚠️ Ihr Endpoint braucht einen Parameter mit der Annotation `Request`. Der Name ist beliebig (z. B. `req: Request`).
+
+---
+
+## 🚦 Fehler-Responses
+
+`@idempotent` meldet Probleme, indem es Exceptions auslöst. `install_exception_handlers(app)` registriert einen Handler, der darauf mit den Statuscodes antwortet, die der IETF-Entwurf [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) empfiehlt. Ohne ihn behandelt FastAPI sie als unbehandelte Fehler, und der Client erhält einen `500 Internal Server Error`.
+
+| Situation | Exception | Status | Zusätzliche Header |
+|---|---|---|---|
+| `Idempotency-Key`-Header fehlt (und `required=True`) | `MissingKeyException` | `400` | |
+| Schlüssel mit einem anderen Request wiederverwendet | `ConflictRequestException` | `422` | |
+| Schlüssel wird noch von einem anderen Request verarbeitet | `RequestInProgressException` | `409` | `Retry-After: 1` |
+
+Der Body hat das übliche Fehlerformat von FastAPI, z. B. `{"detail": "Missing Idempotency-Key"}`. Jede Exception stellt außerdem `status_code`, `detail` und `headers` bereit, sodass Sie daraus Ihre eigene Response bauen können.
+
+Ein Request wird mit der Response verglichen, die für seinen Schlüssel gespeichert ist. Ein anderer Request, der gesendet wird, während der erste mit diesem Schlüssel noch läuft, erhält daher `409` (oder wartet, mit `wait_timeout`), nicht `422`. `422` erhält er, sobald die erste Response gespeichert ist; wird diese Response nicht gecacht (siehe `cache_status_codes`), läuft er stattdessen als neuer Request.
+
+> ⚠️ Verhaltensänderung in 0.3.0: Ein Schlüssel, der mit einem anderen Request wiederverwendet wird, ergibt eine **422**. 0.2.x brachte keinen Handler mit, und die eigenen Tests dieses Projekts bildeten den Fall auf 409 ab. Um bei 409 zu bleiben, registrieren Sie einen eigenen Handler für `ConflictRequestException`.
+
+Ein Handler, den Sie selbst für eine dieser Exceptions registrieren, hat Vorrang vor dem aus `install_exception_handlers`. Um den Wert von `Retry-After` zu ändern, setzen Sie `RequestInProgressException.default_retry_after` (in Sekunden).
+
+---
+
+## 🔧 Fortgeschrittene Verwendung
+
+```python
+@idempotent(
+    storage_backend=redis_backend,
+    key_ttl=60,
+    required=True,
+    wait_timeout=3.0,
+    validate_signature=True,
+    signature_headers=('authorization', 'cookie', 'x-api-key'),
+    cache_status_codes=range(200, 500),
+    lock_ttl=30,
+    on_cache_error='hold_lock',
+)
+```
+
+Das Beispiel führt alle Optionen in der Reihenfolge der Parameter von `idempotent()` auf.
+
+- `key_ttl` (Standard `300`): Sekunden, die eine fertige Response im Cache bleibt, um erneut ausgeliefert zu werden. Muss > 0 sein.
+- `wait_timeout` (Standard `0`): Hält ein anderer Request den Lock für denselben Schlüssel, wird bis zu so viele Sekunden gewartet (geprüft alle 0,1 s): Dessen gecachte Response wird ausgeliefert, sobald sie vorliegt, und gibt jener Request den Schlüssel frei, ohne eine zu cachen (er ist fehlgeschlagen, oder seine Response wird nicht gecacht), übernimmt dieser Request den Schlüssel und führt den Endpoint aus. `0` antwortet sofort mit `RequestInProgressException` (409), und ebenso ein Warten, das endet, während der andere Request den Lock noch hält.
+- `validate_signature` (Standard `True`): Vergleicht einen Hash des Requests mit dem für den Schlüssel gespeicherten und löst `ConflictRequestException` (422) aus, wenn sie sich unterscheiden. Der Hash umfasst die Methode, den Pfad, die nach Namen sortierten Query-Parameter, die rohen Bytes des Bodys und die in `signature_headers` aufgeführten Header. Mit `False` wird kein Hash berechnet, und jeder Request, der einen Schlüssel wiederverwendet, erhält die gecachte Response, egal wer ihn sendet.
+- `signature_headers` (Standard `('authorization', 'cookie')`): Request-Header (ohne Unterscheidung von Groß- und Kleinschreibung), die in die Signatur eingehen. Mit dem Standardwert erhält ein anderer Benutzer, der einen Schlüssel wiederverwendet, eine 422 statt der Response des ersten Benutzers. Lesen Sie *Isolation zwischen Benutzern* unter Einschränkungen weiter unten, bevor Sie die Liste verkleinern, und ergänzen Sie jeden weiteren Header, mit dem sich Ihre Clients authentifizieren. Es muss eine Sequenz von Namen sein, kein einzelner String.
+- `cache_status_codes` (Standard `range(100, 500)`, also alles außer 5xx): Statuscodes, deren Responses gecacht und erneut ausgeliefert werden. Eine Response mit einem anderen Status wird trotzdem zurückgegeben, aber nicht gecacht, sodass ein Retry mit demselben Schlüssel den Endpoint erneut ausführt. Zum Beispiel cacht `range(200, 300)` nur Erfolge und `range(100, 600)` alles.
+- `lock_ttl` (Standard `30`): Lebensdauer des Locks, den ein Request auf seinen Schlüssel hält, während der Endpoint läuft, in Sekunden (> 0). Der Lock wird alle `lock_ttl / 3` Sekunden erneuert, solange der Request daran arbeitet, sodass der Endpoint länger als `lock_ttl` laufen darf; `lock_ttl` begrenzt nur, wie lange ein abgestürzter oder hängender Prozess den Schlüssel blockiert. Danach führt ein Retry mit demselben Schlüssel den Endpoint erneut aus.
+- `on_cache_error` (Standard `'hold_lock'`): Was mit dem Lock geschieht, wenn der Endpoint eine zu cachende Response zurückgegeben hat, deren Speicherung aber nicht bestätigt wurde, weil das Backend eine Exception ausgelöst hat oder der Request inzwischen abgebrochen wurde (siehe *Storage-Ausfälle* weiter unten). `'hold_lock'` versucht, den Lock bis zum Ablauf von `lock_ttl` zu halten, sodass Retries in diesem Zeitraum `RequestInProgressException` (409) erhalten, statt den Endpoint erneut auszuführen. `'release_lock'` versucht, ihn sofort freizugeben (fail-open: Sofern die Response nicht doch gespeichert wurde, führt ein Retry den Endpoint erneut aus). Beide wirken nur auf einen Lock, den dieser Request noch hält.
+- `required` (Standard `True`): Mit `False` führt ein Request ohne `Idempotency-Key`-Header den Endpoint ganz normal aus, ohne Lock und ohne Caching, statt `MissingKeyException` (400) auszulösen.
+
+### Lock und Nebenläufigkeit
+
+- Ein Request nimmt einen Lock auf seinen Schlüssel (die Methode, den Pfad und den `Idempotency-Key`), bevor er den Endpoint ausführt, und prüft danach den Cache noch einmal, sodass eine inzwischen gespeicherte Response stattdessen ausgeliefert wird.
+- Der Lock gehört dem Request, der ihn genommen hat: Ein Request, dessen Lock abgelaufen ist, kann den Lock des Requests, der den Schlüssel übernommen hat, weder freigeben noch erneuern und überschreibt nie die Response, die jener Request speichert.
+- Stellt sich heraus, dass der Lock schon vor dem Start des Endpoints abgelaufen war, läuft der Endpoint nicht: Der Request liefert eine gespeicherte Response aus oder beansprucht, solange sein `wait_timeout` nicht verstrichen ist, den Schlüssel erneut, und antwortet andernfalls mit `RequestInProgressException` (409). Das wird erneut geprüft, wenn ein einfacher `def`-Endpoint seinen Worker-Thread bekommt, da er auf einen gewartet haben kann.
+- Wird der Request abgebrochen, nachdem der Endpoint zurückgekehrt ist, aber bevor seine Response gespeichert wurde, gilt `on_cache_error` wie bei einem Speicherfehler. Ein `async def`-Endpoint, der während der Ausführung abgebrochen wird, wird unterbrochen, und der Lock wird freigegeben, sodass ein Retry ihn erneut ausführt. Ein einfacher `def`-Endpoint lässt sich in seinem Worker-Thread nicht unterbrechen: Der Request hält den Lock, bis der Endpoint zurückkehrt und seine Response gespeichert hat, und lässt erst dann den Abbruch durch.
+- Ein Client, der die Verbindung trennt, bricht den Request unter uvicorn nicht ab: Der Endpoint läuft bis zum Ende, und seine Response wird gespeichert, sodass der Retry des Clients `409` erhält, solange der Endpoint läuft, und danach die erneut ausgelieferte Response.
+- Der Lock ist eine Lease, keine Garantie dafür, dass die Seiteneffekte des Endpoints genau einmal eintreten: siehe [Bekannte Einschränkungen des Locks](#bekannte-einschränkungen-des-locks).
+
+### Storage-Ausfälle
+
+Folgendes passiert, wenn das Storage-Backend eine Exception auslöst (z. B. weil Redis nicht erreichbar ist). Ein Aufruf, der eine Exception ausgelöst hat, kann trotzdem gewirkt haben: Die Verbindung kann abbrechen, nachdem Redis den Befehl ausgeführt hat, aber bevor seine Antwort angekommen ist. Deshalb behandelt idemptx das Ergebnis eines solchen Aufrufs als unbekannt, nicht als fehlgeschlagen:
+
+- Schlägt das Lesen des Caches oder das Nehmen des Locks fehl, wird die Exception weitergereicht (ein `500`), und der Endpoint läuft nicht. Schlägt das Nehmen des Locks fehl, versucht der Request außerdem, ihn mit seinem eigenen Token freizugeben, falls das Backend ihn vor dem Fehler genommen hat; einen Lock, den ein anderer Request hält, kann das nicht freigeben.
+- Schlägt das Speichern der Response fehl, wird der Fehler mit seinem Traceback protokolliert, und der Client erhält die Response trotzdem, mit `X-Idempotency-Status: new`. Ob die Response gespeichert wurde, ist nicht bestätigt: Sie kann gespeichert worden sein, und dann liefern Retries sie aus. Wurde sie nicht gespeichert, versucht der Request mit `on_cache_error='hold_lock'` (dem Standard), seinen Lock bis zum Ablauf von `lock_ttl` zu halten, sodass Retries in diesem Zeitraum `RequestInProgressException` (409) erhalten; danach, oder sofort mit `'release_lock'`, das stattdessen versucht, den Lock freizugeben, führt ein Retry mit demselben Schlüssel den Endpoint erneut aus. Halten wie Freigeben wirken nur auf einen Lock, den dieser Request noch hält.
+- Eine Response, die ohnehin nicht gecacht wird (ihr Status liegt nicht in `cache_status_codes`, oder sie ist eine Streaming- oder File-Response), wird nie ins Backend geschrieben, und der Lock wird normal freigegeben.
+- Schlägt das Erneuern des Locks fehl, wird der Fehler protokolliert und das Erneuern wiederholt. Schlägt das Freigeben des Locks fehl, wird der Fehler protokolliert und die Response wie gewohnt zurückgegeben; ein Lock, der noch gehalten wird, läuft nach `lock_ttl` ab.
+- Für das Abschließen des Locks am Ende eines Requests (Freigeben oder Halten) stehen höchstens 5 Sekunden zur Verfügung; danach macht der Request weiter, und ein Lock, der noch gehalten wird, läuft nach `lock_ttl` ab.
+
+---
+
+## 🔀 Asynchrones Redis-Backend
+
+```python
+import redis.asyncio as aioredis
+from idemptx.backend import AsyncRedisBackend
+
+async_client = aioredis.Redis(host='localhost', port=6379, db=0)
+async_backend = AsyncRedisBackend(async_client)
+```
+
+---
+
+## 🧩 Redis-Kompatibilität
+
+| Unterstützt | In der CI getestet |
+|---|---|
+| redis-py `>=4.5.5,<9` | 4.5.5, die neueste 5.x, 6.x und 7.x sowie das neueste Release, das der Bereich zulässt |
+| Redis-Server 7.x, 8.x | `redis:7-alpine` und `redis:8-alpine`, Standalone |
+| Backends | `RedisBackend` (synchron) und `AsyncRedisBackend` (`redis.asyncio`) |
+| Client-Einstellungen | RESP2 und RESP3 (`protocol=2` / `3`), `decode_responses` an oder aus |
+
+idemptx verwendet den Client, den Sie übergeben, so wie er ist: Es ändert nie sein Protokoll, seine Retries, seine Timeouts oder seinen Pool. Im Folgenden steht, was diese Einstellungen für idemptx bedeuten.
+
+- **Warum 4.5.5**: idemptx bricht im normalen Betrieb laufende Redis-Befehle ab, z. B. eine Lock-Erneuerung, die noch auf ihre Antwort wartet, wenn der Request endet. In älteren redis-py-Versionen kann der Abbruch eines asynchronen Befehls dazu führen, dass ein späterer Befehl auf derselben Verbindung dessen Antwort liest, sodass ein Request die gecachte Response eines anderen Requests erhält (4.2.0 bis 4.4.3 und 4.5.0 bis 4.5.3, [CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) und [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)), oder die Verbindung unbrauchbar machen (4.4.4 und 4.5.4, beim unten beschriebenen `WATCH`/`MULTI`-Fallback).
+- **Lua-Skripte**: Lock-Operationen laufen als Lua-Skripte (`EVALSHA`, und `SCRIPT LOAD`, wenn der Server mit `NOSCRIPT` antwortet, z. B. nach `SCRIPT FLUSH` oder einem Neustart). Nur ein Server, der diese Befehle überhaupt nicht kennt, bekommt den Fallback: Einmalig wird eine Warnung protokolliert, und stattdessen laufen gleichwertige `WATCH`/`MULTI`/`EXEC`-Transaktionen. Eine ACL, die sie verweigert (`NOPERM`), wird nicht umgangen: Die Operation löst eine Exception aus. *ACL-Berechtigungen* weiter unten führt auf, was ein Redis-Benutzer braucht.
+- **ACL-Berechtigungen**: idemptx verwendet nur Schlüssel, die mit seinem `prefix` beginnen (standardmäßig `idempotency:`). Es führt `GET`, `SET`, `DEL`, `PEXPIRE` und `EXISTS` aus, einige davon in seinen Lua-Skripten (Redis prüft auch die Befehle, die ein Skript ausführt, gegen die Berechtigungen des Benutzers), sowie `EVALSHA` und `SCRIPT LOAD`, um die Skripte auszuführen. Ein Redis-Benutzer für idemptx braucht diese Berechtigungen und keine weiteren (mit Ihrem eigenen Passwort und Ihrem `prefix` im Schlüsselmuster):
+
+  ```text
+  ACL SETUSER idemptx on >password ~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load
+  ```
+
+  Auf einem Server ohne Lua-Skripting führt der Fallback statt der Skripte `WATCH`, `MULTI`, `EXEC` und `UNWATCH` aus und braucht daher `+watch +multi +exec +unwatch` anstelle von `+evalsha +script|load`. Das sind die Befehle von idemptx selbst. Für den Verbindungsaufbau braucht redis-py keine weitere Berechtigung (`AUTH` und `HELLO` brauchen keine). redis-py 5 und neuer senden außerdem `CLIENT SETINFO` und ignorieren es, wenn es abgelehnt wird; Redis vermerkt die Ablehnung dann in `ACL LOG`, was `+client|setinfo` vermeidet. Ein Client, der mit einer anderen Datenbank als 0, einem `client_name` oder einem `health_check_interval` erstellt wurde, braucht zusätzlich `+select`, `+client|setname` bzw. `+ping`. Alles andere, was Ihre Anwendung mit demselben Client tut, braucht eigene Berechtigungen.
+- **Server und Proxys ohne `HELLO`**: redis-py 8 spricht standardmäßig RESP3, das jede Verbindung mit `HELLO` eröffnet. Redis vor Version 6 sowie manche Proxys und Redis-kompatiblen Dienste unterstützen es nicht: redis-py 8.2 fällt dann mit einer Warnung auf RESP2 zurück, 8.0 und 8.1 scheitern aber mit `unknown command 'HELLO'`, und 8.1 ist das, was pip auf Python 3.10 installiert (8.2 braucht Python 3.11). Erstellen Sie den Client für einen solchen Server mit `protocol=2`: `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
+- **Verbindungslimit von redis-py 8**: Ein Client von redis-py 8 öffnet höchstens 100 Verbindungen (`max_connections`; frühere Versionen haben kein Limit), und ein Befehl, der eine weitere bräuchte, scheitert sofort mit `MaxConnectionsError`, für idemptx ein Storage-Ausfall (siehe *Storage-Ausfälle*). `AsyncRedisBackend` begrenzt nicht, wie viele Requests den Client gleichzeitig nutzen (`RedisBackend` führt seine Aufrufe in höchstens 40 Worker-Threads pro Event-Loop aus). Wenn auf einem Client mehr als 100 Befehle gleichzeitig laufen können, die Ihrer eigenen Anwendung eingeschlossen, erhöhen Sie `max_connections` oder verwenden Sie einen `BlockingConnectionPool`, damit zusätzliche Befehle auf eine Verbindung warten, mit einem `timeout`, damit sie nicht ewig warten:
+
+  ```python
+  pool = aioredis.BlockingConnectionPool.from_url('redis://localhost:6379/0', max_connections=100, timeout=2)
+  async_client = aioredis.Redis(connection_pool=pool)
+  ```
+
+- **Retries und Timeouts** hängen von der redis-py-Version ab und davon, wie der Client erstellt wird (synchron wie asynchron; die Timeouts sind `socket_connect_timeout` und `socket_timeout`):
+
+  | redis-py | Retries, `Redis(...)` | Retries, `Redis.from_url(...)` | Verbindungs- und Lese-Timeout |
+  |---|---|---|---|
+  | 4.5.5–5.x | keine (1 mit `retry_on_timeout=True`) | keine | keiner (wartet unbegrenzt) |
+  | 6.x, 7.x | 3 | keine | keiner (wartet unbegrenzt) |
+  | 8.x | 10 | keine | 5 s |
+
+  Ein Request erneuert seinen Lock alle `lock_ttl / 3` Sekunden (10 s mit dem Standard `lock_ttl=30`). Wählen Sie `socket_timeout` so, dass ein Befehl samt aller Retries deutlich innerhalb dieser Zeit endet: Sonst kann eine hängende Verbindung die Erneuerungen aufhalten, bis der Lock abläuft, und ein Retry mit demselben Schlüssel führt den Endpoint dann ein zweites Mal aus. Retries verlängern auch die Zeit, bis ein Aufruf an ein nicht erreichbares Redis fehlschlägt, und `wait_timeout` bricht keinen Aufruf ab. Statt sich auf Standardwerte zu verlassen, die sich zwischen Versionen ändern, setzen Sie `retry` und `socket_timeout` selbst am Client.
+- **Nicht getestet und nicht unterstützt**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), der hiredis-Parser und clientseitiges Caching. Insbesondere funktioniert auf Redis Cluster der `WATCH`/`MULTI`-Fallback nicht, und die Lock-Skripte brauchen den Cache-Eintrag und den Lock eines Requests im selben Slot: Dafür setzen die Schlüssel den Idempotenzschlüssel in einen `{...}`-Hash-Tag, was ein `prefix` mit `{` oder `}` zunichtemacht. Verwenden Sie keine geschweiften Klammern in `prefix`.
+
+---
+
+## 🔖 In-Memory-Backend (nur für Tests)
+
+```python
+from idemptx.backend import InMemoryBackend
+
+backend = InMemoryBackend()
+
+@app.post('/example')
+@idempotent(storage_backend=backend)
+async def create_something(request: Request):
+    return {'ok': True}
+```
+
+> Hinweis: Nicht geeignet für Umgebungen mit mehreren Prozessen oder für die Produktion.
+
+---
+
+## 🔐 Response-Header
+
+| Header | Beschreibung |
+|---|---|
+| `Idempotency-Key` | Wird an den Client zurückgegeben |
+| `X-Idempotency-Signature` | Hash des Requests zur Konflikterkennung (wird mit `validate_signature=False` nicht gesetzt) |
+| `X-Idempotency-Status` | `"hit"` (aus dem Cache ausgeliefert) oder `"new"` |
+
+Eine aus dem Cache ausgelieferte Response hat die Header, mit denen sie gespeichert wurde, und kann daher `X-Idempotency-Signature` enthalten, wenn sie gespeichert wurde, bevor `validate_signature` ausgeschaltet wurde.
+
+---
+
+## ❗️Einschränkungen
+
+- **Request-Parameter**: Der Endpoint braucht einen Parameter mit der Annotation `Request`; sein Name spielt keine Rolle. Sowohl `async def`- als auch einfache `def`-Endpoints werden unterstützt (einfache Funktionen laufen im Threadpool, wie in FastAPI).
+- **Rückgabewerte**: Eine `Response`, die Sie zurückgeben, wird unverändert gecacht. Jeden anderen Wert (dict, list, Pydantic-Modell) serialisiert der Dekorator so, wie FastAPI es tun würde, mit dem `response_model` der Route (samt seinen Optionen `response_model_include` / `exclude` / `by_alias` / `exclude_*`), `response_class` und `status_code`. Statuscode, Header und Cookies, die auf der temporären `Response` von FastAPI gesetzt werden, vom Endpoint (`response: Response`) oder von seinen Abhängigkeiten, werden genau so angewendet, wie FastAPI es tut, und ein dort gesetzter 5xx wird nicht gecacht. Um diese Response auch dann zu bekommen, wenn der Endpoint sie nicht deklariert, fügt der Dekorator der Signatur, die FastAPI auswertet, einen versteckten Keyword-only-Parameter hinzu (`_idemptx_response`, mit einem numerischen Suffix, falls der Endpoint schon einen Parameter dieses Namens hat); im OpenAPI-Schema erscheint er nicht. Wie in FastAPI werden Änderungen an dieser temporären Response ignoriert, wenn der Endpoint selbst eine `Response` zurückgibt. Wird die dekorierte Funktion außerhalb ihrer eigenen Route aufgerufen, wird der Wert als einfaches JSON gerendert.
+- **Was ausgeliefert wird**: die exakten Body-Bytes, der Statuscode und die Header, in ihrer ursprünglichen Reihenfolge (auch wiederholte Header wie mehrere `Set-Cookie`). Nur `Content-Length` wird nicht gespeichert: Er wird aus dem Body neu berechnet und folgt auf die gespeicherten Header. `StreamingResponse` und `FileResponse` werden nie gecacht: Sie werden durchgereicht, und pro Endpoint wird einmal eine Warnung protokolliert, sodass Retries den Endpoint erneut ausführen. Ausgelöste Exceptions (z. B. `HTTPException`) werden ebenfalls nicht gecacht.
+- **Statuscodes**: 5xx-Responses werden standardmäßig nicht gecacht, sodass ein Retry erneut läuft. Mit `cache_status_codes` wählen Sie, was gecacht wird, z. B. `cache_status_codes=range(200, 300)` oder `range(100, 600)`, um alles zu cachen.
+- **Request-Signatur**: die Methode, der Pfad, die Query-Parameter (nach Namen sortiert), der rohe Body und die in `signature_headers` aufgeführten Header (Standard: `('authorization', 'cookie')`). Andere Header (`User-Agent`, Tracing-IDs, ...) können sich zwischen Retries ändern. Mit `validate_signature=False` wird keine Signatur berechnet, und neue Responses erhalten keinen `X-Idempotency-Signature`-Header.
+- **Isolation zwischen Benutzern**: Der Cache-Schlüssel besteht nur aus der Methode, dem Pfad und dem `Idempotency-Key`; der Benutzer gehört nicht dazu. Was verhindert, dass ein Benutzer die gecachte Response eines anderen Benutzers erhält (samt Body und `Set-Cookie`, unverändert ausgeliefert), wenn beide denselben Schlüssel senden, ist die Prüfung der Signatur, und die funktioniert nur, wenn die Zugangsdaten in `signature_headers` stehen:
+  - `Cookie` gehört zum Standard, damit Cookie-basierte Sessions genauso isoliert sind wie mit `Authorization`: Ein anderer Benutzer, der den Schlüssel wiederverwendet, erhält `ConflictRequestException` (eine 422 mit `install_exception_handlers`) statt der Response des ersten Benutzers.
+  - Der Preis: Ein Retry, dessen `Cookie`-Header sich geändert hat (etwa weil die erste Response ein neues Cookie gesetzt hat oder sich ein Tracking-Cookie geändert hat), erhält ebenfalls `ConflictRequestException` (422). Sie können die Liste verkleinern, z. B. `signature_headers=('authorization',)`, müssen dann aber sicherstellen, dass ein `Idempotency-Key` nie zwischen Benutzern geteilt wird (z. B. indem Clients zufällige Schlüssel erzeugen und nicht wiederverwenden).
+  - Authentifizieren sich Clients mit einem anderen Header (einem API-Schlüssel, einem Mandanten-Header, ...), fügen Sie ihn zu `signature_headers` hinzu. Eine leere Liste oder `validate_signature=False` bieten überhaupt keine Isolation.
+  - Vollständige Isolation, unabhängig von der Signatur, erfordert einen Cache-Schlüssel, der pro Benutzer oder Mandant abgegrenzt ist; das ist als eigenes Feature geplant.
+- **Upgrade von 0.2.x**: 0.3.0 liest die Responses und Locks nicht, die 0.2.x gespeichert hat, daher dürfen die beiden Versionen nicht gleichzeitig dieselben Requests bedienen. Folgen Sie den [Upgrade-Schritten im Changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
+
+### Bekannte Einschränkungen des Locks
+
+Der Lock ist eine Lease: Er lebt `lock_ttl` lang, sofern der Request, der ihn hält, ihn nicht rechtzeitig erneuert. idemptx startet den Endpoint nur, solange die Lease seines Requests gültig ist, aber eine Lease kann nicht dafür sorgen, dass die Seiteneffekte des Endpoints genau einmal eintreten. Wenn etwas auf keinen Fall zweimal passieren darf (eine Karte belasten, eine Bestellung versenden), erzwingen Sie das zusätzlich in dem System, das diesen Seiteneffekt speichert, zum Beispiel mit einem Unique-Constraint auf den Idempotenzschlüssel in derselben Datenbanktransaktion oder mit Fencing Tokens, die dieses System prüft.
+
+- **Ein verlorener Lock lässt einen zweiten Request laufen.** Verschwindet der Lock, während der Endpoint läuft, führt ein Retry mit demselben Schlüssel den Endpoint erneut aus, und zwar gleichzeitig. Das passiert, wenn Redis den Lock verliert (ein Neustart ohne Persistenz, ein Failover auf ein Replica, das ihn noch nicht erhalten hatte, Verdrängung unter `maxmemory`), wenn Redis länger nicht erreichbar ist, als der Lock noch zu leben hat, wenn etwas anderes den Lock löscht oder wenn der Prozess so lange hängt (eine lange Pause, ein blockierter Event-Loop, eine hängende Redis-Verbindung), dass er die Lease nicht mehr rechtzeitig erneuern kann. idemptx protokolliert den verlorenen Lock (`Lost idempotency lock ...`), und der Request, der ihn verloren hat, speichert seine Response nicht, solange ein anderer Request den Lock hält oder eine Response gespeichert hat.
+- **Die letzte Prüfung vor dem Start des Endpoints ist lokal.** Ein Request bestätigt seinen Lock beim Backend, bevor er den Endpoint startet. Ein einfacher `def`-Endpoint, der danach auf einen Worker-Thread wartet, wird erneut geprüft, wenn er einen bekommt, aber nur anhand dessen, was der Request selbst weiß: wann seine letzte Erneuerung erfolgreich war und ob eine Erneuerung festgestellt hat, dass der Lock weg ist. Ein zwischenzeitlich aus Redis gelöschter Lock fällt dort nicht auf.
+- **`wait_timeout=0` (der Standard) beansprucht einen Schlüssel nie ein zweites Mal.** Geht die Lease vor dem Start des Endpoints verloren, liefert der Request eine gespeicherte Response aus oder antwortet mit `409`. `wait_timeout` begrenzt nur, wie lange ein Request auf einen anderen wartet; es bricht keinen Backend-Aufruf ab (siehe *Retries und Timeouts* unter [Redis-Kompatibilität](#-redis-kompatibilität)).
+- **Eine verlorene Antwort lässt das Ergebnis offen.** Ein Cache-Schreibvorgang oder eine Freigabe, die eine Exception auslöst oder meldet, nichts geändert zu haben, beweist nicht, dass nichts geändert wurde: Die Response kann gespeichert oder der Lock freigegeben worden sein, durch den Befehl, dessen Antwort verloren ging. Das Freigeben oder Halten des Locks am Ende eines Requests geschieht nach bestem Bemühen (Best Effort) und dauert höchstens 5 Sekunden.
+- **`key_ttl` zählt ab dem letzten erfolgreichen Schreibvorgang.** Wiederholt ein Redis-Client einen Cache-Schreibvorgang, dessen Antwort verloren ging, und erreicht diese Wiederholung Redis erst, nachdem die vom ersten Versuch gespeicherte Response abgelaufen ist, speichert sie die Response erneut für ein volles `key_ttl`, sofern bis dahin nicht ein anderer Request den Schlüssel hält oder eine Response gespeichert hat. Dafür genügt eine Wiederholung, die durch die Retries und das Backoff des Clients oder durch einen hängenden Prozess um mehr als die verbleibende Zeit von `key_ttl` verzögert wird; es kann also mit jedem `key_ttl` passieren, auch mit dem Standard von 300 s: idemptx begrenzt nicht, wie lange ein Cache-Schreibvorgang dauert.
+- **Eigene Backends** müssen den Lock-Vertrag in `src/idemptx/backend/base.py` einhalten: das Token des Besitzers atomar vergleichen und `acquire_lock` `True` zurückgeben lassen, ohne den Lock zu verlängern, wenn dasselbe Token ihn bereits hält. Andernfalls erhält ein Request, dessen `acquire_lock`-Befehl nach dem Verlust seiner Antwort wiederholt wurde, `409` für seinen eigenen Lock.
+
+---
+
+## 📄 Lizenz
+
+MIT License © 2025 [pypy-riley](https://github.com/pypy-riley)

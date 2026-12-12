@@ -395,3 +395,77 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI 스키마 |
 | parameter (of a function) | 매개변수 |
 | cookie | 쿠키 |
+
+### Deutsch (`README.de.md`)
+
+- Formal register: the reader is *Sie* (*Ihr Endpoint*, *Lesen Sie*); otherwise impersonal or passive.
+- Terms that German-speaking developers use in English stay in English, with a fixed gender: der Request, die
+  Response, der Endpoint, der Lock, der Cache (*cachen*, *gecacht*), das Backend, der Header, der Body, der Hash, das
+  Token, der Retry, der Timeout, die Lease, der Slot, der Hash-Tag, der Fallback, der Worker-Thread, der Event-Loop,
+  der Threadpool, das Backoff, der Traceback.
+- Nouns are capitalized. Compounds with an English part or with inline code take a hyphen (*Request-Signatur*,
+  *Storage-Backend*, *Lock-Erneuerung*, `Idempotency-Key`-Header, `def`-Endpoint, `WATCH`/`MULTI`-Fallback); German
+  compounds are written as one word (*Statuscode*, *Idempotenzschlüssel*, *Datenbanktransaktion*).
+- Section names in italics, as in `README.md` (*Storage-Ausfälle*).
+- Decimal comma in prose (`0,1 s`); code stays as it is. *e.g.* is *z. B.*
+- *response* (HTTP) is Response and *reply* (Redis) is Antwort, so that the two stay apart; *key* is Schlüssel.
+
+| English | Deutsch |
+|---|---|
+| idempotency / idempotency key | Idempotenz / Idempotenzschlüssel |
+| decorator | Dekorator |
+| endpoint | Endpoint |
+| request / response | Request / Response |
+| header | Header |
+| body | Body |
+| status code | Statuscode |
+| query parameters | Query-Parameter |
+| request signature | Request-Signatur |
+| hash | Hash |
+| cache, cached | Cache, gecacht |
+| replay | (aus dem Cache) ausliefern |
+| retry | Retry; wiederholen |
+| (storage) backend | (Storage-)Backend |
+| lock | Lock |
+| lease | Lease |
+| owner token | Token des Besitzers |
+| take / hold / release a lock | einen Lock nehmen / halten / freigeben |
+| refresh a lock | erneuern |
+| take over a key | den Schlüssel übernehmen |
+| expire | ablaufen |
+| exception / raise | Exception / auslösen |
+| exception handler | Handler |
+| default | Standard, Standardwert |
+| timeout | Timeout |
+| worker thread / threadpool | Worker-Thread / Threadpool |
+| event loop | Event-Loop |
+| process | Prozess |
+| concurrency | Nebenläufigkeit |
+| connection / connection pool | Verbindung / Connection-Pool |
+| server / client | Server / Client |
+| user / tenant | Benutzer / Mandant |
+| credentials | Zugangsdaten |
+| command (Redis) | Befehl |
+| reply (Redis) | Antwort |
+| Lua scripting / script | Lua-Skripting / Lua-Skript |
+| transaction | Transaktion |
+| fallback | Fallback |
+| permission | Berechtigung |
+| prefix | Präfix |
+| slot / hash tag | Slot / Hash-Tag |
+| persistence / failover / replica / eviction | Persistenz / Failover / Replica / Verdrängung |
+| side effect | Seiteneffekt |
+| exactly once | genau einmal |
+| streaming / file response | Streaming-Response / File-Response |
+| sync / async | synchron / asynchron |
+| in-memory | In-Memory |
+| dependency (FastAPI) | Abhängigkeit |
+| pre-release / release candidate | Vorabversion / Release Candidate |
+| changelog | Changelog |
+| compatibility | Kompatibilität |
+| log (an error) | protokollieren |
+| best effort | nach bestem Bemühen (Best Effort) |
+| stall, stalled | hängen, hängend |
+| OpenAPI schema | OpenAPI-Schema |
+| parameter (of a function) | Parameter |
+| cookie | Cookie |
