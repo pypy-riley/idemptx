@@ -41,7 +41,7 @@ make build      # poetry build
 Tests use `InMemoryBackend` and fakeredis by default. Set `IDEMPTX_TEST_REDIS_URL` to also run every backend test
 against a real Redis server, as CI does (`.github/workflows/ci.yml`); each test uses its own key prefix and deletes
 its keys afterwards. Point it only at a Redis meant for testing, never a shared one: some tests change the whole
-server (`SCRIPT FLUSH`, a temporary ACL user), which no key prefix keeps from other users (see CONTRIBUTING.md).
+server (`SCRIPT FLUSH`, temporary ACL users), which no key prefix keeps from other users (see CONTRIBUTING.md).
 `IDEMPTX_REQUIRE_REAL_REDIS=1`, which CI also sets, makes the run fail at the start when that server does not
 answer, instead of testing less:
 
