@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
+<!-- source: README.md sha256:8212db155ebb55a4a27847166b0fc73faecb79e2b6a13bc58b4f1e7533b9cffb -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -40,8 +40,6 @@ pip install idemptx
 
 Python 3.10 이상이 필요하며, redis-py `>=4.5.5,<9`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
 
-pip은 요구 사항(requirement)에 사전 릴리스를 지정한 경우에만 0.3.0의 릴리스 후보와 같은 사전 릴리스를 설치합니다. 예: `pip install "idemptx>=0.3.0rc2"`. 이를 위해 `pip install --pre idemptx`를 사용하지 마십시오. `--pre`를 쓰면 pip이 redis-py의 베타 버전 같은 의존성 패키지의 사전 릴리스도 설치할 수 있게 됩니다.
-
 ---
 
 ## 🚀 빠른 시작
@@ -64,6 +62,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요합니다. 이름은 무엇이든 상관없습니다(예: `req: Request`).
+
+클라이언트는 작업마다 새로운 무작위 값(예: UUID v4)을 `Idempotency-Key` 헤더로 보내고, 그 작업을 재시도할 때마다 같은 키로 같은 요청을 보냅니다. 키를 예측할 수 있는 값으로 하면 안 되는 이유는 ‘제한 사항’의 ‘사용자 간 격리’를 참고하십시오.
 
 ---
 
@@ -142,7 +142,7 @@ async def create_payment(request: Request):
 memory ≈ responses cached per second × memory per response × key_ttl
 ```
 
-응답을 저장하는 요청만 세십시오. 재생과, 캐시되지 않는 응답(`cache_status_codes` 참고)은 메모리를 차지하지 않습니다. 트래픽이 변한다면, 비율에 `key_ttl`을 곱하는 대신 길이가 `key_ttl`인 가장 바쁜 구간에 캐시되는 응답 수를 세십시오. 캐시된 응답은 본문보다 많은 메모리를 차지합니다. idemptx는 본문을 base64로 인코딩해 저장하므로 크기가 4/3배가 되고, 이를 상태 코드, 헤더, 요청 시그니처와 함께 JSON 레코드에 담으며, Redis는 키마다 자체 오버헤드를 더합니다. Redis 7.4와 8.12에서 측정한 결과, 본문의 4/3에 최대 약 1 KB를 더한 값이었습니다. 예를 들어 2 KB JSON 본문은 3.6~3.8 KB를 차지합니다. 응답이 실제로 차지하는 양을 보려면, idemptx가 저장하는 키(기본 접두사에서는 `idempotency:cache:{...}`) 몇 개에 `MEMORY USAGE`를 실행하십시오.
+응답을 저장하는 요청만 세십시오. 재생과, 캐시되지 않는 응답(`cache_status_codes` 참고)은 메모리를 차지하지 않습니다. 트래픽이 변한다면, 비율에 `key_ttl`을 곱하는 대신 길이가 `key_ttl`인 가장 바쁜 구간에 캐시되는 응답 수를 세십시오. 캐시된 응답은 본문보다 많은 메모리를 차지합니다. idemptx는 본문을 base64로 인코딩해 저장하므로 크기가 4/3배가 되고, 이를 상태 코드, 헤더, 요청 시그니처와 함께 JSON 레코드에 담으며, Redis는 키마다 자체 오버헤드를 더합니다. Redis 7.4와 8.12에서 측정한 결과, 본문이 4 KB 이하인 응답은 본문의 4/3에 최대 약 1 KB를 더한 값이었습니다. 예를 들어 2 KB JSON 본문은 3.6~3.8 KB를 차지합니다. 더 큰 응답은 그보다 더 많이 차지했습니다. Redis의 메모리 할당자가 각 값을 자신의 크기 클래스(size class) 중 하나로 올림하기 때문이며, 6 KB 본문은 본문의 4/3에 2.1 KB를, 64 KB 본문은 10.8 KB를 더한 값이었습니다. 응답이 실제로 차지하는 양을 보려면, idemptx가 저장하는 키(기본 접두사에서는 `idempotency:cache:{...}`) 몇 개에 `MEMORY USAGE`를 실행하십시오.
 
 본문이 2 KB이고 응답 하나를 4 KB로 셀 때(1 KB = 1024바이트, 1 MB = 1024 KB, 1 GB = 1024 MB):
 
@@ -154,7 +154,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 락이 더하는 메모리는 적습니다. 처리 중인 요청마다 작은 키 하나입니다. 추정치보다 넉넉한 여유를 Redis에 두고, Redis가 idemptx의 키를 축출하지 않게 하십시오. [Redis 호환성](#-redis-호환성)의 ‘메모리 한도와 축출’을 참고하십시오.
 
-> ⚠️ 0.3.0의 동작 변경: 0.2.x와 0.3.0rc1은 기본적으로 응답을 300초 동안 보관했습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
+> ⚠️ 0.3.0의 동작 변경: 0.2.x는 기본적으로 응답을 300초 동안 보관했으며, 첫 번째 릴리스 후보인 0.3.0rc1도 마찬가지였습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
 
 ### 락과 동시성
 
@@ -248,7 +248,7 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -270,7 +270,7 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
 
   비동기 클라이언트에는 `redis.asyncio.retry`의 `Retry`가, 동기 클라이언트에는 `redis.retry`의 `Retry`가 필요하며, `Redis.from_url(...)`도 같은 인수를 받습니다. `retry_on_error`를 빼지 마십시오. redis-py 4.x에서는 `retry`만으로는 실패를 막지 못했습니다. `socket_connect_timeout`도 설정하십시오. 그렇지 않으면 redis-py 8은 연결에 최대 5초를 기다립니다.
 
-  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3~7.4에서 8.5초, 8.1과 8.2에서 11.3초, 8.1에서 `db=1`이면 14초 뒤에 실패했습니다. 뒤의 두 값은 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
+  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `CLIENT MAINT_NOTIFICATIONS`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트(동기 클라이언트와 비동기 클라이언트의 결과가 같았습니다)에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전(4.5.5, 4.6, 5.3, 6.4, 7.4, 8.1, 8.2)에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3, 6.4, 7.4에서 8.5초, 8.1과 8.2에서 14초(기본값 `db=0` 대신 `db=1`이면 16.7초) 뒤에 실패했습니다. 이는 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. redis-py 8.1과 8.2는 기본적으로 `CLIENT MAINT_NOTIFICATIONS ON`도 보내며, Redis 7.4와 8.12가 이 명령에 오류로 회신하는데도 그 회신을 기다립니다. 클라이언트에서 유지 보수 알림(maintenance notifications)을 끄거나 서버가 그 오류를 바로 보낸 경우에는 명령이 11.3초(`db=1`이면 14초) 뒤에 실패했습니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
 - **메모리 한도와 축출**: idemptx가 저장하는 모든 키에는 TTL이 있으므로(캐시된 응답에는 `key_ttl`, 락에는 `lock_ttl`), Redis가 `maxmemory`에 도달하면 `noeviction`을 제외한 모든 `maxmemory-policy`가 `volatile-*` 정책을 포함해 이 키들을 축출할 수 있습니다. 응답이 축출되면 재시도가 엔드포인트를 다시 실행합니다. 락이 축출되면 첫 번째 요청이 아직 엔드포인트를 실행하는 동안 재시도가 엔드포인트를 실행합니다. 첫 번째 요청은 다음 갱신 시점에 엔드포인트가 아직 실행 중이면 `Lost idempotency lock ...`을 로그에 기록합니다. Redis 7.4와 8.12를 `maxmemory` 이상으로 채운 테스트에서, 축출하는 모든 정책이 저장된 응답을 축출했고, `allkeys-lfu`와 `volatile-lfu`를 제외한 모든 정책이 엔드포인트가 실행 중인 요청의 락도 축출해, 재시도가 엔드포인트를 두 번째로 실행했습니다.
 
   `noeviction`에서는 Redis가 모든 키를 유지하는 대신, 메모리를 더 쓸 수 있는 명령을 거부합니다. Redis는 `OOM command not allowed when used memory > 'maxmemory'`로 회신하며, redis-py는 이를 `ResponseError`의 일종인 `OutOfMemoryError`로 발생시킵니다(redis-py 4.5.5는 일반 `ResponseError`를 발생시킵니다).
@@ -323,7 +323,9 @@ async def create_something(request: Request):
 - **사용자 간 격리**: 캐시 키는 메서드, 경로, `Idempotency-Key`로만 이루어지며 사용자는 포함하지 않습니다. 두 사용자가 같은 키를 보낼 때 한 사용자가 다른 사용자의 캐시된 응답(본문과 `Set-Cookie`를 포함해 그대로 재생됨)을 받지 않도록 막는 것은 시그니처 검사이며, 이는 자격 증명이 `signature_headers`에 들어 있을 때만 작동합니다:
   - `Cookie`가 기본값에 포함된 것은 쿠키 기반 세션도 `Authorization`과 같은 방식으로 격리하기 위해서입니다. 키를 재사용한 다른 사용자는 첫 번째 사용자의 응답 대신 `ConflictRequestException`(`install_exception_handlers`를 사용하면 422)을 받습니다.
   - 그 대가로, `Cookie` 헤더가 바뀐 재시도(예를 들어 첫 번째 응답이 새 쿠키를 설정했거나 추적 쿠키가 바뀐 경우)도 `ConflictRequestException`(422)을 받습니다. `signature_headers=('authorization',)`처럼 목록을 줄일 수도 있지만, 그러면 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다(예: 클라이언트가 무작위 키를 생성하고 재사용하지 않음).
+  - `Authorization`에도 같은 대가가 있습니다. 클라이언트가 같은 요청의 두 시도 사이에 액세스 토큰을 갱신하면(OAuth와 JWT 클라이언트는 토큰이 만료되면 그렇게 합니다) 재시도는 다른 `Authorization` 헤더로 전송되고, 같은 사용자에게서 온 재시도인데도 `ConflictRequestException`(422)을 받습니다. 이를 피하려면 토큰이 유효한 동안 같은 요청의 모든 시도를 같은 토큰으로 보내십시오. 예를 들어 곧 만료될 토큰은 시도와 시도 사이가 아니라 첫 시도 전에 갱신합니다. `signature_headers`에서 `authorization`을 빼도 피할 수 있지만, 그러면 `Cookie`의 경우와 마찬가지로 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다.
   - 클라이언트가 다른 헤더(API 키, 테넌트 헤더 등)로 인증한다면, 그 헤더를 `signature_headers`에 추가하십시오. 빈 목록이나 `validate_signature=False`는 격리를 전혀 제공하지 않습니다.
+  - 클라이언트는 작업마다 무작위이고 예측할 수 없는 키(예: UUID v4)를 생성해야 합니다. 예측할 수 있는 키(예: 주문 번호)는 다른 클라이언트도 같은 메서드와 경로로 사용할 수 있습니다. 기본값인 `wait_timeout=0`에서는 같은 키를 가진 두 요청 중 두 번째 요청이, 첫 번째 요청이 실행되는 동안 `409`를 받습니다. 첫 번째 요청의 응답이 저장된 뒤에는 그 응답이 만료될 때(`key_ttl`)까지, 두 요청의 시그니처가 다르고 `validate_signature`가 켜져 있으면(기본값) 두 번째 요청은 `422`를 받고, 그렇지 않으면 첫 번째 요청의 응답이 두 번째 요청에 재생됩니다. 어느 경우든 두 번째 요청은 실행되지 않습니다. 따라서 다른 클라이언트가 키를 먼저 사용하면 그 키를 쓰려던 요청은 실행되지 않고, 나중에 사용한 클라이언트는 시그니처가 일치하면 그 요청의 응답을 받을 수 있습니다. 이는 키가 사용자 간에 공유될 때와 같습니다.
   - 시그니처에 의존하지 않는 완전한 격리를 위해서는 캐시 키의 범위를 사용자나 테넌트별로 나눠야 하며, 이는 별도 기능으로 계획되어 있습니다.
 - **0.2.x에서 업그레이드**: 0.3.0은 0.2.x가 저장한 응답과 락을 읽지 않으므로, 두 버전이 같은 요청을 동시에 처리해서는 안 됩니다. [변경 내역의 업그레이드 절차](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)를 따르십시오.
 

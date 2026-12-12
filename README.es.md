@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
+<!-- source: README.md sha256:8212db155ebb55a4a27847166b0fc73faecb79e2b6a13bc58b4f1e7533b9cffb -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -40,8 +40,6 @@ pip install idemptx
 
 Requiere Python 3.10 o posterior e instala redis-py `>=4.5.5,<9`. Consulte [Compatibilidad con Redis](#-compatibilidad-con-redis) para ver los servidores Redis compatibles y la configuración del cliente que importa.
 
-pip solo instala una versión preliminar, como una versión candidata de 0.3.0, cuando el requisito la nombra: `pip install "idemptx>=0.3.0rc2"`. No use `pip install --pre idemptx` para esto: `--pre` también permite que pip instale versiones preliminares de las dependencias, como una beta de redis-py.
-
 ---
 
 ## 🚀 Inicio rápido
@@ -64,6 +62,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ Su endpoint necesita un parámetro anotado como `Request`. Cualquier nombre sirve (p. ej., `req: Request`).
+
+Los clientes envían en el encabezado `Idempotency-Key` un valor nuevo y aleatorio para cada operación, como un UUID v4, y la misma clave con la misma solicitud cada vez que reintentan esa operación. Consulte *Aislamiento entre usuarios* en Limitaciones para saber por qué la clave no debe ser predecible.
 
 ---
 
@@ -142,7 +142,7 @@ async def create_payment(request: Request):
 memory ≈ responses cached per second × memory per response × key_ttl
 ```
 
-Cuente solo las solicitudes que almacenan una respuesta: las reproducciones y las respuestas que no se almacenan en caché (véase `cache_status_codes`) no ocupan memoria. Si el tráfico varía, cuente las respuestas almacenadas en caché en el periodo de duración `key_ttl` con más actividad, en lugar de multiplicar una tasa por `key_ttl`. Una respuesta en caché ocupa más memoria que su cuerpo: idemptx almacena el cuerpo codificado en base64, lo que multiplica su tamaño por 4/3, en un registro JSON con el código de estado, los encabezados y la firma de la solicitud, y Redis añade su propia sobrecarga a cada clave. Medido con Redis 7.4 y 8.12, esto supuso 4/3 del cuerpo más hasta 1 KB aproximadamente, p. ej., de 3.6 a 3.8 KB para un cuerpo JSON de 2 KB. Para ver cuánto ocupan sus respuestas, ejecute `MEMORY USAGE` sobre algunas de las claves que almacena idemptx (`idempotency:cache:{...}` con el prefijo por defecto).
+Cuente solo las solicitudes que almacenan una respuesta: las reproducciones y las respuestas que no se almacenan en caché (véase `cache_status_codes`) no ocupan memoria. Si el tráfico varía, cuente las respuestas almacenadas en caché en el periodo de duración `key_ttl` con más actividad, en lugar de multiplicar una tasa por `key_ttl`. Una respuesta en caché ocupa más memoria que su cuerpo: idemptx almacena el cuerpo codificado en base64, lo que multiplica su tamaño por 4/3, en un registro JSON con el código de estado, los encabezados y la firma de la solicitud, y Redis añade su propia sobrecarga a cada clave. Medido con Redis 7.4 y 8.12, una respuesta con un cuerpo de hasta 4 KB ocupó 4/3 del cuerpo más hasta 1 KB aproximadamente, p. ej., de 3.6 a 3.8 KB para un cuerpo JSON de 2 KB. Las respuestas más grandes ocuparon más aún, porque el asignador de memoria de Redis redondea cada valor hacia arriba a una de sus clases de tamaño (size classes): 4/3 del cuerpo más 2.1 KB para un cuerpo de 6 KB, y más 10.8 KB para un cuerpo de 64 KB. Para ver cuánto ocupan sus respuestas, ejecute `MEMORY USAGE` sobre algunas de las claves que almacena idemptx (`idempotency:cache:{...}` con el prefijo por defecto).
 
 Con cuerpos de 2 KB, contados como 4 KB cada uno (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
 
@@ -154,7 +154,7 @@ Con cuerpos de 2 KB, contados como 4 KB cada uno (1 KB = 1024 bytes, 1 MB = 1024
 
 Los bloqueos añaden poco: una clave pequeña por cada solicitud en curso. Deje a Redis margen de sobra por encima de la estimación y evite que desaloje las claves de idemptx: véase *Límite de memoria y desalojo* en [Compatibilidad con Redis](#-compatibilidad-con-redis).
 
-> ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x y 0.3.0rc1 conservaban las respuestas durante 300 segundos por defecto. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
+> ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x conservaba las respuestas durante 300 segundos por defecto, al igual que la primera versión candidata, 0.3.0rc1. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
 
 ### Bloqueo y concurrencia
 
@@ -248,7 +248,7 @@ idemptx usa el cliente que usted le pasa tal como está: nunca cambia su protoco
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -270,7 +270,7 @@ idemptx usa el cliente que usted le pasa tal como está: nunca cambia su protoco
 
   El cliente asíncrono necesita el `Retry` de `redis.asyncio.retry`, y el cliente síncrono, el de `redis.retry`; `Redis.from_url(...)` acepta los mismos argumentos. Mantenga `retry_on_error`: con redis-py 4.x, `retry` por sí solo no evitó el fallo. Configure también `socket_connect_timeout`: de lo contrario, redis-py 8 espera hasta 5 s para conectar.
 
-  Los reintentos hacen que un comando que falla tarde más, y los tiempos de espera no limitan el total: cada uno se aplica a un solo paso. Un reintento vuelve a conectar, lo que tarda hasta `socket_connect_timeout` en conectar y hasta `socket_timeout` por cada comando que redis-py envía para preparar la conexión (como `HELLO`, `CLIENT SETINFO` o `SELECT`, según la versión de redis-py y la configuración del cliente), antes de que el propio comando vuelva a esperar hasta `socket_timeout`. En una prueba con la configuración anterior y un servidor que nunca respondía al comando, el comando falló tras 3.1 s con todas las versiones de redis-py probadas cuando el servidor respondía de inmediato a los comandos de preparación. Cuando respondía a cada uno de ellos tras 0.9 s, el comando falló tras 3.1 s con redis-py 4.5.5 y 4.6, 8.5 s con 5.3 a 7.4, 11.3 s con 8.1 y 8.2, y 14 s con 8.1 y `db=1`: los dos últimos superan los 10 s entre renovaciones del bloqueo con el valor por defecto `lock_ttl=30`. Mida cuánto tarda un comando que falla con su cliente, su red y su Redis, y elija los tiempos de espera, los reintentos y `lock_ttl` de modo que termine muy por debajo de `lock_ttl / 3`, como se describe más arriba.
+  Los reintentos hacen que un comando que falla tarde más, y los tiempos de espera no limitan el total: cada uno se aplica a un solo paso. Un reintento vuelve a conectar, lo que tarda hasta `socket_connect_timeout` en conectar y hasta `socket_timeout` por cada comando que redis-py envía para preparar la conexión (como `HELLO`, `CLIENT SETINFO`, `CLIENT MAINT_NOTIFICATIONS` o `SELECT`, según la versión de redis-py y la configuración del cliente), antes de que el propio comando vuelva a esperar hasta `socket_timeout`. En una prueba con la configuración anterior, con el cliente síncrono y con el asíncrono por igual y un servidor que nunca respondía al comando, el comando falló tras 3.1 s con todas las versiones de redis-py probadas (4.5.5, 4.6, 5.3, 6.4, 7.4, 8.1 y 8.2) cuando el servidor respondía de inmediato a los comandos de preparación. Cuando respondía a cada uno de ellos tras 0.9 s, el comando falló tras 3.1 s con redis-py 4.5.5 y 4.6, 8.5 s con 5.3, 6.4 y 7.4, y 14 s con 8.1 y 8.2 (16.7 s con `db=1` en lugar del valor por defecto `db=0`): más que los 10 s entre renovaciones del bloqueo con el valor por defecto `lock_ttl=30`. redis-py 8.1 y 8.2 también envían por defecto `CLIENT MAINT_NOTIFICATIONS ON`, y esperan la respuesta aunque Redis 7.4 y 8.12 responden a ese comando con un error; con las notificaciones de mantenimiento (maintenance notifications) desactivadas en el cliente, o con un servidor que enviaba ese error de inmediato, el comando falló tras 11.3 s (14 s con `db=1`). Mida cuánto tarda un comando que falla con su cliente, su red y su Redis, y elija los tiempos de espera, los reintentos y `lock_ttl` de modo que termine muy por debajo de `lock_ttl / 3`, como se describe más arriba.
 - **Límite de memoria y desalojo**: cada clave que almacena idemptx tiene un TTL (`key_ttl` para una respuesta en caché, `lock_ttl` para un bloqueo), de modo que, una vez que Redis alcanza `maxmemory`, cualquier `maxmemory-policy` salvo `noeviction` puede desalojarlas, incluidas las políticas `volatile-*`. Una respuesta desalojada permite que un reintento vuelva a ejecutar el endpoint. Un bloqueo desalojado permite que un reintento lo ejecute mientras la primera solicitud todavía lo está ejecutando; la primera solicitud registra `Lost idempotency lock ...` si su endpoint sigue ejecutándose en su siguiente renovación. En una prueba con Redis 7.4 y 8.12 llenos por encima de `maxmemory`, todas las políticas que desalojan desalojaron respuestas almacenadas, y todas salvo `allkeys-lfu` y `volatile-lfu` desalojaron también el bloqueo de una solicitud cuyo endpoint se estaba ejecutando, de modo que un reintento ejecutó el endpoint por segunda vez.
 
   Con `noeviction`, Redis conserva todas las claves y, en su lugar, rechaza los comandos que pueden usar más memoria. Responde `OOM command not allowed when used memory > 'maxmemory'`, que redis-py lanza como `OutOfMemoryError`, una subclase de `ResponseError` (redis-py 4.5.5 lanza directamente `ResponseError`):
@@ -323,7 +323,9 @@ Una respuesta reproducida lleva los encabezados con los que se almacenó, por lo
 - **Aislamiento entre usuarios**: la clave de caché es solo el método, la ruta y la `Idempotency-Key`; no incluye al usuario. Lo que impide que un usuario reciba la respuesta en caché de otro usuario (con el cuerpo y `Set-Cookie` incluidos, reproducidos tal cual) cuando ambos envían la misma clave es la comprobación de la firma, que solo funciona si las credenciales están en `signature_headers`:
   - `Cookie` está en el valor por defecto para que las sesiones basadas en cookies queden aisladas del mismo modo que con `Authorization`: otro usuario que reutilice la clave recibe `ConflictRequestException` (un 422 con `install_exception_handlers`) en lugar de la respuesta del primer usuario.
   - El precio: un reintento cuyo encabezado `Cookie` haya cambiado (por ejemplo, porque la primera respuesta estableció una cookie nueva, o porque cambió una cookie de seguimiento) también recibe `ConflictRequestException` (422). Puede reducir la lista, p. ej., `signature_headers=('authorization',)`, pero entonces debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios (p. ej., que los clientes generen claves aleatorias y no las reutilicen).
+  - `Authorization` tiene el mismo precio: un cliente que renueva su token de acceso entre dos intentos de una solicitud, como hacen los clientes de OAuth y JWT cuando un token expira, envía el reintento con otro encabezado `Authorization`, y ese reintento también recibe `ConflictRequestException` (422), aunque venga del mismo usuario. Para evitarlo, envíe todos los intentos de una solicitud con el mismo token mientras sea válido, p. ej., renovando un token que está a punto de expirar antes del primer intento y no entre intentos. Quitar `authorization` de `signature_headers` también lo evita, pero entonces, como con `Cookie`, debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios.
   - Si los clientes se autentican con otro encabezado (una clave de API, un encabezado de inquilino, ...), añádalo a `signature_headers`. Una lista vacía o `validate_signature=False` no ofrecen ningún aislamiento.
+  - Los clientes deben generar una clave aleatoria e impredecible para cada operación, como un UUID v4. Otro cliente también puede usar una clave que se pueda predecir, como un número de pedido, con el mismo método y la misma ruta. Con el valor por defecto `wait_timeout=0`, la segunda de dos solicitudes con la misma clave recibe `409` mientras se ejecuta la primera. Una vez almacenada la respuesta de la primera, y hasta que expire (`key_ttl`), la segunda recibe `422` si sus firmas difieren y `validate_signature` está activado (el valor por defecto); si no, se le reproduce la respuesta de la primera. En ninguno de los dos casos se ejecuta la segunda solicitud. Así, otro cliente que use la clave primero impide que se ejecute la solicitud a la que estaba destinada, y uno que la use después puede recibir la respuesta de esa solicitud si sus firmas coinciden, como cuando una clave se comparte entre usuarios.
   - Un aislamiento completo, independiente de la firma, requiere que la clave de caché se limite a cada usuario o inquilino, algo que está previsto como una funcionalidad aparte.
 - **Actualización desde 0.2.x**: 0.3.0 no lee las respuestas ni los bloqueos que almacenó 0.2.x, por lo que ambas versiones no deben atender las mismas solicitudes al mismo tiempo. Siga los [pasos de actualización del registro de cambios](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
 

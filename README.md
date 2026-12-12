@@ -39,10 +39,6 @@ pip install idemptx
 Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
 supported Redis servers and the client settings that matter.
 
-pip installs a pre-release, such as a release candidate of 0.3.0, only when the requirement names one:
-`pip install "idemptx>=0.3.0rc2"`. Don't use `pip install --pre idemptx` for this: `--pre` also lets pip install
-pre-releases of the dependencies, such as a beta of redis-py.
-
 ---
 
 ## 🚀 Quick Start
@@ -65,6 +61,10 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ Your endpoint needs a parameter annotated as `Request`. Any name works (e.g. `req: Request`).
+
+Clients send an `Idempotency-Key` header with a new, random value for each operation, such as a UUID v4, and the same
+key with the same request every time they retry that operation. See *Isolation between users* under Limitations for
+why the key must not be predictable.
 
 ---
 
@@ -190,9 +190,11 @@ Count only the requests that store a response: replays, and responses that are n
 take no memory. If traffic varies, count the responses cached in the busiest `key_ttl`-long period instead of
 multiplying a rate by `key_ttl`. A cached response takes more memory than its body: idemptx stores the body
 base64-encoded, which makes it 4/3 as large, in a JSON record with the status code, the headers and the request
-signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, this came to 4/3 of the body
-plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. To see what your responses take, run `MEMORY USAGE` on
-a few of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
+signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, a response with a body of up
+to 4 KB took 4/3 of the body plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. Larger responses took more
+on top of that, because Redis's memory allocator rounds each value up to one of its size classes: 4/3 of the body plus
+2.1 KB for a 6 KB body, and plus 10.8 KB for a 64 KB body. To see what your responses take, run `MEMORY USAGE` on a few
+of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
 
 With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
 
@@ -205,9 +207,9 @@ With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB 
 Locks add little: one small key for each request in progress. Give Redis room to spare above the estimate, and keep it
 from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compatibility](#-redis-compatibility).
 
-> ⚠️ Behavior change in 0.3.0: 0.2.x and 0.3.0rc1 kept responses for 300 seconds by default. With the new default,
-> Redis holds up to 12 times as many cached responses, within an hour of the upgrade. Make sure it has room for them,
-> or pass `key_ttl=300` to keep the old default.
+> ⚠️ Behavior change in 0.3.0: 0.2.x kept responses for 300 seconds by default, as did the first release candidate,
+> 0.3.0rc1. With the new default, Redis holds up to 12 times as many cached responses, within an hour of the upgrade.
+> Make sure it has room for them, or pass `key_ttl=300` to keep the old default.
 
 ### Lock and concurrency
 
@@ -372,7 +374,7 @@ follows is what those settings mean for it.
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -398,14 +400,18 @@ follows is what those settings mean for it.
 
   Retries make a command that fails take longer, and the timeouts do not cap the total: each applies to one step. A
   retry reconnects, which takes up to `socket_connect_timeout` to connect and up to `socket_timeout` for each command
-  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO` or `SELECT`, depending on the redis-py
-  version and the client's settings), before the command itself waits up to `socket_timeout` again. In a test with
-  the settings above and a server that never answered the command, the command failed after 3.1 s with every
-  redis-py version tested when the server answered the setup commands at once. When it answered each of them after
-  0.9 s, the command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3 to 7.4, 11.3 s with 8.1 and 8.2,
-  and 14 s with 8.1 and `db=1`: longer than the 10 s between lock refreshes of the default `lock_ttl=30`. Measure
-  how long a failing command takes with your client, network and Redis, and choose the timeouts, the retries and
-  `lock_ttl` so that it ends well within `lock_ttl / 3`, as described above.
+  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO`, `CLIENT MAINT_NOTIFICATIONS` or `SELECT`,
+  depending on the redis-py version and the client's settings), before the command itself waits up to `socket_timeout`
+  again. In a test with the settings above and a server that never answered the command (the sync and the async client
+  gave the same results), the command failed after 3.1 s with every redis-py version tested (4.5.5, 4.6, 5.3, 6.4, 7.4,
+  8.1 and 8.2) when the server answered the setup commands at once. When it answered each of them after 0.9 s, the
+  command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3, 6.4 and 7.4, and 14 s with 8.1 and 8.2 (16.7 s
+  with `db=1` instead of the default `db=0`): longer than the 10 s between lock refreshes of the default `lock_ttl=30`.
+  redis-py 8.1 and 8.2 send `CLIENT MAINT_NOTIFICATIONS ON` by default as well, and wait for the answer even though
+  Redis 7.4 and 8.12 answer it with an error; with maintenance notifications turned off in the client, or a server that
+  sent that error at once, the command failed after 11.3 s (14 s with `db=1`). Measure how long a failing command takes
+  with your client, network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well within
+  `lock_ttl / 3`, as described above.
 - **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
   a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
   policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it
@@ -480,7 +486,9 @@ before `validate_signature` was turned off.
 - **Isolation between users**: the cache key is only the method, the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is the signature check, which only works if the credentials are in `signature_headers`:
   - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
   - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
+  - `Authorization` has the same cost: a client that renews its access token between two attempts of a request, as OAuth and JWT clients do when a token expires, sends the retry with another `Authorization` header, and that retry also gets `ConflictRequestException` (422), although it comes from the same user. To avoid it, send every attempt of a request with the same token while it is valid, e.g. by renewing a token that is about to expire before the first attempt rather than between attempts. Leaving `authorization` out of `signature_headers` avoids it as well, but then, as with `Cookie`, you must make sure an `Idempotency-Key` is never shared between users.
   - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. An empty list or `validate_signature=False` gives no isolation at all.
+  - Clients should generate a random, unpredictable key for each operation, such as a UUID v4. A key that can be predicted, such as an order number, can also be used by another client, with the same method and path. With the default `wait_timeout=0`, the second of two requests with the same key gets `409` while the first runs. Once the first one's response is stored, and until it expires (`key_ttl`), the second gets `422` if their signatures differ and `validate_signature` is on (the default); otherwise the first one's response is replayed to it. In neither case does the second request run. So another client that uses the key first keeps the request it was meant for from running, and one that uses it later can receive that request's response if their signatures match, as when a key is shared between users.
   - Complete isolation, independent of the signature, needs the cache key to be scoped per user or tenant, which is planned as a separate feature.
 - **Upgrading from 0.2.x**: 0.3.0 does not read the responses and locks that 0.2.x stored, so the two must not serve the same requests at the same time. Follow the [upgrade steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
 

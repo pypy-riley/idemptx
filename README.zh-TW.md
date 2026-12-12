@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
+<!-- source: README.md sha256:8212db155ebb55a4a27847166b0fc73faecb79e2b6a13bc58b4f1e7533b9cffb -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -40,8 +40,6 @@ pip install idemptx
 
 需要 Python 3.10 以上版本，並會安裝 redis-py `>=4.5.5,<9`。支援哪些 Redis 伺服器、哪些用戶端設定需要注意，請參閱 [Redis 相容性](#-redis-相容性)。
 
-pip 只在需求（requirement）明確指定預發行版本時才會安裝它，例如 0.3.0 的候選版本：`pip install "idemptx>=0.3.0rc2"`。請不要為此使用 `pip install --pre idemptx`：`--pre` 也會讓 pip 安裝相依套件的預發行版本，例如 redis-py 的 beta 版。
-
 ---
 
 ## 🚀 快速入門
@@ -64,6 +62,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 端點需要一個型別註記為 `Request` 的參數，名稱不拘（例如 `req: Request`）。
+
+用戶端為每個操作在 `Idempotency-Key` 標頭中送出一個新的隨機值，例如 UUID v4，並在每次重試該操作時，以同一個鍵送出同一個請求。鍵為什麼不能是可預測的，請參閱「限制」中的「使用者之間的隔離」。
 
 ---
 
@@ -142,7 +142,7 @@ async def create_payment(request: Request):
 memory ≈ responses cached per second × memory per response × key_ttl
 ```
 
-只計算會儲存回應的請求：重播，以及不會被快取的回應（請參閱 `cache_status_codes`），都不佔用記憶體。如果流量有起伏，請計算最繁忙的一段長度為 `key_ttl` 的期間內快取的回應數，而不是把速率乘以 `key_ttl`。快取的回應所佔用的記憶體比它的主體多：idemptx 以 base64 編碼儲存主體，使主體變成原本的 4/3 倍大，並將它放在一筆包含狀態碼、標頭與請求簽章的 JSON 記錄中，而 Redis 還會為每個鍵加上自己的額外開銷。以 Redis 7.4 與 8.12 實測，結果是主體的 4/3 再加上最多約 1 KB，例如 2 KB 的 JSON 主體佔用 3.6 到 3.8 KB。要查看你的回應佔用多少記憶體，請對 idemptx 儲存的幾個鍵（使用預設前綴時為 `idempotency:cache:{...}`）執行 `MEMORY USAGE`。
+只計算會儲存回應的請求：重播，以及不會被快取的回應（請參閱 `cache_status_codes`），都不佔用記憶體。如果流量有起伏，請計算最繁忙的一段長度為 `key_ttl` 的期間內快取的回應數，而不是把速率乘以 `key_ttl`。快取的回應所佔用的記憶體比它的主體多：idemptx 以 base64 編碼儲存主體，使主體變成原本的 4/3 倍大，並將它放在一筆包含狀態碼、標頭與請求簽章的 JSON 記錄中，而 Redis 還會為每個鍵加上自己的額外開銷。以 Redis 7.4 與 8.12 實測，主體在 4 KB 以內的回應佔用主體的 4/3 再加上最多約 1 KB，例如 2 KB 的 JSON 主體佔用 3.6 到 3.8 KB。更大的回應在此之外還會佔用更多記憶體，因為 Redis 的記憶體配置器（allocator）會把每個值向上取整到它的某個大小級別（size class）：6 KB 的主體佔用主體的 4/3 再加上 2.1 KB，64 KB 的主體則是再加上 10.8 KB。要查看你的回應佔用多少記憶體，請對 idemptx 儲存的幾個鍵（使用預設前綴時為 `idempotency:cache:{...}`）執行 `MEMORY USAGE`。
 
 主體為 2 KB、每筆以 4 KB 計算時（1 KB = 1024 位元組，1 MB = 1024 KB，1 GB = 1024 MB）：
 
@@ -154,7 +154,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 鎖佔用的記憶體很少：每個處理中的請求一個小鍵。請在估算值之上為 Redis 保留充裕的空間，並避免它逐出 idemptx 的鍵：請參閱 [Redis 相容性](#-redis-相容性)中的「記憶體上限與逐出」。
 
-> ⚠️ 0.3.0 的行為變更：0.2.x 與 0.3.0rc1 預設將回應保留 300 秒。採用新的預設值後，在升級後一小時內，Redis 保存的快取回應最多會變成原本的 12 倍。請確保它有足夠的空間，或傳入 `key_ttl=300` 以維持舊的預設值。
+> ⚠️ 0.3.0 的行為變更：0.2.x 預設將回應保留 300 秒，第一個候選版本 0.3.0rc1 也是如此。採用新的預設值後，在升級後一小時內，Redis 保存的快取回應最多會變成原本的 12 倍。請確保它有足夠的空間，或傳入 `key_ttl=300` 以維持舊的預設值。
 
 ### 鎖與並行
 
@@ -248,7 +248,7 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -270,7 +270,7 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
 
   非同步用戶端需要 `redis.asyncio.retry` 的 `Retry`，同步用戶端則需要 `redis.retry` 的 `Retry`，而 `Redis.from_url(...)` 接受相同的參數。請保留 `retry_on_error`：在 redis-py 4.x 上，只設定 `retry` 無法避免這個失敗。也請設定 `socket_connect_timeout`：否則 redis-py 8 最多會等待 5 秒來建立連線。
 
-  重試會讓失敗的指令花更久的時間，而逾時設定並不限制總時間：每個逾時只作用於其中一個步驟。重試會重新連線，這最多需要 `socket_connect_timeout` 來連線，再加上 redis-py 為建立連線而送出的每個指令（例如 `HELLO`、`CLIENT SETINFO` 或 `SELECT`，視 redis-py 版本與用戶端設定而定）各最多 `socket_timeout`，之後指令本身又會再等待最多 `socket_timeout`。在以上述設定、搭配一個永遠不回覆該指令的伺服器所做的測試中，若伺服器立即回覆建立連線的指令，該指令在測試過的每個 redis-py 版本上都在 3.1 秒後失敗。若伺服器在 0.9 秒後才回覆每個建立連線的指令，該指令在 redis-py 4.5.5 與 4.6 上於 3.1 秒後失敗，在 5.3 到 7.4 上於 8.5 秒後失敗，在 8.1 與 8.2 上於 11.3 秒後失敗，在 8.1 且 `db=1` 時則於 14 秒後失敗：11.3 秒與 14 秒都比預設 `lock_ttl=30` 時兩次鎖續期之間的 10 秒還長。請以你自己的用戶端、網路與 Redis 量測失敗的指令要花多久，並選擇逾時、重試次數與 `lock_ttl`，讓它遠在 `lock_ttl / 3` 之內結束，如上方所述。
+  重試會讓失敗的指令花更久的時間，而逾時設定並不限制總時間：每個逾時只作用於其中一個步驟。重試會重新連線，這最多需要 `socket_connect_timeout` 來連線，再加上 redis-py 為建立連線而送出的每個指令（例如 `HELLO`、`CLIENT SETINFO`、`CLIENT MAINT_NOTIFICATIONS` 或 `SELECT`，視 redis-py 版本與用戶端設定而定）各最多 `socket_timeout`，之後指令本身又會再等待最多 `socket_timeout`。在以上述設定、搭配一個永遠不回覆該指令的伺服器所做的測試中（同步與非同步用戶端的結果相同），若伺服器立即回覆建立連線的指令，該指令在測試過的每個 redis-py 版本（4.5.5、4.6、5.3、6.4、7.4、8.1 與 8.2）上都在 3.1 秒後失敗。若伺服器在 0.9 秒後才回覆每個建立連線的指令，該指令在 redis-py 4.5.5 與 4.6 上於 3.1 秒後失敗，在 5.3、6.4 與 7.4 上於 8.5 秒後失敗，在 8.1 與 8.2 上於 14 秒後失敗（使用 `db=1` 而非預設的 `db=0` 時為 16.7 秒）：這比預設 `lock_ttl=30` 時兩次鎖續期之間的 10 秒還長。redis-py 8.1 與 8.2 預設還會送出 `CLIENT MAINT_NOTIFICATIONS ON`，並等待它的回覆，即使 Redis 7.4 與 8.12 對它回覆的是錯誤；在用戶端關閉維護通知（maintenance notifications），或伺服器立即送出該錯誤時，該指令於 11.3 秒後失敗（`db=1` 時為 14 秒）。請以你自己的用戶端、網路與 Redis 量測失敗的指令要花多久，並選擇逾時、重試次數與 `lock_ttl`，讓它遠在 `lock_ttl / 3` 之內結束，如上方所述。
 - **記憶體上限與逐出**：idemptx 儲存的每個鍵都有 TTL（快取的回應是 `key_ttl`，鎖是 `lock_ttl`），因此一旦 Redis 達到 `maxmemory`，除了 `noeviction` 以外的任何 `maxmemory-policy` 都可能逐出它們，`volatile-*` 策略也不例外。回應被逐出後，重試會再次執行端點。鎖被逐出後，重試會在第一個請求仍在執行端點時執行端點；如果第一個請求的端點在下一次續期時仍在執行，第一個請求會記錄 `Lost idempotency lock ...`。在將 Redis 7.4 與 8.12 填滿超過 `maxmemory` 的測試中，每一種會逐出鍵的策略都逐出了已儲存的回應，而除了 `allkeys-lfu` 與 `volatile-lfu` 之外，也都逐出了端點正在執行的請求的鎖，使得重試第二次執行了端點。
 
   使用 `noeviction` 時，Redis 會保留每個鍵，改為拒絕可能使用更多記憶體的指令。它會回覆 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 會將其拋出為 `OutOfMemoryError`，也就是一種 `ResponseError`（redis-py 4.5.5 拋出的是一般的 `ResponseError`）：
@@ -323,7 +323,9 @@ async def create_something(request: Request):
 - **使用者之間的隔離**：快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效：
   - `Cookie` 列在預設值中，讓基於 cookie 的工作階段（session）和 `Authorization` 一樣受到隔離：其他使用者重複使用該鍵時，會得到 `ConflictRequestException`（搭配 `install_exception_handlers` 時為 422），而不是第一個使用者的回應。
   - 代價是：`Cookie` 標頭有變動的重試（例如第一個回應設定了新的 cookie，或某個追蹤 cookie 改變了）也會得到 `ConflictRequestException`（422）。你可以縮減這個清單，例如 `signature_headers=('authorization',)`，但這樣你就必須確保 `Idempotency-Key` 絕不會在使用者之間共用（例如由用戶端產生隨機的鍵，且不重複使用）。
+  - `Authorization` 也有同樣的代價：用戶端若在同一個請求的兩次嘗試之間更新了存取權杖（access token），例如 OAuth 與 JWT 用戶端在權杖過期時就會這麼做，重試就會帶著另一個 `Authorization` 標頭送出，這個重試同樣會得到 `ConflictRequestException`（422），即使它來自同一個使用者。要避免這種情況，請在權杖仍有效時，以同一個權杖送出同一個請求的每一次嘗試，例如在第一次嘗試之前就更新即將過期的權杖，而不是在兩次嘗試之間更新。把 `authorization` 從 `signature_headers` 中拿掉也能避免，但這樣就和 `Cookie` 的情況一樣，你必須確保 `Idempotency-Key` 絕不會在使用者之間共用。
   - 如果用戶端以其他標頭驗證身分（API 金鑰、租戶標頭等），請把它加入 `signature_headers`。空的清單或 `validate_signature=False` 完全不提供任何隔離。
+  - 用戶端應為每個操作產生一個隨機、無法預測的鍵，例如 UUID v4。可以預測的鍵（例如訂單編號）也可能被另一個用戶端以相同的 HTTP 方法與路徑使用。使用預設的 `wait_timeout=0` 時，在兩個使用相同鍵的請求中，第二個請求在第一個請求執行期間會得到 `409`。第一個請求的回應儲存後，在它過期（`key_ttl`）之前，若兩者的簽章不同且啟用了簽章驗證（`validate_signature`，預設啟用），第二個請求便會得到 `422`；否則會向它重播第一個請求已儲存的回應。無論哪種情況，第二個請求都不會執行。因此，搶先使用這個鍵的另一個用戶端會讓原本要使用這個鍵的請求無法執行，而較晚使用這個鍵的用戶端，若簽章相同，則可能收到該請求的回應，就和鍵在使用者之間共用時一樣。
   - 不依賴簽章的完整隔離，需要讓快取鍵以使用者或租戶為範圍，這已規劃為另一項獨立的功能。
 - **從 0.2.x 升級**：0.3.0 不會讀取 0.2.x 儲存的回應與鎖，因此兩者絕不能同時處理相同的請求。請依照[變更記錄中的升級步驟](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)進行。
 

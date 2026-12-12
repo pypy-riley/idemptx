@@ -111,12 +111,12 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
     fail the request. The timeouts bound each connection attempt and each reply to 1 second, not a whole command:
     each retry reconnects and sends setup commands such as `HELLO` first, each with its own timeout, so a command
     that fails can take many times that. In the test described there, with these settings and a Redis that answered
-    each setup command after 0.9 seconds but never the command itself, a command failed after 11 to 14 seconds with
-    redis-py 8, which the image installs: longer than the 10 seconds between the lock refreshes of a running request
-    (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than it has left to live expires, and a
-    retry can then run the endpoint a second time. Measure how long a failing command takes with your client,
-    network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well within
-    `lock_ttl / 3`.
+    each setup command after 0.9 seconds but never the command itself, a command failed after about 14 seconds with
+    redis-py 8.1 and 8.2 and `db=0`, as here (the image installs redis-py 8): longer than the 10 seconds between the
+    lock refreshes of a running request (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than it
+    has left to live expires, and a retry can then run the endpoint a second time. Measure how long a failing command
+    takes with your client, network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well
+    within `lock_ttl / 3`.
   - `AsyncRedisBackend` stores the responses and locks in that Redis. The app is async, so it uses the async client;
     `RedisBackend` takes a sync `redis.Redis` client.
   - `install_exception_handlers(app)` turns idemptx's exceptions into the `400`, `409` and `422` responses above.
@@ -146,12 +146,10 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
 Install idemptx from PyPI, and a server to run the app:
 
 ```bash
-pip install "idemptx>=0.3.0rc1" uvicorn
+pip install "idemptx>=0.3.0" uvicorn
 ```
 
-The example needs idemptx 0.3.0. Until 0.3.0 is released, name the release candidate as above: pip installs a
-pre-release only when the requirement names one (see [Installation](../../README.md#-installation)). Once it is
-released, `pip install idemptx uvicorn` is enough.
+The example needs idemptx 0.3.0 or later.
 
 Then take `app.py` as a starting point: replace `FakePaymentProvider` with your payment provider, pass the request's
 `Idempotency-Key` on to it if it accepts one (see *A charge whose outcome is unknown* below), and point `REDIS_URL` at
@@ -160,7 +158,7 @@ your own, next to `app.py`, a `Dockerfile` that installs it from PyPI is enough:
 
 ```dockerfile
 FROM python:3.13-slim
-RUN pip install --no-cache-dir "idemptx>=0.3.0rc1" uvicorn
+RUN pip install --no-cache-dir "idemptx>=0.3.0" uvicorn
 WORKDIR /app
 COPY app.py ./
 RUN useradd --system --no-create-home app
@@ -171,8 +169,12 @@ CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 In `compose.yaml`, build it with `build: .` in place of the `context` and `dockerfile` lines. You need no
 `Dockerfile.dockerignore`: it only keeps the rest of the repository out of the build.
 
-Your clients have their part to do: generate a new, random key (such as a UUID) for each payment, send the same key
-and the same body with every retry of it, and retry after `Retry-After` seconds when they get `409`.
+Your clients have their part to do: generate a new, random key (such as a UUID v4, as `client.py` does) for each
+payment, send the same key and the same body with every retry of it, and retry after `Retry-After` seconds when they
+get `409`. Don't derive the key from something others can guess, such as the order ID. If another client used it
+first, the payment it was meant for would not run, and would get `409`, `422` or that client's response; if another
+client used it later with the same signature, it would get the payment's response (see *Isolation between users*
+under Limitations in [idemptx's README](../../README.md)).
 
 ## What this example does not show
 

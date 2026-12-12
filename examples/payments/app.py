@@ -44,7 +44,7 @@ redis_client = aioredis.Redis.from_url(
     # fails, and without retries that request gets a 500. Each retry reconnects, which adds to the time a command takes.
     retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
     # The errors to retry on; with redis-py 4.x, `retry` alone did not prevent those 500s.
-    retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError],
+    retry_on_error=[redis.ConnectionError, redis.TimeoutError],
 )
 idempotency_backend = AsyncRedisBackend(redis_client)
 
