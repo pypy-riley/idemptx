@@ -1,8 +1,9 @@
 name: redis-py canary
 
 # Once a week, runs the tests against the newest redis-py there is, pre-releases included, even beyond the range
-# pyproject.toml supports. That is on purpose: CI only tests that range, and this is how a new redis-py major shows
-# up while its betas are out. Either result asks for a look at the upper bound (see CONTRIBUTING.md):
+# pyproject.toml supports, with the newest of everything else: FastAPI, redis:latest and the newest Python that ci.yml
+# tests. That is on purpose: CI only tests that range, and this is how a new redis-py major shows up while its betas
+# are out. Either result asks for a look at the upper bound (see CONTRIBUTING.md):
 # - the job fails: a new redis-py, or a beta of one, breaks idemptx; fix that before lifting the bound;
 # - the job passes with a redis-py the range excludes (e.g. 9.x while pyproject.toml says <9): the bound can be
 #   lifted once a full CI run with that version passes too.
@@ -26,7 +27,7 @@ env:
 
 jobs:
   canary:
-    name: Test (Python 3.13, newest redis-py incl. pre-releases, FastAPI latest, Redis latest)
+    name: Test (Python 3.15, newest redis-py incl. pre-releases, FastAPI latest, Redis latest)
     runs-on: ubuntu-latest
     services:
       redis:
@@ -45,7 +46,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: '3.15'
       - name: Install Poetry
         run: python -m pip install 'poetry>=2,<3'
       - name: Install dependencies

@@ -63,9 +63,10 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 ### redis-py canary
 
 `.github/workflows/redis-canary.yml` runs every Monday, and on demand (**Actions → redis-py canary → Run workflow**).
-On Python 3.13 and `redis:latest`, it tests the newest FastAPI and the newest redis-py, pre-releases included, even
-one that the range in `pyproject.toml` excludes. Its purpose is to keep the upper bound of the redis dependency from
-falling behind, as `<6.0` once did: the betas of a new redis-py major show up here weeks before its release.
+On Python 3.15, the newest Python that CI tests, and `redis:latest`, it tests the newest FastAPI and the newest
+redis-py, pre-releases included, even one that the range in `pyproject.toml` excludes. Its purpose is to keep the
+upper bound of the redis dependency from falling behind, as `<6.0` once did: the betas of a new redis-py major show
+up here weeks before its release.
 
 - If it fails, find out what the new redis-py changed, and fix idemptx or the tests.
 - If it passes with a redis-py the range excludes, the run shows a notice saying so: time to widen the range (see
