@@ -17,8 +17,74 @@ Tests use an in-memory backend and fakeredis. To also run every backend test aga
 IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint, the tests on Python 3.10–3.13 against a real Redis service, and a build
-whose wheel is installed into a clean virtualenv and imported.
+Use a Redis server meant for testing: besides their own keys, a few tests briefly change state of the whole server
+(one runs `SCRIPT FLUSH`, another creates and then deletes an ACL user). Without `IDEMPTX_TEST_REDIS_URL`, the lock
+tests in `tests/test_locking.py` start a throwaway `redis-server` if one is installed, and skip their real-Redis
+cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, at the start, when
+`IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
+not come up cannot let a job pass without testing against Redis.
+
+### Other redis-py and FastAPI versions
+
+`make install` installs the versions Poetry resolves for all of `python = "^3.10"`, i.e. the newest ones that still
+support Python 3.10 (redis-py 8.1, for instance). To run the tests with other versions, as the CI jobs do, install
+them over those with pip, in the same environment:
+
+```bash
+make install
+poetry run python -m pip install --upgrade --upgrade-strategy eager 'redis==4.5.5' 'fastapi==0.110.1' 'pydantic>=2,<3'
+poetry run python -m pip check
+IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
+```
+
+- For the newest versions allowed, use `'redis>=4.5.5,<9'` and `'fastapi>=0.110.1'` (on Python 3.11+ they are
+  newer than what Poetry installed). `--upgrade-strategy eager` moves their own dependencies (starlette,
+  pydantic-core, ...) up as well.
+- Don't run `poetry install` or `poetry sync` afterwards: they put Poetry's versions back. `make install` is how you
+  return to them.
+- For another Redis server version, run it in Docker, e.g. `docker run --rm -p 6379:6379 redis:7-alpine`.
+
+### CI
+
+`.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and, before publishing, on releases:
+
+- **Lint**: `make lint`.
+- **Test**, ten jobs, named after what they install: a Python version, a redis-py version (4.5.5, the newest 5.x,
+  6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a FastAPI version
+  (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI version, and
+  redis-py 4.5.5 and `latest` each run with each FastAPI version and each Redis server. Each job installs its
+  versions as above, runs `pip check`, prints the versions under test and runs `make test-cov` against its Redis
+  server. It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
+  fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs the scripts.
+- **Build**, on Python 3.10 and 3.13: the wheel is installed into a clean virtualenv and imported, and the redis
+  requirement in its metadata is checked.
+
+### redis-py canary
+
+`.github/workflows/redis-canary.yml` runs every Monday, and on demand (**Actions → redis-py canary → Run workflow**).
+On Python 3.13 and `redis:latest`, it tests the newest FastAPI and the newest redis-py, pre-releases included, even
+one that the range in `pyproject.toml` excludes. Its purpose is to keep the upper bound of the redis dependency from
+falling behind, as `<6.0` once did: the betas of a new redis-py major show up here weeks before its release.
+
+- If it fails, find out what the new redis-py changed, and fix idemptx or the tests.
+- If it passes with a redis-py the range excludes, the run shows a notice saying so: time to widen the range (see
+  below).
+
+GitHub disables the scheduled workflows of a public repository after 60 days without activity in it. If that
+happens, enable the workflow again under **Actions → redis-py canary**.
+
+### When a new redis-py major comes out
+
+For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
+
+1. The canary tests its betas, then the release. Fix what fails.
+2. In a pull request, raise the upper bound in `pyproject.toml` (e.g. `<10`). The `latest` CI jobs then install 9.x
+   (on the Python versions it supports). In the same pull request:
+   - add a job with `redis-py: '8.*'` to the matrix in `ci.yml`, so 8.x stays tested;
+   - update the redis requirement that the build job of `ci.yml` expects in the wheel's metadata;
+   - update README.md: the range under Installation and Redis Compatibility, and the notes there on what changed
+     (defaults for retries, timeouts, connections and protocol).
+3. Release it, with the change in the release notes.
 
 ## Branches, commits and pull requests
 
