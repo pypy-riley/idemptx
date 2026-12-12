@@ -86,10 +86,13 @@ Ledger: 7 payment requests, 2 charges
    one stored for the key. A client that wants to make another payment uses a new key.
 4. **The same request while the first one runs: `409` with `Retry-After: 1`.** The first request holds the lock on
    the key while it charges, so idemptx answers the retry at once (`wait_timeout=0`) without running the endpoint.
-   The demo sends this retry as soon as `GET /ledger` shows the first request's charge in progress, while the
-   payment still has about 2 seconds to run. The first request then finishes with `201`, and a retry after that gets
-   its stored response. A real client waits the `Retry-After` seconds and tries again, as often as it gets `409`;
-   the demo waits for the first request to end instead, so that its output is the same on every run.
+   The demo sends this retry as soon as `GET /ledger` shows the first request's charge in progress: so never before
+   the first request holds the key, and normally long before the 2-second charge ends, but not always. `GET /ledger`
+   only shows how things stood when it answered: if the demo is held up after that until the payment has ended, its
+   retry gets the stored response (`201`, `hit`) instead, and `client.py --check` fails. The first request then
+   finishes with `201`, and a retry after that gets its stored response. A real client waits the `Retry-After`
+   seconds and tries again, as often as it gets `409`; the demo waits for the first request to end instead, so that
+   its output is the same on every run.
 5. **No `Idempotency-Key`: `400`.** A retry of a payment without a key could not be told apart from a new payment,
    so the endpoint refuses it (`required=True`).
 

@@ -28,8 +28,8 @@ from redis.backoff import ExponentialBackoff
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
 REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
-# How long the fake provider takes to charge a card. In step 4, client.py sends a retry as soon as GET /ledger shows the
-# charge in progress, so the retry arrives while the charge runs, with seconds to spare.
+# How long the fake provider takes to charge a card: long enough that the retry client.py sends in step 4, once
+# GET /ledger shows the charge in progress, normally arrives before the charge ends (see step 4 in README.md).
 PAYMENT_DELAY_SECONDS = 2.0
 
 # The client settings shown under "Redis Compatibility" in idemptx's README. The timeouts bound each connection attempt

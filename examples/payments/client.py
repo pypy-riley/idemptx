@@ -145,8 +145,10 @@ def run(demo: Demo) -> None:
     first_reply: list[Reply] = []
     sender = threading.Thread(target=lambda: first_reply.append(demo.post_payment(body_b, key_b)))
     sender.start()
-    # Send the retry once the first request holds the key and the provider is charging the card (it takes 2 s), rather
-    # than after a fixed delay: however the two threads are scheduled, the retry leaves with about 2 s of it to run.
+    # Send the retry once GET /ledger shows the provider charging the card (it takes 2 s), rather than after a fixed
+    # delay: then the first request already holds the key, and the retry normally arrives long before the charge ends.
+    # That is likely, not certain: GET /ledger shows how things stood when it answered, and if this client is held up
+    # after that until the payment has ended, the retry gets the stored response (201, hit) and --check fails.
     charging = demo.wait_for_charge_in_progress(order_b, timeout=10)
     demo.expect(charging, f'the provider to start charging {order_b} within 10 s')
     early = demo.post_payment(body_b, key_b)
