@@ -21,6 +21,7 @@ import uuid
 from collections import Counter, defaultdict
 from types import SimpleNamespace
 
+import anyio.to_thread
 import fakeredis
 import pytest
 import pytest_asyncio
@@ -52,6 +53,14 @@ async def resolve(result):
 
 async def wait_for(event: asyncio.Event) -> None:
     await asyncio.wait_for(event.wait(), STEP_TIMEOUT)
+
+
+async def wait_until(condition) -> None:
+    """Waits until `condition()` holds (a state change, not a duration), failing after STEP_TIMEOUT."""
+    deadline = time.monotonic() + STEP_TIMEOUT
+    while not condition():
+        assert time.monotonic() < deadline, 'condition not reached'
+        await asyncio.sleep(0.001)
 
 
 class FakeClock:
@@ -144,9 +153,7 @@ class Handler:
         return self.responses.get(number) or JSONResponse({'call': number})
 
 
-def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
-    app = FastAPI()
-
+def install_test_handlers(app: FastAPI) -> None:
     @app.exception_handler(MissingKeyException)
     async def missing_key(request: Request, exc: MissingKeyException):
         return JSONResponse(status_code=400, content={'error': 'missing_key'})
@@ -158,6 +165,11 @@ def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), *
     @app.exception_handler(RequestInProgressException)
     async def in_progress(request: Request, exc: RequestInProgressException):
         return JSONResponse(status_code=409, content={'error': 'in_progress'})
+
+
+def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
+    app = FastAPI()
+    install_test_handlers(app)
 
     @idempotent(storage_backend=storage_backend, **options)
     async def endpoint(request: Request):
@@ -1136,6 +1148,98 @@ async def test_cancel_while_storing_non_json_response_follows_on_cache_error(on_
     else:
         assert status(retry) == 'new'
         assert handler.calls == 2
+
+
+# --------------------------------------------------------------------------- plain-function endpoints
+
+
+def build_sync_app(storage_backend, endpoint, **options) -> FastAPI:
+    app = FastAPI()
+    install_test_handlers(app)
+    app.add_api_route('/pay', idempotent(storage_backend=storage_backend, **options)(endpoint), methods=['POST'])
+    return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['returns', 'raises'])
+async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outcome):
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def pay(request: Request):  # a plain function: FastAPI-style, it runs in Starlette's threadpool
+        calls.append(request)
+        if len(calls) == 1:
+            started.set()
+            release.wait(STEP_TIMEOUT)
+            if outcome == 'raises':
+                raise HTTPException(status_code=503)
+        return {'call': len(calls)}
+
+    async with client_for(build_sync_app(hooked, pay, lock_ttl=0.3)) as client:
+        task = asyncio.create_task(send(client, 'sync-cancel'))
+        try:
+            assert await asyncio.to_thread(started.wait, STEP_TIMEOUT)
+            task.cancel()  # the worker thread cannot be interrupted: the endpoint keeps running
+            beats = hooked.counts['refresh_lock']
+            # Four more beats (lock_ttl / 3 apart) outlast a whole lock_ttl: only the heartbeat keeps the lock.
+            await wait_until(lambda: hooked.counts['refresh_lock'] >= beats + 4)
+            retry_while_running = await send(client, 'sync-cancel')
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert running_heartbeats() == []
+        retry_after = await send(client, 'sync-cancel')
+
+    assert is_in_progress(retry_while_running)  # never two runs of the endpoint at once
+    if outcome == 'returns':
+        assert status(retry_after) == 'hit'  # the response was stored before the cancellation went through
+        assert retry_after.json() == {'call': 1}
+        assert len(calls) == 1
+    else:
+        assert status(retry_after) == 'new'  # it failed, so the lock was released and nothing cached
+        assert retry_after.json() == {'call': 2}
+        assert len(calls) == 2
+    assert inner._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_sync_endpoint_cancelled_before_its_thread_starts_never_runs():
+    inner = InMemoryBackend()
+    calls = []
+
+    def pay(request: Request):
+        calls.append(request)
+        return {'call': len(calls)}
+
+    limiter = anyio.to_thread.current_default_thread_limiter()  # Starlette's threadpool for sync endpoints
+    total_tokens = limiter.total_tokens
+    limiter.total_tokens = 1
+    blocker = threading.Event()
+    occupant = asyncio.create_task(anyio.to_thread.run_sync(blocker.wait, STEP_TIMEOUT))
+    try:
+        async with client_for(build_sync_app(inner, pay)) as client:
+            await wait_until(lambda: limiter.borrowed_tokens == 1)
+            task = asyncio.create_task(send(client, 'queued'))
+            await wait_until(lambda: limiter.statistics().tasks_waiting == 1)  # queued for a worker thread
+            await cancel_and_wait(task)
+            blocker.set()
+            await occupant
+
+            assert inner._locks == {}
+            retry = await send(client, 'queued')
+    finally:
+        blocker.set()
+        limiter.total_tokens = total_tokens
+
+    assert status(retry) == 'new'
+    assert retry.json() == {'call': 1}
+    assert len(calls) == 1  # the cancelled request never ran the endpoint
 
 
 # --------------------------------------------------------------------------- 4. key namespaces and composition

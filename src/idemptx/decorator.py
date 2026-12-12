@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import numbers
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
@@ -128,6 +129,52 @@ async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: di
     """
     result = func(*args, **kwargs) if is_async else await run_in_threadpool(func, *args, **kwargs)
     return await _maybe_await(result)
+
+
+async def _call_endpoint_to_completion(
+    func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]
+) -> tuple[Any, bool]:
+    """
+    Calls the endpoint like _call_endpoint, but does not let a cancellation abandon a plain-function endpoint
+    that is already running.
+
+    A worker thread cannot be interrupted: cancelling the call would only stop waiting for it, and the endpoint
+    would keep running while its request gives up the idempotency key. So once the endpoint has started in its
+    thread, a cancellation is noted and the call is waited for. A cancellation that arrives before the thread
+    starts (e.g. while it waits for a free worker) cancels the call as usual, and the endpoint never runs.
+
+    Returns the endpoint's result and whether the request was cancelled while waiting for it; the caller re-raises
+    the cancellation once it has dealt with the result. If the endpoint raised after such a cancellation,
+    CancelledError is raised from its exception.
+    """
+    if is_async:
+        return await _call_endpoint(func, is_async, args, kwargs), False
+
+    guard = threading.Lock()
+    state = {'started': False, 'cancelled': False}
+
+    def run_unless_cancelled() -> Any:
+        with guard:
+            if state['cancelled']:
+                raise asyncio.CancelledError
+            state['started'] = True
+        return func(*args, **kwargs)
+
+    call = asyncio.ensure_future(_call_endpoint(run_unless_cancelled, False, (), {}))
+    cancelled = False
+    while not call.done():
+        try:
+            await asyncio.wait({call})
+        except asyncio.CancelledError:
+            with guard:
+                state['cancelled'] = not state['started']
+            if state['cancelled']:
+                call.cancel()
+                raise
+            cancelled = True
+    if cancelled and not call.cancelled() and call.exception() is not None:
+        raise asyncio.CancelledError from call.exception()
+    return call.result(), cancelled
 
 
 async def _get_cached_response(
@@ -392,7 +439,7 @@ async def _settle_lock(heartbeat: asyncio.Task, lease: _Lease, lock_action: str)
 
 async def _run_under_lease(
     lease: _Lease,
-    call: Callable[[], Awaitable[Response]],
+    call: Callable[[], Awaitable[tuple[Response, bool]]],
     *,
     response_capture: ResponseCapture,
     idempotency_key: str,
@@ -404,7 +451,8 @@ async def _run_under_lease(
     """
     Runs the endpoint while holding `lease` and caches its response.
 
-    `call` runs the endpoint and renders its return value into the final Response.
+    `call` runs the endpoint and renders its return value into the final Response. It returns that response and
+    whether the request was cancelled while a plain-function endpoint kept running in its worker thread.
 
     The response is stored with the backend's commit_result, which checks the lock token atomically, so a
     request whose lease ran out never overwrites the response of a request that claimed the key after it.
@@ -412,10 +460,12 @@ async def _run_under_lease(
     Responses that are not cached at all (record is None: status code not in cache_status_codes, streaming or
     file response) release the lock normally. Once the endpoint has returned a response that is cached, any
     way out before it is confirmed stored, a storage error or a cancellation, treats the lock as
-    `on_cache_error` says ('hold_lock' keeps it until lock_ttl). If the request is cancelled while the endpoint
-    is still running, the outcome is unknown and nothing can be stored, so the lock is released and a retry may
-    run the endpoint again. Either way the lock is settled (bounded by _CLEANUP_TIMEOUT, even if cancelled
-    again meanwhile) before CancelledError propagates.
+    `on_cache_error` says ('hold_lock' keeps it until lock_ttl). If the request is cancelled while an async
+    endpoint is still running, the endpoint is interrupted, its outcome is unknown and nothing can be stored, so
+    the lock is released and a retry may run the endpoint again. A plain-function endpoint cannot be interrupted
+    in its worker thread: the request keeps the lock (and its heartbeat) until the endpoint returns, handles its
+    response like any other, and only then re-raises CancelledError. Either way the lock is settled (bounded by
+    _CLEANUP_TIMEOUT, even if cancelled again meanwhile) before CancelledError propagates.
 
     Returns None, without running the endpoint, if the lease turns out to be lost before it could start.
     """
@@ -436,7 +486,7 @@ async def _run_under_lease(
             logger.warning('Idempotency lock %s expired before the handler started; claiming the key again.', cache_key)
             return None
 
-        response = await call()
+        response, cancelled = await call()
         response.headers['Idempotency-Key'] = idempotency_key
         if req_signature is not None:
             response.headers['X-Idempotency-Signature'] = req_signature
@@ -474,6 +524,8 @@ async def _run_under_lease(
             )
 
         response.headers['X-Idempotency-Status'] = 'new'
+        if cancelled:
+            raise asyncio.CancelledError
         return response
 
     finally:
@@ -553,9 +605,10 @@ def idempotent(  # noqa: C901
             )
             cache_key = _storage_key(request.method, request.url.path, idempotency_key)
 
-            async def call_endpoint() -> Response:
-                result = await _call_endpoint(func, is_async, args, kwargs)
-                return await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
+            async def call_endpoint() -> tuple[Response, bool]:
+                result, cancelled = await _call_endpoint_to_completion(func, is_async, args, kwargs)
+                response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
+                return response, cancelled
 
             deadline = time.monotonic() + wait_timeout
             for _ in range(_MAX_CLAIM_ATTEMPTS):
