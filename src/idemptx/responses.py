@@ -9,7 +9,7 @@ import base64
 import inspect
 import logging
 from collections.abc import Container
-from typing import Annotated, Any, get_args, get_origin
+from typing import Any, get_type_hints
 
 from fastapi import Request, Response
 from fastapi.datastructures import DefaultPlaceholder
@@ -42,15 +42,24 @@ SUB_RESPONSE_PARAMETER = '_idemptx_response'
 
 
 def _is_response_annotation(annotation: Any, globalns: dict[str, Any]) -> bool:
-    if isinstance(annotation, str):
-        try:
-            # Resolve a postponed (PEP 563) annotation the way typing.get_type_hints does.
-            annotation = eval(annotation, globalns)
-        except Exception:
-            return False
-    if get_origin(annotation) is Annotated:
-        annotation = get_args(annotation)[0]
-    return inspect.isclass(annotation) and issubclass(annotation, Response)
+    """
+    Whether a parameter annotation is a `Response` class (possibly inside `Annotated`).
+
+    Forward references are resolved with typing.get_type_hints, recursively: with `from __future__ import annotations`
+    a quoted annotation is a string holding a string. Each parameter is resolved on its own, so that an unresolvable
+    annotation elsewhere in the signature does not prevent recognizing this one.
+    """
+    if annotation is inspect.Parameter.empty:
+        return False
+
+    def holder(): ...
+
+    holder.__annotations__ = {'annotation': annotation}
+    try:
+        resolved = get_type_hints(holder, globalns=globalns)['annotation']
+    except Exception:
+        return False
+    return inspect.isclass(resolved) and issubclass(resolved, Response)
 
 
 def expose_sub_response(wrapper: Any, func: Any) -> None:

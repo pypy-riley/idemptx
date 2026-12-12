@@ -18,6 +18,8 @@ from idemptx.exceptions import ConflictRequestException, IdempotencyException
 from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
 from pydantic import BaseModel, ConfigDict
 
+from tests import future_annotations
+
 pytestmark = pytest.mark.asyncio
 
 
@@ -221,6 +223,10 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
 
     add_dependency_routes('dependency-unavailable', unavailable)
     add_dependency_routes('dependency-created', created)
+
+    for name, endpoint in future_annotations.ENDPOINTS.items():
+        app.post(f'/native/future/{name}')(endpoint)
+        app.post(f'/future/{name}')(idempotent(storage_backend=backend)(endpoint))
 
     @app.post('/quoted', dependencies=[Depends(created)])
     @idempotent(storage_backend=backend)
@@ -575,6 +581,17 @@ async def test_dependency_changes_without_idempotency_key(client, calls):
 
     assert_same_as_native(response, native)
     assert calls['dependency-created-optional'] == 1
+
+
+@pytest.mark.parametrize('name', future_annotations.ENDPOINTS)
+async def test_response_parameter_is_recognized_with_postponed_annotations(client, name):
+    native = await client.post(f'/native/future/{name}')
+    first, second = await post_twice(client, f'/future/{name}')
+
+    assert native.status_code == 201
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
+    assert second.headers['X-Endpoint'] == native.headers['X-Endpoint']
 
 
 async def test_endpoint_with_a_postponed_response_annotation_keeps_its_parameter(client, calls):
