@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -11,7 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Sequence
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, NoReturn, ParamSpec, overload
+from typing import Annotated, Any, Literal, NoReturn, ParamSpec, cast, overload
 
 import anyio
 import anyio.to_thread
@@ -50,11 +51,12 @@ _MAX_CLAIM_ATTEMPTS = 3
 # hold). The request then stops waiting, although what the step already sent to the backend may still complete.
 _CLEANUP_TIMEOUT = 5.0
 # Worker threads available per event loop to synchronous backend calls. Kept apart from AnyIO's default
-# limiter, which Starlette also uses for sync endpoints, so busy endpoints cannot starve lock heartbeats.
+# limiter, which Starlette also uses for sync endpoints, so busy endpoints cannot starve lock heartbeats. A call keeps
+# its thread until it returns, even once its request stopped waiting for it (see _run_in_backend_thread).
 _BACKEND_THREAD_LIMIT = 40
 _backend_thread_limiter: RunVar[anyio.CapacityLimiter] = RunVar('idemptx_backend_thread_limiter')
-# Tasks that a request stopped waiting for (see _abandon), referenced here until they finish: the event loop itself
-# only keeps weak references to tasks.
+# Tasks that nothing waits for any more, referenced here until they finish (see _keep_until_done): the event loop
+# itself only keeps weak references to tasks.
 _abandoned_tasks: set[asyncio.Future[Any]] = set()
 
 
@@ -124,8 +126,71 @@ async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, m
     bound = getattr(storage_backend, method)
     if inspect.iscoroutinefunction(bound):
         return await bound(*args, **kwargs)
-    result = await anyio.to_thread.run_sync(partial(bound, *args, **kwargs), limiter=_backend_limiter())
+    result = await _run_in_backend_thread(partial(bound, *args, **kwargs))
     return await _maybe_await(result)
+
+
+async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
+    """
+    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of the backend limiter (see
+    _backend_limiter) until `func` returns, and returns its result.
+
+    anyio.to_thread.run_sync gives its limiter's token back as soon as it stops waiting, which a native Task.cancel()
+    makes it do although the thread still runs `func`: a thread cannot be interrupted. A backend that stalls would then
+    get one more thread, and connection, for every request that stopped waiting for it, from the server or because a
+    time limit ran out (see _abandon). So the call stands in for the limiter that run_sync enters (see _BackendCall):
+    a call that has started keeps its token until it returns, and one that had not started never does.
+    """
+    call = _BackendCall(func, _backend_limiter())
+    # run_sync only enters its limiter, with `async with`, around the call.
+    return await anyio.to_thread.run_sync(call.run, limiter=cast(anyio.CapacityLimiter, call))
+
+
+class _BackendCall:
+    """
+    One call of a sync backend, and the limiter that anyio.to_thread.run_sync enters around it (see
+    _run_in_backend_thread): entering takes a token of the backend limiter, and leaving gives it back, or, if the call is
+    still running in its thread, has the thread give it back once the call has returned. A call that run_sync stopped
+    waiting for before its thread started it is dropped: it never starts.
+    """
+
+    def __init__(self, func: Callable[[], Any], limiter: anyio.CapacityLimiter) -> None:
+        self.func = func
+        self.limiter = limiter
+        self.loop = asyncio.get_running_loop()
+        self.guard = threading.Lock()
+        self.state = 'waiting'  # for its thread; then 'running' and 'returned', or 'dropped'
+        self.release_on_return = False
+
+    async def __aenter__(self) -> None:
+        try:
+            self.limiter.acquire_on_behalf_of_nowait(self)
+        except anyio.WouldBlock:
+            await self.limiter.acquire_on_behalf_of(self)  # any cancellation ends this wait: nothing has started
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        with self.guard:
+            if self.state == 'running':
+                self.release_on_return = True
+                return
+            if self.state == 'waiting':
+                self.state = 'dropped'
+        self.limiter.release_on_behalf_of(self)
+
+    def run(self) -> Any:
+        with self.guard:
+            if self.state == 'dropped':
+                return None
+            self.state = 'running'
+        try:
+            return self.func()
+        finally:
+            with self.guard:
+                self.state = 'returned'
+                release = self.release_on_return
+            if release:
+                with contextlib.suppress(RuntimeError):  # the event loop is closed: there is no limiter left to free
+                    self.loop.call_soon_threadsafe(self.limiter.release_on_behalf_of, self)
 
 
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
@@ -173,11 +238,18 @@ async def _wait_shielded(task: asyncio.Future[Any], timeout: float | None = None
 
 def _abandon(task: asyncio.Future[Any]) -> None:
     """
-    Cancels `task`, which the request stopped waiting for, and keeps it referenced until it finishes, whenever that
-    is: a backend call may not give in to the cancellation. Its outcome is then retrieved, so that asyncio does not
-    report an exception that was never retrieved.
+    Cancels `task`, which the request stopped waiting for, and keeps it until it finishes (see _keep_until_done): a
+    backend call may not give in to the cancellation.
     """
     task.cancel()
+    _keep_until_done(task)
+
+
+def _keep_until_done(task: asyncio.Future[Any]) -> None:
+    """
+    Keeps `task`, which nothing waits for any more, referenced until it finishes, whenever that is, then retrieves its
+    outcome, so that asyncio neither destroys it while it is pending nor reports an exception that was never retrieved.
+    """
     _abandoned_tasks.add(task)
     task.add_done_callback(_forget_abandoned)
 
@@ -567,11 +639,21 @@ async def _keep_lock_alive(lease: _Lease) -> None:
 
 
 async def _settle_lock(heartbeat: asyncio.Task, lease: _Lease, lock_action: str) -> None:
-    """Stops the heartbeat, then releases or holds the lock as `lock_action` says ('none' leaves it)."""
+    """
+    Stops the heartbeat, then releases or holds the lock as `lock_action` says ('none' leaves it).
+
+    A refresh in progress that does not give in to the cancellation keeps the heartbeat waiting for it, but it starts
+    no other (see _keep_lock_alive). If the request stops waiting for this meanwhile (see _run_cleanup), the heartbeat
+    is kept until it ends (see _keep_until_done).
+    """
     lease.settled = True
     heartbeat.cancel()
-    # asyncio.wait does not re-raise the heartbeat's CancelledError.
-    await asyncio.wait({heartbeat})
+    try:
+        # asyncio.wait does not re-raise the heartbeat's CancelledError.
+        await asyncio.wait({heartbeat})
+    finally:
+        if not heartbeat.done():
+            _keep_until_done(heartbeat)
     if lock_action == 'hold':
         await lease.hold()
     elif lock_action == 'release':
@@ -639,16 +721,27 @@ async def _store_response(
     """
     Renders the endpoint's return value `result` into the final Response and stores it with commit_result, deciding
     on the way what `lock` does with the lock. A storage error is logged, not raised (see _run_under_lease).
+
+    If the request stopped waiting for this while the response was rendered (see _store_after_cancellation), it has
+    dealt with the lock as on_cache_error says, and the response is not stored any more.
     """
-    response = await render(result)
+    # From here the endpoint has had its effects: until its response is confirmed stored, any way out (a storage
+    # error, a cancellation, or the request no longer waiting for it) treats the lock as on_cache_error says.
+    lock.set('hold' if on_cache_error == 'hold_lock' else 'release')
+    try:
+        response = await render(result)
+    except Exception:
+        # The return value cannot be turned into a response (e.g. it fails response_model validation): there is
+        # nothing to store, and the error propagates as the endpoint's would, so the lock is released.
+        lock.set('release')
+        raise
+    if lock.final:
+        return response
     response.headers['Idempotency-Key'] = idempotency_key
     if req_signature is not None:
         response.headers['X-Idempotency-Signature'] = req_signature
 
-    # From here the endpoint has had its effects: until its response is confirmed stored, any way out
-    # (storage error or cancellation) treats the lock as on_cache_error says. A response that is not
-    # cached at all (record is None) releases the lock normally.
-    lock.set('hold' if on_cache_error == 'hold_lock' else 'release')
+    # A response that is not cached at all (record is None) releases the lock normally.
     try:
         record = response_capture.capture(response, req_signature)
         if record is None:
@@ -679,8 +772,10 @@ async def _store_after_cancellation(
     `store` renders and stores the response. It runs in a task of its own, which neither this cancellation nor a later
     one interrupts, and which the request waits for for at most _CLEANUP_TIMEOUT seconds (see _wait_shielded). If it
     has not finished by then, the request stops waiting for it (see _abandon) and logs that, saying what `lock`
-    does with the lock instead. A write that it already sent may still complete, but commit_result checks the lock
-    token, so it never overwrites the response of a request that took over the key. If `store` raises, whatever it
+    does with the lock instead. A write that has not started by then never does (see _store_response and
+    _run_in_backend_thread). One that it already sent may still complete, but commit_result checks the lock token: it
+    stores the response only while the lock is still this request's, or once the key has neither a lock nor a stored
+    response, so it never overwrites the response of a request that took over the key. If `store` raises, whatever it
     raises, the cancellation is raised from its exception.
     """
     storing = asyncio.ensure_future(store)
@@ -728,9 +823,10 @@ async def _run_under_lease(
     request whose lease ran out never overwrites the response of a request that claimed the key after it.
 
     Responses that are not cached at all (record is None: status code not in cache_status_codes, streaming or
-    file response) release the lock normally. Once the endpoint has returned a response that is cached, any
-    way out before it is confirmed stored, a storage error or a cancellation, treats the lock as
-    `on_cache_error` says ('hold_lock' keeps it until lock_ttl). If the request is cancelled while an async
+    file response) release the lock normally, as does a return value that cannot be rendered. Otherwise, once the
+    endpoint has returned, any way out before its response is confirmed stored, a storage error, a cancellation or
+    the request no longer waiting for it, treats the lock as `on_cache_error` says ('hold_lock' keeps it until
+    lock_ttl). If the request is cancelled while an async
     endpoint is still running, the endpoint is interrupted, its outcome is unknown and nothing can be stored, so
     the lock is released and a retry may run the endpoint again. A plain-function endpoint cannot be interrupted
     in its worker thread: the request keeps the lock (and its heartbeat) until the endpoint returns, handles its
