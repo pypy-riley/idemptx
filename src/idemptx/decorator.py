@@ -3,30 +3,57 @@ import hashlib
 import inspect
 import json
 import logging
-from functools import wraps
+from collections.abc import Container, Iterable, Sequence
+from functools import partial, wraps
+from operator import itemgetter
 from typing import Annotated, Any, Callable, TypeVar
 
 from fastapi import Request, Response
-from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
+from .responses import DEFAULT_CACHE_STATUS_CODES, ResponseCapture, load_response, render_response
 
 logger = logging.getLogger(__name__)
 
 F = TypeVar('F', bound=Callable)
 
 
-def hash_request(request: Request, body: bytes) -> str:
-    """
-    Generates a unique signature based on the request's method, URL, headers, and body content.
-    """
+# Headers included in the request signature by default. Authorization keeps a reused Idempotency-Key from
+# replaying another caller's response; volatile headers (tracing, User-Agent, Cookie, ...) are left out.
+DEFAULT_SIGNATURE_HEADERS: tuple[str, ...] = ('authorization',)
 
-    headers = dict(request.headers)
-    headers_str = json.dumps(headers, sort_keys=True)
 
-    raw = f'{request.method} {request.url!s} {headers_str} {body.decode()}'
-    return hashlib.sha256(raw.encode()).hexdigest()
+def hash_request(request: Request, body: bytes, headers: Iterable[str] = DEFAULT_SIGNATURE_HEADERS) -> str:
+    """
+    Generates a signature of the request: its method, path, query parameters sorted by name, the values of the
+    given headers (names are case-insensitive) and the raw body bytes.
+    """
+    query = sorted(request.query_params.multi_items(), key=itemgetter(0))
+    header_values = [[name, request.headers.getlist(name)] for name in sorted({name.lower() for name in headers})]
+    metadata = json.dumps([request.method, request.url.path, query, header_values], separators=(',', ':'))
+
+    digest = hashlib.sha256(metadata.encode())
+    digest.update(b'\n')
+    digest.update(body)
+    return digest.hexdigest()
+
+
+def _find_request(args: tuple, kwargs: dict[str, Any]) -> Request | None:
+    """
+    Finds the endpoint's `Request` argument, whatever the parameter is called.
+    """
+    for value in (*kwargs.values(), *args):
+        if isinstance(value, Request):
+            return value
+    return None
+
+
+def _is_async_callable(func: Any) -> bool:
+    while isinstance(func, partial):
+        func = func.func
+    return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(getattr(func, '__call__', None))
 
 
 async def _maybe_await(result: Any) -> Any:
@@ -38,12 +65,34 @@ async def _maybe_await(result: Any) -> Any:
     return result
 
 
+async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
+    """
+    Calls the endpoint: coroutine functions on the event loop, plain functions in the threadpool.
+    """
+    result = func(*args, **kwargs) if is_async else await run_in_threadpool(func, *args, **kwargs)
+    return await _maybe_await(result)
+
+
+async def _store_response(
+    storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, record: dict | None, ttl: int
+) -> None:
+    """
+    Stores the cache record, if the response could be cached. Storage errors are logged, not raised.
+    """
+    if record is None:
+        return
+    try:
+        await _maybe_await(storage_backend.set(cache_key, record, ttl=ttl))
+    except Exception as e:
+        logger.error(f'Failed to cache response: {e}')
+
+
 async def _get_cached_response(
-    storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, req_signature: str, validate: bool
-) -> JSONResponse | None:
+    storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, req_signature: str | None, validate: bool
+) -> Response | None:
     """
     Internal helper to get cache and validate signature.
-    Returns JSONResponse if valid cache exists, else None.
+    Returns the replayed Response if valid cache exists, else None.
     """
     cached = await _maybe_await(storage_backend.get(cache_key))
     if not cached:
@@ -52,24 +101,19 @@ async def _get_cached_response(
     if validate and cached.get('request_signature') != req_signature:
         raise ConflictRequestException('Request payload does not match previous Idempotency-Key usage.')
 
-    response_headers = dict(cached.get('headers', {}))
-    response_headers['X-Idempotency-Status'] = 'hit'
-
-    return JSONResponse(
-        content=cached['data'],
-        status_code=cached['status_code'],
-        headers=response_headers,
-    )
+    response = load_response(cached)
+    response.headers['X-Idempotency-Status'] = 'hit'
+    return response
 
 
 async def _wait_for_cached_response(
-    storage_backend, cache_key: str, req_signature: str, validate: bool, timeout: float, interval: float = 0.1
-) -> JSONResponse | None:
+    storage_backend, cache_key: str, req_signature: str | None, validate: bool, timeout: float, interval: float = 0.1
+) -> Response | None:
     """
     Waits until a valid cached response is available or timeout is reached.
 
     Returns:
-        JSONResponse if found within timeout, else None
+        Response if found within timeout, else None
     """
     waited = 0.0
     while waited < timeout:
@@ -95,28 +139,43 @@ def idempotent(  # noqa: C901
         float, 'Maximum time to wait (in seconds) for the first request to complete. Set to 0 to disable waiting.'
     ] = 0,
     validate_signature: Annotated[bool, 'Whether to validate request signature against cached one'] = True,
+    signature_headers: Annotated[
+        Sequence[str], 'Request headers (case-insensitive) included in the request signature'
+    ] = DEFAULT_SIGNATURE_HEADERS,
+    cache_status_codes: Annotated[
+        Container[int], 'Status codes whose responses are cached and replayed (default: everything but 5xx)'
+    ] = DEFAULT_CACHE_STATUS_CODES,
 ) -> Callable[[F], F]:
     """
     FastAPI decorator that provides idempotency support.
     """
+    if isinstance(signature_headers, str):
+        raise TypeError('signature_headers must be a sequence of header names, not a string')
 
-    def decorator(func: F) -> F:  # noqa: C901
+    def decorator(func: F) -> F:
+        is_async = _is_async_callable(func)
+        response_capture = ResponseCapture(
+            endpoint_name=f'{func.__module__}.{func.__qualname__}', cache_status_codes=cache_status_codes
+        )
+
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            request: Request = kwargs.get('request')
+            request = _find_request(args, kwargs)
             if request is None:
                 raise ValueError(
-                    'Missing "request" in endpoint parameters. Please include "request: Request" as an argument in your FastAPI route function.'
+                    'Missing Request in endpoint parameters. Please add a parameter annotated as "Request" '
+                    '(any name, e.g. "request: Request") to your FastAPI route function.'
                 )
 
             idempotency_key = request.headers.get('Idempotency-Key')
             if not idempotency_key:
                 if required:
                     raise MissingKeyException('Missing Idempotency-Key')
-                return await func(*args, **kwargs)
+                return await _call_endpoint(func, is_async, args, kwargs)
 
-            body = await request.body()
-            req_signature = hash_request(request, body)
+            req_signature = (
+                hash_request(request, await request.body(), signature_headers) if validate_signature else None
+            )
             cache_key = f'idempotency:{request.url.path}:{idempotency_key}'
 
             # Check if already cached
@@ -143,29 +202,14 @@ def idempotent(  # noqa: C901
                 raise RequestInProgressException('Request is being processed. Try again later.')
 
             try:
-                response: Response = await func(*args, **kwargs)
+                result = await _call_endpoint(func, is_async, args, kwargs)
+                response = await render_response(result, request=request, endpoint=wrapper, endpoint_kwargs=kwargs)
                 response.headers['Idempotency-Key'] = idempotency_key
-                response.headers['X-Idempotency-Signature'] = req_signature
+                if req_signature is not None:
+                    response.headers['X-Idempotency-Signature'] = req_signature
 
-                if isinstance(response, JSONResponse):
-                    try:
-                        json_data = json.loads(response.body)
-                        response_headers = dict(response.headers)
-                        await _maybe_await(
-                            storage_backend.set(
-                                cache_key,
-                                {
-                                    'data': json_data,
-                                    'status_code': response.status_code,
-                                    'headers': response_headers,
-                                    'request_signature': req_signature,
-                                },
-                                ttl=key_ttl,
-                            )
-                        )
-
-                    except Exception as e:
-                        logger.error(f'Failed to cache response: {e}')
+                record = response_capture.capture(response, req_signature)
+                await _store_response(storage_backend, cache_key, record, ttl=key_ttl)
 
                 response.headers['X-Idempotency-Status'] = 'new'
                 return response
