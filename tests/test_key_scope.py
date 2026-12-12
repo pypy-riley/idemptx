@@ -16,11 +16,12 @@ import sys
 import threading
 import time
 import traceback
+import types
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial, wraps
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 from unittest.mock import Mock
 
 import anyio.to_thread
@@ -1353,12 +1354,12 @@ def scope_with_header_default(request: Request, x_tenant_id: str = Header()) -> 
     return f'tenant-v1:{x_tenant_id}'
 
 
+def scope_with_annotated_header(request: Request, x_tenant_id: Annotated[str, Header()] = '') -> str:
+    return f'tenant-v1:{x_tenant_id}'
+
+
 def scope_with_query_default(request: Request, tenant: str = Query('acme')) -> str:
     return f'tenant-v1:{tenant}'
-
-
-def scope_with_unresolvable_annotation(request: Request, prefix: 'NotDefinedAnywhere' = 'user-v1') -> str:  # noqa: F821
-    return f'{prefix}:{request.state.user.id}'
 
 
 def scope_with_unresolvable_annotation_and_marker(
@@ -1366,6 +1367,14 @@ def scope_with_unresolvable_annotation_and_marker(
     tenant: 'NotDefinedAnywhere' = Header(),  # noqa: F821
 ) -> str:
     return f'tenant-v1:{tenant}'
+
+
+def scope_with_prefix_and_header(prefix: str, request: Request, x_tenant_id: str = Header()) -> str:
+    return f'{prefix}:{x_tenant_id}'
+
+
+def scope_after_two_prefixes(first: str, second: str, request: Request) -> str:
+    return f'{first}{second}{user_scope(request)}'
 
 
 class CallableWithMarker:
@@ -1396,15 +1405,55 @@ class SignatureClaimingTheRequest:
         return 'user-v1:everyone'
 
 
+class SignatureClaimingTheRequestAlone:
+    """Its __signature__ says it takes the Request alone; its __call__, which runs, takes another parameter too."""
+
+    __signature__ = inspect.signature(user_scope)
+
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+def function_whose_signature_claims_the_request() -> str:
+    return 'user-v1:everyone'
+
+
+function_whose_signature_claims_the_request.__signature__ = inspect.signature(user_scope)  # type: ignore[attr-defined]
+
+
+def function_whose_signature_hides_a_marker(request: Request, x_tenant_id: str = Header()) -> str:
+    return f'tenant-v1:{x_tenant_id}'
+
+
+function_whose_signature_hides_a_marker.__signature__ = inspect.signature(user_scope)  # type: ignore[attr-defined]
+
+
 @wraps(user_scope)
 def wrapper_with_marker(request: Request, x_tenant_id: str = Header()) -> str:
     """functools.wraps makes it look like user_scope; what runs is this function and its Header()."""
     return f'tenant-v1:{x_tenant_id}'
 
 
+@wraps(user_scope)
+def wrapper_with_annotated_marker(request: Request, x_tenant_id: Annotated[str, Header()] = '') -> str:
+    """functools.wraps replaced its annotations with those of user_scope: only its code still has x_tenant_id."""
+    return f'tenant-v1:{x_tenant_id}'
+
+
+@wraps(wrapper_with_marker)
+def wrapper_of_wrapper_with_marker(request: Request) -> str:
+    """Takes the Request alone, as does user_scope at the end of its __wrapped__ chain; the wrapper between does not."""
+    return wrapper_with_marker(request)
+
+
 @wraps(scope_with_depends_default)
 def wrapper_of_function_with_marker(*args: Any, **kwargs: Any) -> str:
     return scope_with_depends_default(*args, **kwargs)
+
+
+@wraps(wrapper_of_function_with_marker)
+def wrapper_of_wrapper_of_function_with_marker(*args: Any, **kwargs: Any) -> str:
+    return wrapper_of_function_with_marker(*args, **kwargs)
 
 
 @wraps(user_scope)
@@ -1421,6 +1470,10 @@ def scope_taking_user_first(user: object, request: Request) -> str:
     return f'user-v1:{user}'
 
 
+def scope_taking_one_argument(request: Request) -> str:
+    return user_scope(request)
+
+
 def scope_with_option(request: Request, option: object = None) -> str:
     return f'user-v1:{option}'
 
@@ -1432,7 +1485,11 @@ def scope_with_unreadable_signature(request: Request) -> str:
 scope_with_unreadable_signature.__signature__ = 'not a signature'  # type: ignore[attr-defined]
 
 
-def scope_taking_one_argument(request: Request) -> str:
+# A string annotation that names itself: a check that followed it would never end.
+SELF_REFERENCE = 'SELF_REFERENCE'
+
+
+def scope_with_self_referencing_annotation(request: Request, value: 'SELF_REFERENCE' = None) -> str:
     return user_scope(request)
 
 
@@ -1443,12 +1500,172 @@ class ScopeMethods:
     def scope_with_marker(self, request: Request, x_tenant_id: str = Header()) -> str:
         return f'tenant-v1:{x_tenant_id}'
 
+    @classmethod
+    def class_scope(cls, request: Request) -> str:
+        return user_scope(request)
 
-def wrapped_too_deep():
+    @classmethod
+    def class_scope_with_marker(cls, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+    @classmethod
+    def class_scope_without_the_request(cls) -> str:
+        return 'user-v1:everyone'
+
+    @staticmethod
+    def static_scope(request: Request) -> str:
+        return user_scope(request)
+
+    @staticmethod
+    def static_scope_with_marker(request: Request, user: Annotated[str, Field()] = '') -> str:
+        return f'user-v1:{user}'
+
+
+class TakesTheRequest:
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class CallIsAClassMethod:
+    @classmethod
+    def __call__(cls, request: Request) -> str:
+        return user_scope(request)
+
+
+class CallIsAClassMethodWithMarker:
+    @classmethod
+    def __call__(cls, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class CallIsAClassMethodWithoutTheRequest:
+    __signature__ = inspect.signature(user_scope)
+
+    @classmethod
+    def __call__(cls) -> str:
+        return 'user-v1:everyone'
+
+
+class CallIsAClassMethodWithMarkerAndAnUnreadableSignature:
+    __signature__ = 'not a signature'
+
+    @classmethod
+    def __call__(cls, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class CallIsAStaticMethod:
+    @staticmethod
+    def __call__(request: Request) -> str:
+        return user_scope(request)
+
+
+class CallIsAStaticMethodWithMarker:
+    @staticmethod
+    def __call__(request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class CallIsAPartial:
+    """
+    Python passes the instance to this partial first from 3.14 (a partial became a method descriptor), not before:
+    refused on every version, as it would not take the Request alone on all of them.
+    """
+
+    __call__ = partial(user_scope)
+
+
+class CallIsAStaticPartial:
+    """A partial as __call__ wrapped in staticmethod(), as Python 3.13 advises: called with the Request alone."""
+
+    __call__ = staticmethod(partial(user_scope))
+
+
+class CallIsAPartialWithMarker:
+    __call__ = partial(scope_with_header_default)
+
+
+class CallIsAPartialBindingAMarker:
+    __call__ = partial(scope_taking_user_first, Header())
+
+
+class CallIsACallableObject:
+    __call__ = TakesTheRequest()
+
+
+class CallIsACallableObjectWithMarker:
+    __call__ = CallableWithMarker()
+
+
+class CallIsAClass:
+    __call__ = ScopeClass
+
+
+class CallIsNotCallable:
+    __call__ = None
+
+
+class RaisingDescriptor:
+    def __get__(self, instance: object, owner: type) -> Callable[..., str]:
+        raise RuntimeError(SECRET_ID)
+
+
+class CallCannotBeBound:
+    __call__ = RaisingDescriptor()
+
+
+class CallWrappedWithMarker:
+    @wraps(user_scope)
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+def forwarding(function: Callable[..., str]) -> Callable[..., str]:
+    """A decorator written the usual way: a wrapper that passes everything on to the function it wraps."""
+
+    @wraps(function)
+    def forward(*args: Any, **kwargs: Any) -> str:
+        return function(*args, **kwargs)
+
+    return forward
+
+
+class DecoratedCall:
+    @forwarding
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class WrappedCannotBeRead:
+    """Its __wrapped__ raises when read, which Python never does to call it."""
+
+    @property
+    def __wrapped__(self) -> Callable[..., str]:
+        raise RuntimeError(SECRET_ID)
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class WithoutSignature:
+    """A callable object whose __signature__ cannot be read: idemptx reads that of its __call__, which runs."""
+
+    __signature__ = 'not a signature'
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+def make_scope(prefix: str) -> Callable[[Request], str]:
+    """The way to give key_scope another value: a closure, built by a factory function."""
+    return lambda request: f'{prefix}:{request.state.user.id}'
+
+
+def wrapped_too_deep() -> Callable[..., str]:
     """user_scope under 70 layers of functools.wraps."""
-    scope = user_scope
+    scope: Callable[..., str] = user_scope
     for _ in range(70):
-        scope = wraps(scope)(lambda *args, _scope=scope: _scope(*args))
+        scope = forwarding(scope)
     return scope
 
 
@@ -1458,125 +1675,148 @@ def scope_wrapping_itself(request: Request) -> str:
 
 scope_wrapping_itself.__wrapped__ = scope_wrapping_itself  # type: ignore[attr-defined]
 
-# A string annotation that names itself: following it never ends.
-SELF_REFERENCE = 'SELF_REFERENCE'
-
-
-def scope_with_self_referencing_annotation(request: Request, value: 'SELF_REFERENCE' = None) -> str:
-    return user_scope(request)
-
-
-def scope_with_forward_reference_inside(
-    request: Request,
-    names: Annotated['NotDefinedAnywhere', 'documentation'] = None,  # noqa: F821 - typing makes it a ForwardRef
-) -> str:
-    return user_scope(request)
-
-
-def scope_with_callable_annotation(request: Request, format_scope: Callable[[str], str] = str) -> str:
-    return format_scope(user_scope(request))
-
-
-def scope_with_literal_annotation(
-    request: Request, mode: Literal['ANNOTATED_ONLY_FOR_TYPE_CHECKING[str, Header()]', 'plain'] = 'plain'
-) -> str:
-    # Literal's arguments are values, not annotations: this one is a str that looks like one.
-    return user_scope(request)
-
-
 NOT_A_FUNCTION = 'got an object of type'
-NOT_ONE_ARGUMENT = 'can be called with the Request as its only argument'
-NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
-UNRESOLVED_ANNOTATED = 'an annotation that may be an Annotated[...] with a FastAPI parameter'
-TOO_DEEP = 'goes through more than 64 wrappers'
-NO_SIGNATURE = 'its signature cannot be read'
+NOT_A_CLASS = 'not a class'
+ONE_PARAMETER = 'key_scope must take the Request as its only parameter'
+BINDS_A_MARKER = 'key_scope is not a FastAPI dependency'
+TOO_DEEP = 'goes through more than 64'
+
+ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING = pytest.mark.skipif(
+    sys.version_info < (3, 11),
+    reason=(
+        'inspect.signature() on Python 3.10 drops the first parameter of a __call__ that is not a plain function, such '
+        'as a classmethod, a staticmethod or a callable object'
+    ),
+)
+# Python 3.13 warns that a partial used as __call__ will be bound to the instance, as it is from Python 3.14.
+PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial will be a method descriptor:FutureWarning')
 
 
 @pytest.mark.parametrize(
     ('make_value', 'message_part'),
     [
-        (lambda: Depends(user_scope), 'not Depends(...)'),
-        (lambda: Depends(), 'not Depends(...)'),
-        (lambda: Security(user_scope), 'Security(...)'),
-        (lambda: ScopeClass, 'not a class'),
-        (lambda: SECRET_ID, f'{NOT_A_FUNCTION} str'),
-        (lambda: 42, f'{NOT_A_FUNCTION} int'),
-        (Secretive, f'{NOT_A_FUNCTION} Secretive'),
-        (lambda: scope_without_parameters, NOT_ONE_ARGUMENT),
-        (lambda: scope_with_two_parameters, NOT_ONE_ARGUMENT),
-        (lambda: scope_with_keyword_only_request, NOT_ONE_ARGUMENT),
-        (lambda: key_scope_markers.annotated_depends_without_default, NOT_ONE_ARGUMENT),
-        (lambda: scope_with_depends_default, NOT_A_DEPENDENCY),
-        (lambda: scope_with_security_default, NOT_A_DEPENDENCY),
-        (lambda: scope_with_header_default, NOT_A_DEPENDENCY),
-        (lambda: scope_with_query_default, NOT_A_DEPENDENCY),
-        (lambda: partial(scope_with_header_default), NOT_A_DEPENDENCY),
-        (lambda: scope_with_unresolvable_annotation_and_marker, NOT_A_DEPENDENCY),
-        (CallableWithMarker, NOT_A_DEPENDENCY),
-        (CallableWithAnnotatedMarker, NOT_A_DEPENDENCY),
-        (lambda: wrapper_with_marker, NOT_A_DEPENDENCY),
-        (lambda: wrapper_of_function_with_marker, NOT_A_DEPENDENCY),
-        (lambda: partial(scope_taking_user_first, Header()), NOT_A_DEPENDENCY),
-        (lambda: partial(scope_with_option, option=Header()), NOT_A_DEPENDENCY),
-        (lambda: partial(scope_taking_user_first, user=Header()), NOT_ONE_ARGUMENT),
-        (lambda: partial(partial(scope_taking_user_first, Depends(authenticate))), NOT_A_DEPENDENCY),
-        (UnreadableSignatureWithMarker, NOT_A_DEPENDENCY),
-        (lambda: scope_with_marker_after_variadic, NOT_A_DEPENDENCY),
-        (lambda: wrapper_without_parameters, NOT_ONE_ARGUMENT),
-        (lambda: partial(scope_taking_one_argument, 1, 2), NOT_ONE_ARGUMENT),
-        (SignatureClaimingTheRequest, NOT_ONE_ARGUMENT),
-        (lambda: scope_with_unreadable_signature, NO_SIGNATURE),
-        (lambda: partial(scope_with_unreadable_signature), NO_SIGNATURE),
-        (lambda: ScopeMethods().scope_with_marker, NOT_A_DEPENDENCY),
-        (wrapped_too_deep, TOO_DEEP),
-        (lambda: scope_with_self_referencing_annotation, UNRESOLVED_ANNOTATED),
-        *[(lambda scope=scope: scope, NOT_A_DEPENDENCY) for scope in key_scope_markers.SCOPES_WITH_MARKERS.values()],
+        pytest.param(lambda: Depends(user_scope), 'not Depends(...)', id='depends'),
+        pytest.param(lambda: Depends(), 'not Depends(...)', id='empty-depends'),
+        pytest.param(lambda: Security(user_scope), 'Security(...)', id='security'),
+        pytest.param(lambda: ScopeClass, NOT_A_CLASS, id='class'),
+        pytest.param(lambda: SECRET_ID, f'{NOT_A_FUNCTION} str', id='str'),
+        pytest.param(lambda: 42, f'{NOT_A_FUNCTION} int', id='int'),
+        pytest.param(Secretive, f'{NOT_A_FUNCTION} Secretive', id='object'),
+        pytest.param(lambda: classmethod(user_scope), f'{NOT_A_FUNCTION} classmethod', id='classmethod-object'),
+        # The shape of the signature: one parameter, which can be passed by position, and nothing else named.
+        pytest.param(lambda: scope_without_parameters, ONE_PARAMETER, id='no-parameters'),
+        pytest.param(lambda: scope_with_two_parameters, ONE_PARAMETER, id='two-parameters'),
+        pytest.param(lambda: scope_with_keyword_only_request, ONE_PARAMETER, id='keyword-only-request'),
+        pytest.param(
+            lambda: lambda request, prefix='user-v1': f'{prefix}:{request.state.user.id}',
+            ONE_PARAMETER,
+            id='optional-parameter',
+        ),
+        pytest.param(lambda: scope_with_self_referencing_annotation, ONE_PARAMETER, id='self-referencing-annotation'),
+        pytest.param(lambda: partial(scope_taking_one_argument, 1, 2), ONE_PARAMETER, id='partial-binding-too-many'),
+        pytest.param(
+            lambda: partial(scope_with_two_parameters, arguments={'user': 'alice'}),
+            ONE_PARAMETER,
+            id='partial-binding-a-keyword',
+        ),
+        pytest.param(lambda: partial(len, 'x'), ONE_PARAMETER, id='partial-of-builtin-binding-its-parameter'),
+        pytest.param(lambda: partial(len, 'x', 'y'), ONE_PARAMETER, id='partial-of-builtin-binding-too-many'),
+        # A parameter with a FastAPI marker, wherever the marker is: an extra parameter all the same.
+        pytest.param(lambda: scope_with_depends_default, ONE_PARAMETER, id='depends-default'),
+        pytest.param(lambda: scope_with_security_default, ONE_PARAMETER, id='security-default'),
+        pytest.param(lambda: scope_with_header_default, ONE_PARAMETER, id='header-default'),
+        pytest.param(lambda: scope_with_annotated_header, ONE_PARAMETER, id='annotated-header'),
+        pytest.param(lambda: scope_with_query_default, ONE_PARAMETER, id='query-default'),
+        pytest.param(
+            lambda: scope_with_unresolvable_annotation_and_marker,
+            ONE_PARAMETER,
+            id='unresolvable-annotation-with-header-default',
+        ),
+        pytest.param(lambda: scope_with_marker_after_variadic, ONE_PARAMETER, id='header-default-after-variadic'),
+        pytest.param(lambda: partial(scope_with_header_default), ONE_PARAMETER, id='partial-of-header-default'),
+        pytest.param(
+            lambda: partial(partial(scope_with_prefix_and_header, 'tenant-v1')),
+            ONE_PARAMETER,
+            id='nested-partials-of-header-default',
+        ),
+        # What a signature claims, against the code that runs.
+        pytest.param(SignatureClaimingTheRequest, ONE_PARAMETER, id='object-claiming-the-request'),
+        pytest.param(SignatureClaimingTheRequestAlone, ONE_PARAMETER, id='object-claiming-the-request-alone'),
+        pytest.param(UnreadableSignatureWithMarker, ONE_PARAMETER, id='object-with-unreadable-signature'),
+        pytest.param(lambda: partial(SignatureClaimingTheRequest()), ONE_PARAMETER, id='partial-of-object-claiming'),
+        pytest.param(
+            lambda: partial(SignatureClaimingTheRequestAlone()), ONE_PARAMETER, id='partial-of-object-claiming-alone'
+        ),
+        pytest.param(lambda: function_whose_signature_claims_the_request, ONE_PARAMETER, id='function-claiming'),
+        pytest.param(lambda: function_whose_signature_hides_a_marker, ONE_PARAMETER, id='function-hiding-a-marker'),
+        # Wrappers: each function of a __wrapped__ chain is checked, as it is called.
+        pytest.param(lambda: wrapper_with_marker, ONE_PARAMETER, id='wraps-wrapper-with-header-default'),
+        pytest.param(lambda: wrapper_with_annotated_marker, ONE_PARAMETER, id='wraps-replacing-the-annotations'),
+        pytest.param(lambda: wrapper_of_wrapper_with_marker, ONE_PARAMETER, id='wraps-chain-with-marker-between'),
+        pytest.param(lambda: wrapper_of_function_with_marker, ONE_PARAMETER, id='wraps-wrapper-of-depends-default'),
+        pytest.param(
+            lambda: wrapper_of_wrapper_of_function_with_marker, ONE_PARAMETER, id='wraps-chain-ending-with-marker'
+        ),
+        pytest.param(lambda: wrapper_without_parameters, ONE_PARAMETER, id='wraps-wrapper-without-parameters'),
+        pytest.param(wrapped_too_deep, TOO_DEEP, id='wrapped-too-deep'),
+        # Methods, and the __call__ of objects in each of its forms.
+        pytest.param(lambda: ScopeMethods().scope_with_marker, ONE_PARAMETER, id='method-with-header-default'),
+        pytest.param(lambda: ScopeMethods.class_scope_with_marker, ONE_PARAMETER, id='classmethod-with-marker'),
+        pytest.param(lambda: ScopeMethods.class_scope_without_the_request, ONE_PARAMETER, id='classmethod-without'),
+        pytest.param(lambda: ScopeMethods.static_scope_with_marker, ONE_PARAMETER, id='staticmethod-with-field'),
+        pytest.param(lambda: staticmethod(scope_with_header_default), ONE_PARAMETER, id='staticmethod-object'),
+        pytest.param(lambda: staticmethod(scope_without_parameters), ONE_PARAMETER, id='staticmethod-object-without'),
+        pytest.param(CallableWithMarker, ONE_PARAMETER, id='callable-object-with-header-default'),
+        pytest.param(CallableWithAnnotatedMarker, ONE_PARAMETER, id='callable-object-with-annotated-header'),
+        pytest.param(CallIsAClassMethodWithMarker, ONE_PARAMETER, id='call-is-classmethod-with-marker'),
+        pytest.param(CallIsAClassMethodWithoutTheRequest, ONE_PARAMETER, id='call-is-classmethod-without'),
+        pytest.param(
+            CallIsAClassMethodWithMarkerAndAnUnreadableSignature,
+            ONE_PARAMETER,
+            id='call-is-classmethod-with-marker-and-unreadable-signature',
+        ),
+        pytest.param(CallIsAStaticMethodWithMarker, ONE_PARAMETER, id='call-is-staticmethod-with-marker'),
+        pytest.param(CallIsAPartial, ONE_PARAMETER, id='call-is-partial', marks=PARTIAL_AS_CALL_WARNS),
+        pytest.param(
+            CallIsAPartialWithMarker, ONE_PARAMETER, id='call-is-partial-with-marker', marks=PARTIAL_AS_CALL_WARNS
+        ),
+        pytest.param(CallIsACallableObjectWithMarker, ONE_PARAMETER, id='call-is-callable-object-with-marker'),
+        pytest.param(CallWrappedWithMarker, ONE_PARAMETER, id='call-wrapped-with-marker'),
+        pytest.param(CallIsNotCallable, ONE_PARAMETER, id='call-is-none'),
+        pytest.param(CallCannotBeBound, ONE_PARAMETER, id='call-cannot-be-bound'),
+        pytest.param(lambda: partial(ScopeClass), NOT_A_CLASS, id='partial-of-class'),
+        pytest.param(CallIsAClass, NOT_A_CLASS, id='call-is-class'),
+        # What partials and methods bind.
+        pytest.param(lambda: partial(scope_taking_user_first, Header()), BINDS_A_MARKER, id='partial-binding-header'),
+        pytest.param(
+            lambda: partial(scope_with_option, option=Header()), BINDS_A_MARKER, id='partial-binding-header-by-keyword'
+        ),
+        pytest.param(
+            lambda: partial(scope_taking_user_first, user=Header()),
+            BINDS_A_MARKER,
+            id='partial-binding-the-first-parameter-by-keyword',
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_taking_user_first, Depends(authenticate))),
+            BINDS_A_MARKER,
+            id='nested-partials-binding-depends',
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_after_two_prefixes, 'user-v1'), second=Header()),
+            BINDS_A_MARKER,
+            id='nested-partials-binding-header-by-keyword',
+        ),
+        pytest.param(CallIsAPartialBindingAMarker, BINDS_A_MARKER, id='call-is-partial-binding-header'),
+        pytest.param(
+            lambda: types.MethodType(scope_taking_user_first, Header()), BINDS_A_MARKER, id='method-bound-to-header'
+        ),
         *[
-            (lambda scope=scope: scope, UNRESOLVED_ANNOTATED)
-            for scope in key_scope_markers.SCOPES_WITH_UNRESOLVED_ANNOTATED.values()
+            pytest.param(lambda scope=scope: scope, ONE_PARAMETER, id=f'future-{name}')
+            for name, scope in key_scope_markers.SCOPES_WITH_OTHER_PARAMETERS.items()
         ],
     ],
-    ids=[
-        'depends',
-        'empty-depends',
-        'security',
-        'class',
-        'str',
-        'int',
-        'object',
-        'no-parameters',
-        'two-parameters',
-        'keyword-only-request',
-        'future-annotated-depends-without-default',
-        'depends-default',
-        'security-default',
-        'header-default',
-        'query-default',
-        'partial-with-header-default',
-        'unresolvable-annotation-with-header-default',
-        'callable-object-with-header-default',
-        'callable-object-with-annotated-header',
-        'wraps-wrapper-with-header-default',
-        'wraps-wrapper-of-function-with-depends-default',
-        'partial-binding-header-positionally',
-        'partial-binding-header-by-keyword',
-        'partial-binding-the-first-parameter-by-keyword',
-        'nested-partials-binding-depends',
-        'unreadable-signature-with-header-default',
-        'header-default-after-variadic',
-        'wraps-wrapper-without-parameters',
-        'partial-binding-too-many-arguments',
-        'signature-claiming-the-request',
-        'function-with-unreadable-signature',
-        'partial-of-function-with-unreadable-signature',
-        'method-with-header-default',
-        'wrapped-too-deep',
-        'self-referencing-annotation',
-        *[f'future-{name}' for name in key_scope_markers.SCOPES_WITH_MARKERS],
-        *[f'future-{name}' for name in key_scope_markers.SCOPES_WITH_UNRESOLVED_ANNOTATED],
-    ],
 )
-def test_key_scope_that_is_not_a_function_of_the_request_is_refused_when_the_decorator_is_applied(
+def test_key_scope_that_does_not_take_the_request_alone_is_refused_when_the_decorator_is_applied(
     make_value, message_part
 ):
     value = make_value()
@@ -1593,49 +1833,80 @@ def test_key_scope_that_is_not_a_function_of_the_request_is_refused_when_the_dec
     assert raised.value.__cause__ is None
 
 
-class WithoutSignature:
-    """A callable object whose __signature__ cannot be read: idemptx reads that of its __call__, which runs."""
+@pytest.mark.parametrize(
+    'scope',
+    [
+        pytest.param(lambda request: request, id='one-parameter'),
+        pytest.param(lambda request, /: request, id='positional-only'),
+        pytest.param(lambda *args: args, id='variadic'),
+        pytest.param(lambda *args, **kwargs: args, id='variadic-and-keywords'),
+        pytest.param(lambda request, *args: request, id='one-parameter-and-variadic'),
+        pytest.param(lambda request, **kwargs: request, id='one-parameter-and-keywords'),
+        pytest.param(lambda request, *args, **kwargs: request, id='one-parameter-variadic-and-keywords'),
+        pytest.param(lambda request=None: request, id='one-parameter-with-default'),
+    ],
+)
+def test_signatures_with_one_named_parameter_or_variadic_arguments_are_accepted(scope):
+    assert idempotent(InMemoryBackend(), key_scope=scope) is not None
 
-    __signature__ = 'not a signature'
 
-    def __call__(self, request: Request) -> str:
-        return user_scope(request)
+@pytest.mark.parametrize(
+    'scope',
+    [
+        pytest.param(lambda: None, id='nothing'),
+        pytest.param(lambda **kwargs: kwargs, id='keywords-only'),
+        pytest.param(lambda *, request: request, id='keyword-only'),
+        pytest.param(lambda request, other: request, id='two-parameters'),
+        pytest.param(lambda request, other=None: request, id='second-parameter-with-default'),
+        pytest.param(lambda request, *, other=None: request, id='keyword-only-second-parameter'),
+        pytest.param(lambda *args, other=None: args, id='variadic-and-keyword-only'),
+        pytest.param(lambda request, other, /: request, id='two-positional-only'),
+    ],
+)
+def test_signatures_with_another_named_parameter_or_without_a_positional_one_are_refused(scope):
+    with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
+        idempotent(InMemoryBackend(), key_scope=scope)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'scope',
     [
-        lambda request, prefix='user-v1': f'{prefix}:{request.state.user.id}',
-        key_scope_markers.annotated_plain_metadata,
-        key_scope_markers.unresolvable_annotations_without_markers,
-        scope_with_unresolvable_annotation,
-        WithoutSignature(),
-        partial(scope_with_two_parameters, arguments={'user': 'alice'}),
-        partial(lambda prefix, request: f'{prefix}:{request.state.user.id}', 'user-v1'),
-        lambda *args: user_scope(args[0]),
-        wraps(user_scope)(lambda *args, **kwargs: user_scope(*args, **kwargs)),
-        ScopeMethods().scope,
-        scope_wrapping_itself,
-        scope_with_forward_reference_inside,
-        scope_with_callable_annotation,
-        scope_with_literal_annotation,
-    ],
-    ids=[
-        'optional-parameter',
-        'future-annotated-plain-metadata',
-        'future-unresolvable-annotations-without-markers',
-        'unresolvable-annotation',
-        'unreadable-signature-of-callable-object',
-        'partial-binding-a-keyword',
-        'partial-binding-a-prefix',
-        'variadic',
-        'wraps-wrapper-forwarding-everything',
-        'method',
-        'function-wrapping-itself',
-        'forward-reference-inside-an-annotation',
-        'callable-annotation',
-        'literal-annotation',
+        pytest.param(lambda *args: user_scope(args[0]), id='variadic'),
+        pytest.param(lambda request, **options: user_scope(request), id='keywords'),
+        pytest.param(lambda request=Depends(authenticate): user_scope(request), id='default-of-the-request'),
+        pytest.param(make_scope('user-v1'), id='closure'),
+        pytest.param(partial(lambda prefix, request: f'{prefix}{user_scope(request)}', 'v2-'), id='partial-prefix'),
+        pytest.param(partial(partial(scope_after_two_prefixes, 'a-'), 'b-'), id='nested-partials-prefixes'),
+        pytest.param(wraps(user_scope)(lambda *args, **kwargs: user_scope(*args, **kwargs)), id='wraps-forwarding'),
+        pytest.param(forwarding(user_scope), id='decorator-forwarding'),
+        pytest.param(ScopeMethods().scope, id='method'),
+        pytest.param(ScopeMethods.class_scope, id='classmethod'),
+        pytest.param(ScopeMethods.static_scope, id='staticmethod'),
+        pytest.param(staticmethod(user_scope), id='staticmethod-object'),
+        pytest.param(TakesTheRequest(), id='callable-object'),
+        pytest.param(WithoutSignature(), id='callable-object-with-unreadable-signature'),
+        pytest.param(WrappedCannotBeRead(), id='callable-object-whose-wrapped-cannot-be-read'),
+        pytest.param(DecoratedCall(), id='call-decorated'),
+        pytest.param(
+            CallIsACallableObject(), id='call-is-callable-object', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
+        ),
+        pytest.param(
+            CallIsAClassMethod(), id='call-is-classmethod', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
+        ),
+        pytest.param(
+            CallIsAStaticMethod(), id='call-is-staticmethod', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
+        ),
+        pytest.param(
+            CallIsAStaticPartial(), id='call-is-static-partial', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
+        ),
+        pytest.param(scope_with_unreadable_signature, id='function-with-unreadable-signature'),
+        pytest.param(partial(scope_with_unreadable_signature), id='partial-of-function-with-unreadable-signature'),
+        pytest.param(scope_wrapping_itself, id='function-wrapping-itself'),
+        *[
+            pytest.param(scope, id=f'future-{name}')
+            for name, scope in key_scope_markers.SCOPES_TAKING_THE_REQUEST_ALONE.items()
+        ],
     ],
 )
 async def test_functions_that_take_the_request_alone_are_accepted(scope):
@@ -1646,6 +1917,31 @@ async def test_functions_that_take_the_request_alone_are_accepted(scope):
 
     assert status(response) == 'new'
     assert runs == {'alice': 1}
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 11), reason='only Python 3.10 has this inspect.signature() behavior')
+@pytest.mark.parametrize(
+    'scope_class', [CallIsAClassMethod, CallIsAStaticMethod, CallIsAStaticPartial, CallIsACallableObject]
+)
+def test_call_that_is_not_a_plain_function_is_refused_on_python_3_10(scope_class):
+    """inspect.signature() says these take nothing on Python 3.10, and what it says must fit too."""
+    with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
+        idempotent(InMemoryBackend(), key_scope=scope_class())
+
+
+def test_builtin_without_a_signature_is_accepted():
+    """inspect cannot read the signature of some builtins: idemptx calls them as they are, as before."""
+    builtins_without_signature = []
+    for builtin in (min, max, iter, next, getattr, vars, dir):
+        try:
+            inspect.signature(builtin)
+        except ValueError:
+            builtins_without_signature.append(builtin)
+    if not builtins_without_signature:
+        pytest.skip('every candidate builtin has a signature in this Python version')
+
+    for builtin in builtins_without_signature:
+        assert idempotent(InMemoryBackend(), key_scope=builtin) is not None
 
 
 FASTAPI_MARKERS = {
@@ -1681,8 +1977,10 @@ def scope_with(marker, place: str):
 @pytest.mark.parametrize('marker', list(FASTAPI_MARKERS))
 def test_every_fastapi_parameter_marker_is_refused(marker, place):
     """Path, Query, Header, Cookie, Body, Form, File, a bare pydantic Field(), Depends and Security, in both places."""
-    with pytest.raises(TypeError, match=NOT_A_DEPENDENCY):
+    with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
         idempotent(InMemoryBackend(), key_scope=scope_with(FASTAPI_MARKERS[marker](), place))
+    with pytest.raises(TypeError, match=re.escape(BINDS_A_MARKER)):
+        idempotent(InMemoryBackend(), key_scope=partial(scope_taking_user_first, FASTAPI_MARKERS[marker]()))
 
 
 def test_markers_idemptx_refuses_are_the_classes_fastapi_resolves():
@@ -1699,49 +1997,101 @@ def test_markers_idemptx_refuses_are_the_classes_fastapi_resolves():
         assert isinstance(make_marker(), key_scope_check.FASTAPI_MARKERS), name
 
 
+# Type aliases of the type statement (PEP 695), which needs Python 3.12: compiled from this source, so that this module
+# still compiles on Python 3.10 and 3.11.
+TYPE_STATEMENT_SCOPES = """
+type HeaderAlias = Annotated[str, Header()]
+type DependsAlias = Annotated[str, Depends(authenticate)]
+type NestedAlias = HeaderAlias
+type GenericHeader[T] = Annotated[T, Header()]
+type OptionalHeader = HeaderAlias | None
+type DocumentedAlias = Annotated[str, 'not a FastAPI marker']
+type RequestAlias = Request
+type Recursive = list[Recursive]
+
+def header_alias(request: Request, x_tenant: HeaderAlias = '') -> str:
+    return f'tenant-v1:{x_tenant}'
+
+def depends_alias(request: Request, user: DependsAlias = '') -> str:
+    return f'user-v1:{user}'
+
+def nested_alias(request: Request, x_tenant: NestedAlias = '') -> str:
+    return f'tenant-v1:{x_tenant}'
+
+def generic_alias(request: Request, x_tenant: GenericHeader[str] = '') -> str:
+    return f'tenant-v1:{x_tenant}'
+
+def alias_of_union(request: Request, x_tenant: OptionalHeader = None) -> str:
+    return f'tenant-v1:{x_tenant}'
+
+def union_with_alias(request: Request, x_tenant: HeaderAlias | None = None) -> str:
+    return f'tenant-v1:{x_tenant}'
+
+def documented_alias(request: Request, prefix: DocumentedAlias = 'user-v1') -> str:
+    return f'{prefix}:{request.state.user.id}'
+
+def request_alias(request: RequestAlias) -> str:
+    return user_scope(request)
+
+def recursive_alias(request: Recursive | Request) -> str:
+    return user_scope(request)
+"""
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='the type statement (PEP 695) needs Python 3.12')
+@pytest.mark.asyncio
+async def test_type_statement_aliases_are_never_evaluated_to_check_key_scope():
+    scopes: dict[str, Any] = {
+        'Annotated': Annotated,
+        'Depends': Depends,
+        'Header': Header,
+        'Request': Request,
+        'authenticate': authenticate,
+        'user_scope': user_scope,
+    }
+    exec(TYPE_STATEMENT_SCOPES, scopes)
+
+    for name in (
+        'header_alias',
+        'depends_alias',
+        'nested_alias',
+        'generic_alias',
+        'alias_of_union',
+        'union_with_alias',
+        'documented_alias',
+    ):
+        with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
+            idempotent(InMemoryBackend(), key_scope=scopes[name])
+    for name in ('request_alias', 'recursive_alias'):
+        app, runs = user_app(InMemoryBackend(), 'async', key_scope=scopes[name])
+        async with client_for(app) as http:
+            response = await http.post('/pay', headers=headers('alice'))
+        assert status(response) == 'new', name
+        assert runs == {'alice': 1}, name
+
+
 @pytest.mark.skipif(sys.version_info < (3, 14), reason='annotations are evaluated lazily from Python 3.14')
-def test_lazily_evaluated_annotations_that_cannot_be_resolved_hide_no_marker():
+def test_lazily_evaluated_annotations_are_never_evaluated_to_check_key_scope():
     """
     On Python 3.14+, annotations without `from __future__ import annotations` are evaluated when asked for, and
-    inspect.signature() raises NameError for a name that cannot be resolved: idemptx reads them without evaluating them.
+    inspect.signature() raises NameError for a name that cannot be resolved: idemptx reads none of them.
     """
-    cases = [
-        *[(scope, NOT_A_DEPENDENCY) for scope in key_scope_deferred.SCOPES_WITH_MARKERS.values()],
-        *[(scope, UNRESOLVED_ANNOTATED) for scope in key_scope_deferred.SCOPES_WITH_UNRESOLVED_ANNOTATED.values()],
-    ]
-    assert len(cases) == 7
-    for scope, message_part in cases:
-        with pytest.raises(TypeError, match=re.escape(message_part)):
+    scopes = list(key_scope_deferred.SCOPES_WITH_OTHER_PARAMETERS.values())
+    assert len(scopes) == 14
+    for scope in scopes:
+        with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
             idempotent(InMemoryBackend(), key_scope=scope)
 
 
 @pytest.mark.skipif(sys.version_info < (3, 14), reason='annotations are evaluated lazily from Python 3.14')
 @pytest.mark.asyncio
-async def test_lazily_evaluated_annotations_without_markers_are_accepted():
-    app, runs = user_app(
-        InMemoryBackend(), 'async', key_scope=key_scope_deferred.unresolvable_annotations_without_markers
-    )
-
-    async with client_for(app) as http:
-        response = await http.post('/pay', headers=headers('alice'))
-
-    assert status(response) == 'new'
-    assert runs == {'alice': 1}
-
-
-def test_builtin_without_a_signature_is_accepted():
-    """inspect cannot read the signature of some builtins: idemptx calls them as they are, as before."""
-    builtins_without_signature = []
-    for builtin in (min, max, iter, next, getattr, vars, dir):
-        try:
-            inspect.signature(builtin)
-        except ValueError:
-            builtins_without_signature.append(builtin)
-    if not builtins_without_signature:
-        pytest.skip('every candidate builtin has a signature in this Python version')
-
-    for builtin in builtins_without_signature:
-        assert idempotent(InMemoryBackend(), key_scope=builtin) is not None
+async def test_lazily_evaluated_annotations_of_the_request_are_accepted():
+    for name, scope in key_scope_deferred.SCOPES_TAKING_THE_REQUEST_ALONE.items():
+        app, runs = user_app(InMemoryBackend(), 'async', key_scope=scope)
+        async with client_for(app) as http:
+            response = await http.post('/pay', headers=headers('alice'))
+        assert status(response) == 'new', name
+        assert runs == {'alice': 1}, name
 
 
 def test_key_scope_type_alias_is_exported():

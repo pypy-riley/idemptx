@@ -50,7 +50,9 @@ The type of `key_scope`: a function that takes the request and returns its scope
 the request reads the cache or takes the lock, and adds the string it returns to the key the request is stored under,
 so that requests with different scopes never share a lock or a cached response. It is not called for a request without
 an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request and nothing else, so it reads an
-identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``.
+identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``. It
+must take the Request as its only parameter (``*args`` and ``**kwargs`` aside), or `@idempotent` raises TypeError when
+it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure.
 
 A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
 worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
@@ -1214,13 +1216,13 @@ def idempotent(
     *,
     key_scope: Annotated[
         KeyScope | None,
-        'Keyword-only. A function that takes the Request alone and returns the scope of a request with an '
-        'Idempotency-Key: a string derived from an identity the application has already authenticated (e.g. a user '
-        'or tenant ID that a dependency put in request.state). Requests with different scopes never share a lock or '
-        'a cached response. A coroutine function runs on the event loop, a plain function in a worker thread. An '
-        'HTTPException it raises is passed on; if it raises anything else, or returns anything but a str that is not '
-        'blank and can be encoded as UTF-8, the request fails with a 500. Either way the backend and the endpoint are '
-        'not called. Default: None, no scope: keys are the same as in idemptx 0.3.0.',
+        'Keyword-only. A function that takes the Request as its only parameter and returns the scope of a request '
+        'with an Idempotency-Key: a string derived from an identity the application has already authenticated (e.g. '
+        'a user or tenant ID that a dependency put in request.state). Requests with different scopes never share a '
+        'lock or a cached response. A coroutine function runs on the event loop, a plain function in a worker thread. '
+        'An HTTPException it raises is passed on; if it raises anything else, or returns anything but a str that is '
+        'not blank and can be encoded as UTF-8, the request fails with a 500. Either way the backend and the endpoint '
+        'are not called. Default: None, no scope: keys are the same as in idemptx 0.3.0.',
     ] = None,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]:
     """
@@ -1240,15 +1242,14 @@ def idempotent(
 
     Raises:
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
-            that takes the request alone: ``Depends(...)`` or ``Security(...)``, a class, an object that is not
-            callable, or a callable that cannot be called with one argument, as it is or as ``functools.wraps``
-            describes it. Also if a parameter of the code that runs (a wrapper and what it wraps, the function of a
-            ``partial`` and the arguments it binds, the ``__call__`` of an object) has a FastAPI marker as its
-            default or in its ``Annotated`` metadata: ``Depends(...)``, ``Security(...)``, ``Path()``, ``Query()``,
-            ``Header()``, ``Cookie()``, ``Body()``, ``Form()``, ``File()`` or a pydantic ``Field()``, which idemptx
-            would not resolve; if an annotation that may be ``Annotated[...]`` with such a marker cannot be resolved
-            (a name defined inside a function, or imported only for type checking); or if the signature of a
-            callable written in Python cannot be read.
+            that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object
+            that is not callable, or a callable that the request cannot be passed to by position, or that has
+            another parameter (``*args`` and ``**kwargs`` aside), whatever its default or annotation, so that a
+            FastAPI marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would not
+            resolve, cannot be among them. Annotations are never read. This holds for what ``inspect`` reads, as it
+            is and as ``functools.wraps`` describes it, and for the code that runs, whatever its ``__signature__``
+            says: a wrapper and each function it wraps, the function of a ``partial`` with what it binds, the
+            ``__call__`` of an object. Also if a ``partial`` or a method binds such a marker.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
