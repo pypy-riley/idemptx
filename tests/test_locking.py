@@ -1085,7 +1085,8 @@ async def _block_forever(info):
 
 # How a request gets cancelled while its endpoint runs. The server cancels the request's task once (e.g. when it shuts
 # down), while an anyio cancel scope cancels it again at every await for as long as it is inside that scope. Each
-# source wraps the app, cancels the first request it sees, then checks how that request ended for its client.
+# source wraps the app, cancels the first request it sees, waits until the cancellation is on its way (`issued()`),
+# then checks how that request ended for its client.
 
 
 class CancelScopeTimeout:
@@ -1115,11 +1116,16 @@ class CancelScopeTimeout:
 class TaskCancel:
     """The server cancels the request's task, once."""
 
+    message = 'cancelled by the server'
+
     def install(self, app):
         return app
 
     def cancel(self, task: asyncio.Task) -> None:
-        task.cancel()
+        task.cancel(self.message)
+
+    async def issued(self) -> None:
+        pass
 
     async def ended_cancelled(self, task: asyncio.Task) -> None:
         with pytest.raises(asyncio.CancelledError):
@@ -1136,6 +1142,9 @@ class ScopeCancel:
     def cancel(self, task: asyncio.Task) -> None:
         self.middleware.expire()
 
+    async def issued(self) -> None:
+        pass
+
     async def ended_cancelled(self, task: asyncio.Task) -> None:
         assert (await task).status_code == 504
 
@@ -1149,6 +1158,7 @@ class CallNextGiveUp:
 
     def install(self, app):
         timed_out = self.timed_out = asyncio.Event()
+        gave_up = self.gave_up = asyncio.Event()
         requests = []
 
         class GiveUpOnCallNext(BaseHTTPMiddleware):
@@ -1159,6 +1169,8 @@ class CallNextGiveUp:
                 response = asyncio.ensure_future(call_next(request))
                 await timed_out.wait()
                 response.cancel()
+                # Starlette's task group cancels the app's task as this exception reaches it, before it next waits.
+                gave_up.set()
                 raise TimeoutError
 
         app.add_middleware(GiveUpOnCallNext)
@@ -1167,6 +1179,9 @@ class CallNextGiveUp:
     def cancel(self, task: asyncio.Task) -> None:
         self.timed_out.set()
 
+    async def issued(self) -> None:
+        await wait_for(self.gave_up)
+
     async def ended_cancelled(self, task: asyncio.Task) -> None:
         with pytest.raises(TimeoutError):  # re-raised by Starlette's ServerErrorMiddleware after its 500
             await task
@@ -1174,6 +1189,67 @@ class CallNextGiveUp:
 
 CANCEL_SOURCES = {'task-cancel': TaskCancel, 'cancel-scope': ScopeCancel, 'base-http-middleware': CallNextGiveUp}
 ANYIO_CANCEL_SOURCES = ['cancel-scope', 'base-http-middleware']
+# The response that the client of a request cancelled while its lock is settled gets, besides its cancellation (see
+# ended_cancelled): the timeout middleware's 504, or the 500 that ServerErrorMiddleware sends for the TimeoutError of
+# BaseHTTPMiddleware.
+RESPONSES_OF_A_CANCELLED_REQUEST = {'task-cancel': [], 'cancel-scope': [504], 'base-http-middleware': [500]}
+
+
+class RecordLeaving:
+    """A pure ASGI middleware that records the exception that leaves the app inside it, the same object."""
+
+    def __init__(self, app, leaving: list):
+        self.app = app
+        self.leaving = leaving
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.app(scope, receive, send)
+        except BaseException as exc:
+            self.leaving.append(exc)
+            raise
+
+
+def recording_statuses(app, statuses: list):
+    """`app`, recording the status of every response it starts to send, in `statuses`."""
+
+    async def recorded(scope, receive, send):
+        async def record(message):
+            if message['type'] == 'http.response.start':
+                statuses.append(message['status'])
+            await send(message)
+
+        await app(scope, receive, record)
+
+    return recorded
+
+
+def ignoring_cancellation(cancelled: asyncio.Event, finish: asyncio.Event, *, then_complete: bool = False):
+    """
+    A HookedBackend hook that holds the first call it sees until `finish` is set, even once it is cancelled, as a
+    backend client that cleans up after a cancellation can: it sets `cancelled` when it is. Then the call raises the
+    cancellation, or, with `then_complete`, goes through as if it had not been cancelled.
+    """
+
+    async def hook(info):
+        if info.index != 1:
+            return
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await finish.wait()
+            if not then_complete:
+                raise
+
+    return hook
+
+
+async def wait_for_abandoned_tasks() -> None:
+    """Waits until the tasks that requests stopped waiting for have finished, and checks that none is left."""
+    if decorator_module._abandoned_tasks:
+        await asyncio.wait(set(decorator_module._abandoned_tasks), timeout=STEP_TIMEOUT)
+    assert decorator_module._abandoned_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -1901,6 +1977,435 @@ async def test_async_endpoint_interrupted_by_an_anyio_cancellation_releases_the_
     # As with any cancellation, the endpoint's outcome is unknown when it is interrupted half-way.
     assert status(retry) == 'new'
     assert handler.calls == 2
+
+
+# Codex review, item 1: a cancellation that first reaches the request while it settles its lock still goes through.
+@pytest.mark.asyncio
+@pytest.mark.parametrize('on_cache_error', ['hold_lock', 'release_lock'])
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_cancellation_while_the_lock_is_settled_goes_through_and_only_one_response_is_sent(
+    source, on_cache_error
+):
+    # The endpoint returned, its response could not be stored, and the request holds or releases the lock as
+    # on_cache_error says when it is cancelled: also a cancel scope's cancellation, which anyio does not deliver inside
+    # the cleanup's shield, reaches the request then, so the timeout middleware answers, and only it.
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    settling = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def pause_settling(info):
+        if hooked.counts['commit_result']:  # not the refresh that confirms the lease before the endpoint starts
+            settling.set()
+            await wait_for(finish)
+
+    hooked.before['commit_result'] = _storage_down
+    hooked.before['refresh_lock' if on_cache_error == 'hold_lock' else 'release_lock'] = pause_settling
+    calls = []
+
+    def pay(request: Request):
+        calls.append(1)
+        return {'call': len(calls)}
+
+    cancel = CANCEL_SOURCES[source]()
+    statuses = []
+    app = recording_statuses(cancel.install(build_sync_app(hooked, pay, on_cache_error=on_cache_error)), statuses)
+    async with client_for(app) as client:
+        task = asyncio.create_task(send(client, 'settling'))
+        try:
+            await wait_for(settling)
+            cancel.cancel(task)
+            await cancel.issued()
+        finally:
+            finish.set()
+        await ended(task)
+        await cancel.ended_cancelled(task)
+        assert statuses == RESPONSES_OF_A_CANCELLED_REQUEST[source]
+
+        assert running_heartbeats() == []
+        retry = await asyncio.wait_for(send(client, 'settling'), STEP_TIMEOUT)
+
+    if on_cache_error == 'hold_lock':
+        assert len(inner._locks) == 1
+        assert is_in_progress(retry)
+        assert len(calls) == 1
+    else:
+        assert status(retry) == 'new'
+        assert len(calls) == 2
+
+
+# Codex review, item 2: a cancellation that arrives while the lock is settled does not replace the one going on.
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', ['task-cancel', 'cancel-scope'])
+async def test_cancellation_while_the_lock_is_settled_does_not_replace_the_one_going_on(first):
+    # Cancelled while its endpoint ran, the request then fails to store the response, and the server cancels it again
+    # while it releases the lock: it goes on with its first cancellation, the same exception, which a cancel scope
+    # catches as its own (anyio 4 then still lets it through, since the server's cancellation is pending as well).
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    releasing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def pause_release(info):
+        releasing.set()
+        await wait_for(finish)
+
+    hooked.before['commit_result'] = _storage_down
+    hooked.before['release_lock'] = pause_release
+    work = BlockingWork()
+    leaving = []
+    app = build_work_app(hooked, work, endpoint='def', on_cache_error='release_lock')
+    app.add_middleware(RecordLeaving, leaving=leaving)
+    cancel = CANCEL_SOURCES[first]()
+
+    async with client_for(cancel.install(app)) as client:
+        task = asyncio.create_task(send(client, 'cancelled-twice'))
+        try:
+            assert await asyncio.to_thread(work.started.wait, STEP_TIMEOUT)
+            cancel.cancel(task)
+        finally:
+            work.release.set()
+        try:
+            await wait_for(releasing)
+            task.cancel('cancelled again')
+        finally:
+            finish.set()
+        await ended(task)
+        if not task.cancelled():  # anyio 3 lets the cancel scope catch any CancelledError once it was cancelled
+            assert task.result().status_code == 504
+        assert running_heartbeats() == []
+
+    [error] = leaving
+    assert isinstance(error, asyncio.CancelledError)
+    assert error.args != ('cancelled again',)
+    if first == 'task-cancel':
+        assert error.args == (TaskCancel.message,)
+    assert inner._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_cancellation_while_an_unconfirmed_lock_is_given_back_does_not_replace_the_one_going_on():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    granted = asyncio.Event()
+    releasing = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def stall_after_grant(info):
+        if info.index == 1:
+            granted.set()
+            await asyncio.Event().wait()
+
+    async def pause_release(info):
+        releasing.set()
+        await wait_for(finish)
+
+    hooked.after['acquire_lock'] = stall_after_grant
+    hooked.before['release_lock'] = pause_release
+    leaving = []
+    app = build_app(hooked, Handler())
+    app.add_middleware(RecordLeaving, leaving=leaving)
+
+    async with client_for(app) as client:
+        task = asyncio.create_task(send(client, 'acquire-cancelled-twice'))
+        try:
+            await wait_for(granted)
+            task.cancel('cancelled first')
+            await wait_for(releasing)
+            task.cancel('cancelled again')
+        finally:
+            finish.set()
+        await ended(task)
+
+    [error] = leaving
+    assert error.args == ('cancelled first',)
+    assert inner._locks == {}
+
+
+# Codex review, item 3: a CancelledError that a def endpoint raises itself does not replace the request's cancellation.
+def is_from_the_endpoint(error: BaseException | None) -> bool:
+    """
+    Whether `error` is the CancelledError that the endpoint raised, or, on Python 3.10, the one that stands for it once
+    it ended the task that called the endpoint: Python 3.10 raises a new CancelledError for a cancelled task, with the
+    original as its context.
+    """
+    while isinstance(error, asyncio.CancelledError):
+        if error.args == ('raised by the endpoint',):
+            return True
+        error = error.__context__
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', [None, *CANCEL_SOURCES])
+async def test_cancelled_error_raised_by_a_def_endpoint_does_not_replace_the_request_cancellation(source):
+    # After a cancellation of the request, the request goes on with it, raised from the endpoint's exception, so a
+    # cancel scope still catches it; a request that was not cancelled raises the endpoint's exception as it is. There
+    # is no response to store either way, and the lock is released.
+    inner = InMemoryBackend()
+    work = BlockingWork()
+
+    def pay(request: Request):
+        call = work()
+        if call == 1:
+            raise asyncio.CancelledError('raised by the endpoint')
+        return {'call': call}
+
+    leaving = []
+    app = build_sync_app(inner, pay)
+    app.add_middleware(RecordLeaving, leaving=leaving)
+    cancel = None if source is None else CANCEL_SOURCES[source]()
+
+    async with client_for(app if cancel is None else cancel.install(app)) as client:
+        task = asyncio.create_task(send(client, 'endpoint-cancelled-error'))
+        try:
+            assert await asyncio.to_thread(work.started.wait, STEP_TIMEOUT)
+            if cancel is not None:
+                cancel.cancel(task)
+        finally:
+            work.release.set()
+        await ended(task)
+        if cancel is None:
+            assert task.cancelled()
+        else:
+            await cancel.ended_cancelled(task)
+        assert running_heartbeats() == []
+        retry = await asyncio.wait_for(send(client, 'endpoint-cancelled-error'), STEP_TIMEOUT)
+
+    [error] = leaving
+    if cancel is None:
+        assert is_from_the_endpoint(error)
+    else:
+        assert error.args != ('raised by the endpoint',)
+        assert is_from_the_endpoint(error.__cause__)
+        assert not is_from_the_endpoint(error.__context__)  # anyio 3 would take it for the one that ended the task
+    if source == 'task-cancel':
+        assert error.args == (TaskCancel.message,)
+    assert status(retry) == 'new'
+    assert retry.json() == {'call': 2}
+
+
+# Codex review, item 4: the request waits for storing and for settling the lock for at most their time limits, even if
+# the backend does not give in to being cancelled.
+@pytest.mark.asyncio
+@pytest.mark.parametrize('on_cache_error', ['hold_lock', 'release_lock'])
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_request_stops_waiting_for_a_write_that_ignores_being_cancelled(
+    monkeypatch, caplog, source, on_cache_error
+):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    write_cancelled = asyncio.Event()
+    finish = asyncio.Event()
+    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish)
+    work = BlockingWork()
+    app = build_work_app(hooked, work, endpoint='def', on_cache_error=on_cache_error)
+
+    try:
+        # The request ends, its heartbeat stopped (checked there), while the write it gave up on still holds on.
+        result = await cancel_while_work_runs(app, CANCEL_SOURCES[source](), work, 'write-ignores-cancel')
+        assert write_cancelled.is_set()
+        assert decorator_module._abandoned_tasks
+    finally:
+        finish.set()
+    await wait_for_abandoned_tasks()
+
+    assert logged(caplog, 'after its request was cancelled; the request stopped waiting for it')
+    if on_cache_error == 'hold_lock':
+        assert is_in_progress(result.retry_after)
+        assert work.calls == 1
+    else:
+        assert status(result.retry_after) == 'new'
+        assert work.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', [None, *CANCEL_SOURCES])
+async def test_request_stops_waiting_for_a_lock_release_that_ignores_being_cancelled(monkeypatch, caplog, source):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    release_cancelled = asyncio.Event()
+    finish = asyncio.Event()
+    hooked.before['release_lock'] = ignoring_cancellation(release_cancelled, finish)
+    work = BlockingWork(fails=True)  # nothing to store: the lock is released
+    app = build_work_app(hooked, work, endpoint='def')
+    cancel = None if source is None else CANCEL_SOURCES[source]()
+
+    try:
+        async with client_for(app if cancel is None else cancel.install(app)) as client:
+            task = asyncio.create_task(send(client, 'release-ignores-cancel'))
+            try:
+                assert await asyncio.to_thread(work.started.wait, STEP_TIMEOUT)
+                if cancel is not None:
+                    cancel.cancel(task)
+            finally:
+                work.release.set()
+            await ended(task)
+            if cancel is None:
+                assert task.result().status_code == 503
+            else:
+                await cancel.ended_cancelled(task)
+            assert release_cancelled.is_set()
+            assert running_heartbeats() == []
+            retry = await asyncio.wait_for(send(client, 'release-ignores-cancel'), STEP_TIMEOUT)
+    finally:
+        finish.set()
+    await wait_for_abandoned_tasks()
+
+    assert logged(caplog, 'cleanup did not finish within')
+    assert len(inner._locks) == 1  # never released: it expires after lock_ttl
+    assert is_in_progress(retry)
+    assert work.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('on_cache_error', ['hold_lock', 'release_lock'])
+async def test_write_that_completes_after_the_request_stopped_waiting_never_overwrites_another_request(
+    monkeypatch, on_cache_error
+):
+    # The request stops waiting for its write, settles the lock as on_cache_error says, and ends; the write still goes
+    # through later. commit_result checks the lock token, so it stores the response only while the lock is still this
+    # request's: when it held the lock, a retry meanwhile got 409; when it released it, a retry ran the endpoint again,
+    # and the late write stores nothing over its response.
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    write_cancelled = asyncio.Event()
+    finish = asyncio.Event()
+    commits = []
+
+    async def record_commit(info):
+        commits.append((info.index, info.result))
+
+    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, then_complete=True)
+    hooked.after['commit_result'] = record_commit
+    work = BlockingWork()
+    app = build_work_app(hooked, work, endpoint='def', on_cache_error=on_cache_error)
+
+    try:
+        result = await cancel_while_work_runs(app, ScopeCancel(), work, 'late-write')
+    finally:
+        finish.set()
+    await wait_for_abandoned_tasks()
+    async with client_for(app) as client:
+        replay = await send(client, 'late-write')
+
+    assert status(replay) == 'hit'
+    if on_cache_error == 'hold_lock':
+        assert is_in_progress(result.retry_after)
+        assert commits == [(1, True)]  # the lock was still this request's: its response is stored after all
+        assert replay.json() == {'call': 1}
+        assert work.calls == 1
+    else:
+        assert status(result.retry_after) == 'new'
+        assert commits == [(2, True), (1, False)]
+        assert replay.json() == {'call': 2}
+        assert work.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_stops_once_the_lock_is_settled_even_if_its_refresh_ignores_being_cancelled(monkeypatch):
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    beating = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def swallow_cancellation(info):
+        if info.index == 2:  # the heartbeat's first refresh: the first one confirms the lease before the endpoint
+            beating.set()
+            while not finish.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await finish.wait()
+
+    hooked.before['refresh_lock'] = swallow_cancellation
+    work = BlockingWork(fails=True)
+    app = build_work_app(hooked, work, endpoint='def', lock_ttl=0.3)  # the heartbeat beats every 0.1 s
+
+    try:
+        async with client_for(app) as client:
+            task = asyncio.create_task(send(client, 'stuck-beat'))
+            try:
+                await wait_for(beating)
+            finally:
+                work.release.set()
+            await ended(task)
+            assert task.result().status_code == 503
+            beats = running_heartbeats()
+            assert beats  # still in its refresh, which ignored being cancelled
+    finally:
+        finish.set()
+    await asyncio.wait(beats, timeout=STEP_TIMEOUT)
+    assert running_heartbeats() == []  # it did not go on refreshing the lock once its refresh returned
+    await wait_for_abandoned_tasks()
+
+
+# Codex review, item 6: a TimeoutError of the response itself is not mistaken for the time limit.
+class TimingOutResponse(JSONResponse):
+    def render(self, content) -> bytes:
+        raise asyncio.TimeoutError('rendering failed')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_timeout_error_rendering_the_response_after_a_cancellation_is_kept_as_its_cause(caplog, source):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    inner = InMemoryBackend()
+    work = BlockingWork()
+
+    def pay(request: Request):
+        return {'call': work()}
+
+    app = FastAPI()
+    install_test_handlers(app)
+    app.add_api_route(
+        '/pay', idempotent(storage_backend=inner)(pay), methods=['POST'], response_class=TimingOutResponse
+    )
+    leaving = []
+    app.add_middleware(RecordLeaving, leaving=leaving)
+    cancel = CANCEL_SOURCES[source]()
+
+    async with client_for(cancel.install(app)) as client:
+        task = asyncio.create_task(send(client, 'render-timeout'))
+        try:
+            assert await asyncio.to_thread(work.started.wait, STEP_TIMEOUT)
+            cancel.cancel(task)
+        finally:
+            work.release.set()
+        await ended(task)
+        await cancel.ended_cancelled(task)
+        assert running_heartbeats() == []
+
+    [error] = leaving
+    assert isinstance(error, asyncio.CancelledError)
+    assert isinstance(error.__cause__, asyncio.TimeoutError)
+    assert error.__cause__.args == ('rendering failed',)
+    assert not logged(caplog, 'after its request was cancelled')
+    assert inner._locks == {}  # nothing to store: the lock is released
+
+
+# Codex review, item 5: the README says that only an endpoint that returns has its response stored.
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ANYIO_CANCEL_SOURCES)
+async def test_async_endpoint_awaiting_again_after_its_threadpool_work_is_interrupted_there(source):
+    work = BlockingWork()
+
+    async def pay(request: Request):
+        call = await run_in_threadpool(work)
+        await anyio.sleep(0)  # anyio delivers the cancellation here: the endpoint does not return
+        return {'call': call}
+
+    app = build_sync_app(InMemoryBackend(), pay)
+
+    result = await cancel_while_work_runs(app, CANCEL_SOURCES[source](), work, 'awaits-again')
+
+    assert status(result.retry_after) == 'new'
+    assert result.retry_after.json() == {'call': 2}
+    assert work.calls == 2
 
 
 def capture_leases(monkeypatch, **lease_options) -> list:
