@@ -111,6 +111,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI schema |
 | parameter (of a function) | 參數 |
 | cookie | cookie |
+| eviction policy (`maxmemory-policy`) | 逐出策略 |
+| coroutine function | 協程函式（coroutine function） |
+| base class | 基底類別 |
+| logger / logging (Python) | logger／logging |
+| last-resort handler (Python's logging) | 最後備用處理器（last-resort handler） |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -181,6 +186,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI schema |
 | parameter (of a function) | 参数 |
 | cookie | cookie |
+| eviction policy (`maxmemory-policy`) | 淘汰策略 |
+| coroutine function | 协程函数（coroutine function） |
+| base class | 基类 |
+| logger / logging (Python) | logger／logging |
+| last-resort handler (Python's logging) | 最后兜底处理器（last-resort handler） |
 
 ### Español (`README.es.md`)
 
@@ -252,6 +262,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | esquema de OpenAPI |
 | parameter (of a function) | parámetro |
 | cookie | cookie |
+| eviction policy (`maxmemory-policy`) | política de desalojo |
+| coroutine function | función de corrutina (coroutine function) |
+| base class | clase base |
+| logger / logging (Python) | logger / registro (logging) |
+| last-resort handler (Python's logging) | manejador de último recurso (last-resort handler) |
 
 ### 日本語 (`README.ja.md`)
 
@@ -325,6 +340,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI スキーマ |
 | parameter (of a function) | 引数 |
 | cookie | Cookie |
+| eviction policy (`maxmemory-policy`) | エビクションポリシー |
+| coroutine function | コルーチン関数 |
+| base class | 基底クラス |
+| logger / logging (Python) | ロガー / logging |
+| last-resort handler (Python's logging) | 最終手段のハンドラー（last-resort handler） |
 
 ### 한국어 (`README.ko.md`)
 
@@ -398,6 +418,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI 스키마 |
 | parameter (of a function) | 매개변수 |
 | cookie | 쿠키 |
+| eviction policy (`maxmemory-policy`) | 축출 정책 |
+| coroutine function | 코루틴 함수 |
+| base class | 기본 클래스 |
+| logger / logging (Python) | 로거 / 로깅 |
+| last-resort handler (Python's logging) | 최후 수단 핸들러(last-resort handler) |
 
 ### Deutsch (`README.de.md`)
 
@@ -472,3 +497,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | OpenAPI schema | OpenAPI-Schema |
 | parameter (of a function) | Parameter |
 | cookie | Cookie |
+| eviction policy (`maxmemory-policy`) | Policy (Verdrängungs-Policy) |
+| coroutine function | Coroutine-Funktion |
+| base class | Basisklasse |
+| logger / logging (Python) | Logger / Logging |
+| last-resort handler (Python's logging) | Last-Resort-Handler |
