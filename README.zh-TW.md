@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:873dba411b09af0d1bc03eb0ba111ec30a31816b730417b847d80126b62a86fe -->
+<!-- source: README.md sha256:ec8ecf75d967720703f0657fa41df840fb9534d11da190736129da3ea72a2b62 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -206,7 +206,7 @@ async def create_payment(request: Request, user: User = Depends(payment_user)):
 
 `get_current_user` 也可以自己設定 `request.state`，但以 `app.dependency_overrides[get_current_user]` 替換它的測試就會跳過這一步，它們帶有鍵的請求會得到 `500`。包住它的相依項目（例如 `payment_user`）在這些覆寫下仍能運作。如果端點以 `Security(get_current_user, scopes=[...])` 取得使用者（這是 OAuth2 的 scope，與 `key_scope` 無關），請讓包住它的相依項目以相同的 scopes 使用 `Security`，並且不要再加上不帶這些 scopes 的 `get_current_user` 相依項目：否則 FastAPI 會對每個請求驗證兩次身分。
 
-這個函式只能有 `Request` 這一個參數（另外可以有 `*args` 和 `**kwargs`），否則 `@idempotent` 在套用時就會拋出 `TypeError`。其他參數不論預設值或標註為何，一律不接受：FastAPI 不會解析這些參數，所以其中的 `Depends(...)`、`Header()` 或 Pydantic 的 `Field()` 對每個請求都會維持同一個值，範圍也會跟著相同。經過 `functools.wraps` 包裝的函式、`functools.partial`（它也不能綁定這類值）以及物件的 `__call__` 也是如此。如果要給函式其他值（例如前綴），請在閉包（closure）裡定義函式，例如由 `def make_scope(prefix)` 定義並回傳它，而不要寫成有預設值的參數：`def user_scope(request, prefix='user-v1')` 會被拒絕。以位置綁定值的 `partial` 也可以，例如對 `def scope(prefix, request)` 使用 `partial(scope, 'user-v1')`；以關鍵字綁定則會把該參數留在函式簽章中，因此會被拒絕。
+這個函式只能有 `Request` 這一個參數（另外可以有 `*args` 和 `**kwargs`），否則 `@idempotent` 在套用時就會拋出 `TypeError`。其他參數不論預設值或標註為何，只要沒有被 `functools.partial` 綁定，一律不接受：FastAPI 不會解析這些參數，所以其中的 `Depends(...)`、`Header()` 或 Pydantic 的 `Field()` 對每個請求都會維持同一個值，範圍也會跟著相同。經過 `functools.wraps` 包裝的函式和物件的 `__call__` 也是如此。如果要給函式其他值（例如前綴），不要寫成有預設值的參數：`def user_scope(request, prefix='user-v1')` 會被拒絕。請改在閉包（closure）裡定義函式，例如由 `def make_scope(prefix)` 定義並回傳它；或是用 `functools.partial` 綁定這個值：以關鍵字綁定，例如對 `def scope(request, prefix)` 使用 `partial(scope, prefix='user-v1')`，或以位置綁定，例如對 `def scope(prefix, request)` 使用 `partial(scope, 'user-v1')`（位於 `Request` 之前的參數只能以位置綁定）。`partial` 必須綁定 `Request` 以外的每一個參數，而且綁定的值不能是 `Depends(...)`、`Header()` 或其他 FastAPI 會解析的值。
 
 使用 Starlette 的 `AuthenticationMiddleware` 時，函式可以讀取 `request.user`。請檢查使用者已通過身分驗證且有 ID：匿名請求的使用者是 `UnauthenticatedUser`，它的 `display_name` 是 `''`，因此 `f'user-v1:{request.user.display_name}'` 會讓每個匿名請求都得到相同的範圍 `'user-v1:'`。
 

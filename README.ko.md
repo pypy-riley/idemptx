@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:873dba411b09af0d1bc03eb0ba111ec30a31816b730417b847d80126b62a86fe -->
+<!-- source: README.md sha256:ec8ecf75d967720703f0657fa41df840fb9534d11da190736129da3ea72a2b62 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -206,7 +206,7 @@ async def create_payment(request: Request, user: User = Depends(payment_user)):
 
 `get_current_user`가 직접 `request.state`를 설정할 수도 있지만, 그러면 `app.dependency_overrides[get_current_user]`로 그것을 대체하는 테스트에서는 그 단계가 빠지고, 테스트의 키가 있는 요청은 `500`을 받게 됩니다. `payment_user`처럼 감싸는 의존성은 그런 오버라이드에서도 계속 작동합니다. 엔드포인트가 `Security(get_current_user, scopes=[...])`로 사용자를 요구한다면(이는 OAuth2 스코프로, `key_scope`와는 관계가 없습니다), 감싸는 의존성도 같은 스코프로 `Security`를 사용하게 하고, 그 스코프 없이 `get_current_user`에 대한 의존성을 따로 추가하지 마십시오. 그러면 FastAPI가 요청마다 인증을 두 번 하게 됩니다.
 
-이 함수는 `Request` 하나만 매개변수로 받아야 합니다(`*args`와 `**kwargs`는 받아도 됩니다). 그렇지 않으면 `@idempotent`는 적용될 때 `TypeError`를 발생시킵니다. 다른 매개변수는 기본값이나 주석이 무엇이든 거부됩니다. FastAPI는 그 매개변수를 해석하지 않으므로, 거기에 있는 `Depends(...)`, `Header()`, Pydantic의 `Field()`는 모든 요청에서 같은 값으로 남고, 스코프도 같아집니다. `functools.wraps`로 감싼 함수, `functools.partial`(이런 값을 바인딩해서도 안 됩니다), 객체의 `__call__`도 마찬가지입니다. 접두사 같은 다른 값을 함수에 주려면 기본값이 있는 매개변수로 만들지 말고 클로저(closure) 안에서 함수를 정의하십시오. 예를 들어 `def make_scope(prefix)` 안에서 정의해 반환합니다. `def user_scope(request, prefix='user-v1')` 같은 함수는 거부됩니다. 값을 위치로 바인딩하는 `partial`도 사용할 수 있습니다. 예를 들어 `def scope(prefix, request)`에 대한 `partial(scope, 'user-v1')`입니다. 키워드로 바인딩하면 그 매개변수가 함수 시그니처에 남으므로 거부됩니다.
+이 함수는 `Request` 하나만 매개변수로 받아야 합니다(`*args`와 `**kwargs`는 받아도 됩니다). 그렇지 않으면 `@idempotent`는 적용될 때 `TypeError`를 발생시킵니다. 다른 매개변수는 `functools.partial`로 바인딩되지 않는 한, 기본값이나 주석이 무엇이든 거부됩니다. FastAPI는 그 매개변수를 해석하지 않으므로, 거기에 있는 `Depends(...)`, `Header()`, Pydantic의 `Field()`는 모든 요청에서 같은 값으로 남고, 스코프도 같아집니다. `functools.wraps`로 감싼 함수와 객체의 `__call__`도 마찬가지입니다. 접두사 같은 다른 값을 함수에 주려면 기본값이 있는 매개변수로 만들지 마십시오. `def user_scope(request, prefix='user-v1')` 같은 함수는 거부됩니다. 대신 클로저(closure) 안에서 함수를 정의하거나(예를 들어 `def make_scope(prefix)` 안에서 정의해 반환합니다), `functools.partial`로 값을 바인딩하십시오. 키워드로 바인딩하는 예는 `def scope(request, prefix)`에 대한 `partial(scope, prefix='user-v1')`이고, 위치로 바인딩하는 예는 `def scope(prefix, request)`에 대한 `partial(scope, 'user-v1')`입니다(`Request`보다 앞에 있는 매개변수는 위치로만 바인딩할 수 있습니다). `partial`은 `Request`를 제외한 모든 매개변수를 바인딩해야 하며, 어느 것에도 `Depends(...)`, `Header()` 같은 FastAPI가 해석하는 값을 바인딩해서는 안 됩니다.
 
 Starlette의 `AuthenticationMiddleware`를 사용하면 함수는 `request.user`를 읽을 수 있습니다. 사용자가 인증되었고 ID가 있는지 확인하십시오. 익명 요청의 사용자는 `UnauthenticatedUser`이고 그 `display_name`은 `''`이므로, `f'user-v1:{request.user.display_name}'`는 모든 익명 요청에 같은 스코프 `'user-v1:'`를 줍니다.
 
