@@ -36,3 +36,74 @@ is in [CONTRIBUTING.md](../CONTRIBUTING.md#readme-translations).
 
 Each section gives the style conventions of a language and its glossary. Add a term to the glossary when you first
 translate it, and keep the glossaries of all languages to the same list of terms where you can.
+
+Kept in English in every language: names of products and protocols (Redis, redis-py, FastAPI, Pydantic, uvicorn,
+hiredis, Lua, ACL, RESP2, RESP3, TLS, Redis Cluster, Redis Sentinel, JSON, OpenAPI schema, CVE, IETF), `dict` and
+`list` as Python types, cookie, traceback, fail-open and fencing token. Redis's *slot* and *hash tag* are translated,
+with the English term in parentheses.
+
+### 繁體中文 (`README.zh-TW.md`)
+
+- Taiwanese usage, as in the glossary below; never Mainland terms or simplified characters.
+- Full-width punctuation: ，。、；：（）「」. Section names are quoted with 「」 (下方「儲存失敗」).
+- A half-width space between Chinese and Latin letters, digits or inline code (``預設 `300` ``), but none next to
+  full-width punctuation.
+- The reader is 你.
+- Bold labels end before the full-width punctuation that follows them (`**鎖與並行**：`, `**…執行**。`): GitHub does
+  not render `**…。**` as bold when a Chinese character follows it.
+
+| English | 繁體中文 |
+|---|---|
+| idempotency / idempotency key | 冪等性／冪等鍵 |
+| decorator | 裝飾器 |
+| endpoint | 端點 |
+| request / response | 請求／回應 |
+| header | 標頭 |
+| body | 主體 |
+| status code | 狀態碼 |
+| query parameters | 查詢參數 |
+| request signature | 請求簽章 |
+| hash | 雜湊 |
+| cache, cached | 快取 |
+| replay | 重播 |
+| retry | 重試 |
+| (storage) backend | （儲存）後端 |
+| lock | 鎖 |
+| lease | 租約 |
+| owner token | 擁有者權杖 |
+| take / hold / release a lock | 取得／持有／釋放鎖 |
+| refresh a lock | 續期 |
+| take over a key | 接手 |
+| expire | 過期 |
+| exception / raise | 例外／拋出 |
+| exception handler | 處理器 |
+| default | 預設 |
+| timeout | 逾時 |
+| worker thread / threadpool | 工作執行緒／執行緒池 |
+| event loop | 事件迴圈 |
+| process | 行程 |
+| concurrency | 並行 |
+| connection / connection pool | 連線／連線池 |
+| server / client | 伺服器／用戶端 |
+| user / tenant | 使用者／租戶 |
+| credentials | 憑證 |
+| command (Redis) | 指令 |
+| Lua scripting / script | Lua 腳本 |
+| transaction | 交易 |
+| fallback | 備援方案 |
+| permission | 權限 |
+| prefix | 前綴 |
+| slot / hash tag | 雜湊槽（slot）／雜湊標籤（hash tag） |
+| persistence / failover / replica / eviction | 持久化／容錯移轉／副本／逐出 |
+| side effect | 副作用 |
+| exactly once | 恰好只發生一次 |
+| streaming / file response | 串流回應／檔案回應 |
+| sync / async | 同步／非同步 |
+| in-memory | 記憶體 |
+| dependency (FastAPI) | 相依項目 |
+| pre-release / release candidate | 預發行版本／候選版本 |
+| changelog | 變更記錄 |
+| compatibility | 相容性 |
+| log (an error) | 記錄到日誌 |
+| best effort | 盡力而為 |
+| stall, stalled | 停滯 |
