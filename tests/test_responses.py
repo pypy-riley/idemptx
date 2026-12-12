@@ -53,6 +53,25 @@ FLOATS = {
 }
 
 
+async def named_response(req: Request, _idemptx_response: Response):
+    _idemptx_response.status_code = 201
+    _idemptx_response.headers['X-Named'] = 'response'
+    return {'ok': True}
+
+
+async def named_request(_idemptx_response: Request):
+    return {'method': _idemptx_response.method}
+
+
+async def named_query(request: Request, response: Response, _idemptx_response: str = 'default'):
+    response.headers['X-Named'] = 'query'
+    return {'value': _idemptx_response}
+
+
+async def named_query_only(request: Request, _idemptx_response: str = 'default'):
+    return {'value': _idemptx_response}
+
+
 class PrettyJSONResponse(JSONResponse):
     def render(self, content) -> bytes:
         return json.dumps(content, indent=2).encode()
@@ -611,18 +630,49 @@ async def test_hidden_response_parameter_is_added_only_when_needed():
 
     def unresolvable(request: Request, other: 'DoesNotExist'): ...  # noqa: F821
 
+    def taken_names(_idemptx_response: Request, _idemptx_response_1: str): ...
+
     def wrapper(*args, **kwargs): ...
 
-    expose_sub_response(wrapper, annotated_response)
+    assert expose_sub_response(wrapper, annotated_response) is None
     assert not hasattr(wrapper, '__signature__')
 
-    expose_sub_response(wrapper, var_keyword)
+    assert expose_sub_response(wrapper, var_keyword) == SUB_RESPONSE_PARAMETER
     assert list(inspect.signature(wrapper).parameters) == ['request', SUB_RESPONSE_PARAMETER, 'extra']
 
-    expose_sub_response(wrapper, unresolvable)
+    assert expose_sub_response(wrapper, unresolvable) == SUB_RESPONSE_PARAMETER
     hidden = inspect.signature(wrapper).parameters[SUB_RESPONSE_PARAMETER]
     assert hidden.kind is inspect.Parameter.KEYWORD_ONLY
     assert hidden.annotation is Response
+
+    assert expose_sub_response(wrapper, taken_names) == f'{SUB_RESPONSE_PARAMETER}_2'
+    parameters = inspect.signature(wrapper).parameters
+    assert list(parameters) == [SUB_RESPONSE_PARAMETER, f'{SUB_RESPONSE_PARAMETER}_1', f'{SUB_RESPONSE_PARAMETER}_2']
+    assert parameters[SUB_RESPONSE_PARAMETER].annotation is Request
+
+
+@pytest.mark.parametrize(
+    ('endpoint', 'params', 'expected'),
+    [
+        (named_response, {}, {'ok': True}),
+        (named_request, {}, {'method': 'POST'}),
+        (named_query, {'_idemptx_response': 'abc'}, {'value': 'abc'}),
+        (named_query_only, {'_idemptx_response': 'abc'}, {'value': 'abc'}),
+    ],
+    ids=lambda value: getattr(value, '__name__', None),
+)
+async def test_parameters_named_like_the_hidden_parameter_are_kept(backend, endpoint, params, expected):
+    app = FastAPI()
+    app.post('/native')(endpoint)
+    app.post('/decorated')(idempotent(storage_backend=backend)(endpoint))
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        native = await client.post('/native', params=params)
+        first, second = await post_twice(client, '/decorated', params=params)
+
+    assert native.json() == expected
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
 
 
 async def test_hidden_response_parameter_is_not_documented(responses_app):

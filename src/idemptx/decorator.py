@@ -167,7 +167,7 @@ def idempotent(  # noqa: C901
 
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            sub_response = pop_sub_response(kwargs)
+            sub_response = pop_sub_response(kwargs, sub_response_parameter)
             request = _find_request(args, kwargs)
             if request is None:
                 raise ValueError(
@@ -225,7 +225,8 @@ def idempotent(  # noqa: C901
             finally:
                 await _maybe_await(storage_backend.release_lock(cache_key))
 
-        expose_sub_response(wrapper, func)
+        # Name of the hidden Response parameter added for FastAPI, None if the endpoint declares its own.
+        sub_response_parameter = expose_sub_response(wrapper, func)
         return wrapper
 
     return decorator

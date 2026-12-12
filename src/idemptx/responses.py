@@ -37,7 +37,8 @@ _SUPPORTS_DUMP_JSON = 'dump_json' in _SERIALIZE_RESPONSE_PARAMS
 
 # Keyword-only parameter added to the endpoint's signature, as FastAPI sees it, when the endpoint does not declare a
 # `Response` parameter itself: FastAPI then injects its temporary response, the one its dependencies share, so that
-# the status code and headers they set can be applied to the response the decorator renders and caches.
+# the status code and headers they set can be applied to the response the decorator renders and caches. A numeric
+# suffix is added if the endpoint already has a parameter with that name.
 SUB_RESPONSE_PARAMETER = '_idemptx_response'
 
 
@@ -62,31 +63,42 @@ def _is_response_annotation(annotation: Any, globalns: dict[str, Any]) -> bool:
     return inspect.isclass(resolved) and issubclass(resolved, Response)
 
 
-def expose_sub_response(wrapper: Any, func: Any) -> None:
+def expose_sub_response(wrapper: Any, func: Any) -> str | None:
     """
     Make FastAPI pass its temporary `Response` to `wrapper`, unless `func` already declares a `Response` parameter.
+
+    Returns the name of the parameter added to `wrapper`'s signature, or None if none was added.
     """
     signature = inspect.signature(func)
     globalns = getattr(inspect.unwrap(func), '__globals__', {})
     if any(_is_response_annotation(param.annotation, globalns) for param in signature.parameters.values()):
-        return
+        return None
+
+    name = SUB_RESPONSE_PARAMETER
+    suffix = 0
+    while name in signature.parameters:
+        suffix += 1
+        name = f'{SUB_RESPONSE_PARAMETER}_{suffix}'
+
     parameters = list(signature.parameters.values())
     position = len(parameters)
     if parameters and parameters[-1].kind is inspect.Parameter.VAR_KEYWORD:
         position -= 1
-    hidden = inspect.Parameter(SUB_RESPONSE_PARAMETER, inspect.Parameter.KEYWORD_ONLY, annotation=Response)
-    parameters.insert(position, hidden)
+    parameters.insert(position, inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, annotation=Response))
     wrapper.__signature__ = signature.replace(parameters=parameters)
+    return name
 
 
-def pop_sub_response(kwargs: dict[str, Any]) -> Response | None:
+def pop_sub_response(kwargs: dict[str, Any], parameter: str | None) -> Response | None:
     """
-    FastAPI's temporary `Response` among the endpoint's arguments; the hidden parameter is removed from `kwargs`.
+    FastAPI's temporary `Response` among the endpoint's arguments.
+
+    `parameter` is the name `expose_sub_response` added: it is removed from `kwargs`. Without one, the endpoint's own
+    `Response` parameter is used and left in place.
     """
-    sub_response = kwargs.pop(SUB_RESPONSE_PARAMETER, None)
-    if sub_response is None:
-        sub_response = next((value for value in kwargs.values() if isinstance(value, Response)), None)
-    return sub_response
+    if parameter is not None:
+        return kwargs.pop(parameter, None)
+    return next((value for value in kwargs.values() if isinstance(value, Response)), None)
 
 
 def _matching_route(request: Request, endpoint: Any) -> APIRoute | None:
