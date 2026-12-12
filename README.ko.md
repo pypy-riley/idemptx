@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
+<!-- source: README.md sha256:4a4efc16f5d670bd6097ac43e35a112c8d429625c3899c5ce04f34b158596f5f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -116,7 +116,7 @@ async def create_order(request: Request):
 재시도는 응답이 캐시되어 있는 동안, 즉 첫 번째 요청이 응답을 저장한 뒤 `key_ttl`초 동안만 저장된 응답을 받습니다. 그 뒤에 같은 `Idempotency-Key`로 보낸 요청은 새 요청으로서 엔드포인트를 다시 실행합니다. 클라이언트가 요청을 다시 보낼 수 있는 시간보다 긴 `key_ttl`을 고르십시오.
 
 - 기본값인 1시간은 클라이언트의 자동 재시도와, 짧은 장애 뒤에 다시 보낸 요청(예: 몇 분 동안 연결이 끊겼던 클라이언트가 보낸 요청)을 포괄합니다.
-- 결제와 주문처럼 두 번 실행되면 안 되는 작업에는 24시간을 사용하고, 아래와 같이 그만큼의 Redis 메모리를 확보하십시오. 비교하자면, Stripe의 API는 최소 24시간이 지난 멱등성 키를 삭제하며([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), Powertools for AWS Lambda의 멱등성 유틸리티는 기본적으로 레코드를 1시간 동안 보관합니다([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+- 결제와 주문처럼 두 번 실행되면 안 되는 작업에는 24시간을 사용하고, 아래와 같이 그만큼의 Redis 메모리를 확보하십시오. 비교하자면, Stripe의 API v1은 최소 24시간이 지난 멱등성 키를 삭제하며([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), Powertools for AWS Lambda의 멱등성 유틸리티는 기본적으로 레코드를 1시간 동안 보관합니다([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
 
 `key_ttl`은 엔드포인트마다 설정하므로, 더 긴 `key_ttl`이 필요한 엔드포인트만 그만큼 메모리를 더 씁니다.
 
@@ -259,7 +259,9 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   )
   ```
 
-  비동기 클라이언트에는 `redis.asyncio.retry`의 `Retry`가, 동기 클라이언트에는 `redis.retry`의 `Retry`가 필요하며, `Redis.from_url(...)`도 같은 인수를 받습니다. `retry_on_error`를 빼지 마십시오. redis-py 4.x에서는 `retry`만으로는 실패를 막지 못했습니다. 이 타임아웃 설정에서는 명령과 그 2번의 재시도가 약 6초 안에 끝나며(연결에 최대 1초, 읽기에 최대 1초인 시도 세 번), 이는 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 충분히 짧습니다. `socket_connect_timeout`도 설정하십시오. 그렇지 않으면 redis-py 8은 연결에 최대 5초를 기다립니다.
+  비동기 클라이언트에는 `redis.asyncio.retry`의 `Retry`가, 동기 클라이언트에는 `redis.retry`의 `Retry`가 필요하며, `Redis.from_url(...)`도 같은 인수를 받습니다. `retry_on_error`를 빼지 마십시오. redis-py 4.x에서는 `retry`만으로는 실패를 막지 못했습니다. `socket_connect_timeout`도 설정하십시오. 그렇지 않으면 redis-py 8은 연결에 최대 5초를 기다립니다.
+
+  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3~7.4에서 8.5초, 8.1과 8.2에서 11.3초, 8.1에서 `db=1`이면 14초 뒤에 실패했습니다. 뒤의 두 값은 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
 - **메모리 한도와 축출**: idemptx가 저장하는 모든 키에는 TTL이 있으므로(캐시된 응답에는 `key_ttl`, 락에는 `lock_ttl`), Redis가 `maxmemory`에 도달하면 `noeviction`을 제외한 모든 `maxmemory-policy`가 `volatile-*` 정책을 포함해 이 키들을 축출할 수 있습니다. 응답이 축출되면 재시도가 엔드포인트를 다시 실행합니다. 락이 축출되면 첫 번째 요청이 아직 엔드포인트를 실행하는 동안 재시도가 엔드포인트를 실행합니다. 첫 번째 요청은 다음 갱신 시점에 엔드포인트가 아직 실행 중이면 `Lost idempotency lock ...`을 로그에 기록합니다. Redis 7.4와 8.12를 `maxmemory` 이상으로 채운 테스트에서, 축출하는 모든 정책이 저장된 응답을 축출했고, `allkeys-lfu`와 `volatile-lfu`를 제외한 모든 정책이 엔드포인트가 실행 중인 요청의 락도 축출해, 재시도가 엔드포인트를 두 번째로 실행했습니다.
 
   `noeviction`에서는 Redis가 모든 키를 유지하는 대신, 메모리를 더 쓸 수 있는 명령을 거부합니다. Redis는 `OOM command not allowed when used memory > 'maxmemory'`로 회신하며, redis-py는 이를 `ResponseError`의 일종인 `OutOfMemoryError`로 발생시킵니다(redis-py 4.5.5는 일반 `ResponseError`를 발생시킵니다).
@@ -305,7 +307,7 @@ async def create_something(request: Request):
 ## ❗️제한 사항
 
 - **Request 매개변수**: 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요하며, 이름은 상관없습니다. `async def`와 일반 `def` 엔드포인트를 모두 지원합니다(일반 함수는 FastAPI에서처럼 스레드 풀에서 실행됩니다).
-- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수를 자신의 라우트 밖에서 호출하면, 값은 일반 JSON으로 렌더링됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수입니다. 직접 호출하면 코루틴이 반환되고, 이를 await하면 `Response`를 얻습니다.
+- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수이므로, 직접 호출하면 코루틴이 반환됩니다. 이를 await하면 `Response`를 얻으며, 함수를 자신의 라우트 밖에서 호출하면 엔드포인트가 반환한 값 중 `Response`가 아닌 값은 일반 JSON으로 렌더링됩니다. 예외는 `required=False`이고 요청에 `Idempotency-Key`가 없는 경우입니다. 이때 엔드포인트는 락도 캐시도 없이 실행되며(`required` 참고), await하면 엔드포인트 자신의 반환값(예: `dict`)을 그대로 얻습니다.
 - **재생되는 내용**: 정확히 같은 본문 바이트, 상태 코드, 헤더가 원래 순서대로 재생됩니다(여러 개의 `Set-Cookie`처럼 반복되는 헤더도 포함). `Content-Length`만은 저장되지 않으며, 본문으로부터 다시 계산되어 저장된 헤더 뒤에 붙습니다. `StreamingResponse`와 `FileResponse`는 절대 캐시되지 않습니다. 그대로 통과시키고 엔드포인트마다 한 번 경고를 로그에 기록하므로, 재시도하면 엔드포인트가 다시 실행됩니다. 발생한 예외(예: `HTTPException`)도 캐시되지 않습니다.
 - **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다.
 - **요청 시그니처**: 메서드, 경로, 쿼리 매개변수(이름순 정렬), 원시 본문, `signature_headers`에 나열된 헤더(기본값: `('authorization', 'cookie')`)입니다. 그 밖의 헤더(`User-Agent`, 추적 ID 등)는 재시도 사이에 바뀔 수 있습니다. `validate_signature=False`이면 시그니처를 계산하지 않으며, 새 응답에는 `X-Idempotency-Signature`가 붙지 않습니다.

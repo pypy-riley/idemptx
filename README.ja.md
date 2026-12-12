@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
+<!-- source: README.md sha256:4a4efc16f5d670bd6097ac43e35a112c8d429625c3899c5ce04f34b158596f5f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -116,7 +116,7 @@ async def create_order(request: Request):
 リトライが保存済みのレスポンスを受け取れるのは、それがキャッシュされている間、つまり最初のリクエストがレスポンスを保存してから `key_ttl` 秒の間だけです。それより後に同じ `Idempotency-Key` で送られたリクエストは、新しいリクエストとしてエンドポイントを再度実行します。クライアントがリクエストを再送する可能性のある時間より長い `key_ttl` を選んでください。
 
 - デフォルトの 1 時間は、クライアントの自動リトライと、短い障害の後に再送されるリクエスト（たとえば数分間接続が切れたクライアントによるもの）をカバーします。
-- 決済や注文のように 2 回実行されてはならない操作には 24 時間を使い、下記のとおりそのための Redis のメモリを確保してください。比較として、Stripe の API は、作成から少なくとも 24 時間が経過した冪等キーを削除します（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)）。Powertools for AWS Lambda の冪等性ユーティリティは、デフォルトでレコードを 1 時間保持します（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
+- 決済や注文のように 2 回実行されてはならない操作には 24 時間を使い、下記のとおりそのための Redis のメモリを確保してください。比較として、Stripe の API v1 は、作成から少なくとも 24 時間が経過した冪等キーを削除します（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)）。Powertools for AWS Lambda の冪等性ユーティリティは、デフォルトでレコードを 1 時間保持します（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
 
 `key_ttl` はエンドポイントごとに設定するため、メモリを余分に使うのは、より長い `key_ttl` を必要とするエンドポイントだけです。
 
@@ -259,7 +259,9 @@ idemptx は、渡されたクライアントをそのまま使います。プロ
   )
   ```
 
-  非同期クライアントには `redis.asyncio.retry` の `Retry` が、同期クライアントには `redis.retry` の `Retry` が必要です。`Redis.from_url(...)` も同じ引数を受け取ります。`retry_on_error` は省かないでください。redis-py 4.x では、`retry` だけでは失敗を防げませんでした。これらのタイムアウトでは、コマンドとその 2 回のリトライは約 6 秒以内に終わります（3 回の試行で、それぞれ接続に最大 1 秒、読み取りに最大 1 秒）。これは、デフォルトの `lock_ttl=30` でのロック更新の間隔である 10 秒を十分に下回ります。`socket_connect_timeout` も設定してください。設定しないと、redis-py 8 は接続に最大 5 秒待ちます。
+  非同期クライアントには `redis.asyncio.retry` の `Retry` が、同期クライアントには `redis.retry` の `Retry` が必要です。`Redis.from_url(...)` も同じ引数を受け取ります。`retry_on_error` は省かないでください。redis-py 4.x では、`retry` だけでは失敗を防げませんでした。`socket_connect_timeout` も設定してください。設定しないと、redis-py 8 は接続に最大 5 秒待ちます。
+
+  リトライによって、失敗するコマンドにかかる時間は長くなり、タイムアウトはその合計を制限しません。それぞれのタイムアウトが適用されるのは 1 つのステップだけです。リトライでは再接続が行われ、接続に最大 `socket_connect_timeout`、さらに redis-py が接続の準備のために送る各コマンド（redis-py のバージョンとクライアントの設定に応じて `HELLO`、`CLIENT SETINFO`、`SELECT` など）にそれぞれ最大 `socket_timeout` かかり、その後コマンド自体が再び最大 `socket_timeout` 待ちます。上記の設定で、そのコマンドにまったく応答しないサーバーを相手にしたテストでは、サーバーが準備用のコマンドにすぐ応答した場合、テストしたすべての redis-py バージョンで、コマンドは 3.1 秒後に失敗しました。サーバーが準備用の各コマンドに 0.9 秒後に応答した場合、コマンドが失敗するまでの時間は、redis-py 4.5.5 と 4.6 で 3.1 秒、5.3～7.4 で 8.5 秒、8.1 と 8.2 で 11.3 秒、8.1 で `db=1` の場合は 14 秒でした。後の 2 つは、デフォルトの `lock_ttl=30` でのロック更新の間隔である 10 秒より長くなっています。失敗するコマンドにかかる時間を、自分のクライアント、ネットワーク、Redis で測定し、上記のとおり、それが `lock_ttl / 3` を十分に下回る時間で終わるように、タイムアウト、リトライ回数、`lock_ttl` を選んでください。
 - **メモリ上限とエビクション**：idemptx が保存するすべてのキーには TTL（キャッシュされたレスポンスには `key_ttl`、ロックには `lock_ttl`）があるため、Redis が `maxmemory` に達すると、`noeviction` 以外のどの `maxmemory-policy` でも、`volatile-*` ポリシーを含め、それらのキーがエビクションされる可能性があります。レスポンスがエビクションされると、リトライがエンドポイントを再度実行します。ロックがエビクションされると、最初のリクエストがまだエンドポイントを実行している間に、リトライがエンドポイントを実行します。最初のリクエストは、次の更新の時点でエンドポイントがまだ実行中であれば `Lost idempotency lock ...` をログに記録します。Redis 7.4 と 8.12 を `maxmemory` を超えるまで埋めたテストでは、エビクションを行うすべてのポリシーで保存済みのレスポンスがエビクションされ、`allkeys-lfu` と `volatile-lfu` 以外のすべてのポリシーでは、エンドポイントを実行中のリクエストのロックもエビクションされ、リトライがエンドポイントを 2 回目に実行しました。
 
   `noeviction` では、Redis はすべてのキーを保持し、代わりにメモリをさらに使う可能性のあるコマンドを拒否します。Redis は `OOM command not allowed when used memory > 'maxmemory'` と応答し、redis-py はこれを `ResponseError` の一種である `OutOfMemoryError` として送出します（redis-py 4.5.5 は通常の `ResponseError` を送出します）。
@@ -305,7 +307,7 @@ async def create_something(request: Request):
 ## ❗️制限事項
 
 - **Request 引数**：エンドポイントには `Request` 型の注釈が付いた引数が必要です。名前は問いません。`async def` と通常の `def` のどちらのエンドポイントもサポートしています（通常の関数は、FastAPI と同様にスレッドプールで実行されます）。
-- **戻り値**：返した `Response` はそのままキャッシュされます。それ以外の値（dict、list、Pydantic モデル）は、デコレーターが FastAPI と同じ方法で、ルートの `response_model`（とその `response_model_include` / `exclude` / `by_alias` / `exclude_*` オプション）、`response_class`、`status_code` を使ってシリアライズします。エンドポイント（`response: Response`）やその依存関係が FastAPI の一時的な `Response` に設定したステータスコード、ヘッダー、Cookie は、FastAPI とまったく同じように適用され、そこで設定された 5xx はキャッシュされません。エンドポイントがそのレスポンスを宣言していなくても取得できるよう、デコレーターは FastAPI が検査する関数シグネチャに、隠しのキーワード専用引数（`_idemptx_response`。エンドポイントに同名の引数がすでにある場合は数字の接尾辞付き）を追加します。この引数は OpenAPI スキーマには現れません。FastAPI と同様に、エンドポイントが自分で `Response` を返した場合、その一時的なレスポンスへの変更は無視されます。デコレートされた関数をそのルート以外から呼び出した場合、値は素の JSON としてレンダリングされます。デコレートされた関数は、エンドポイントが通常の `def` であっても、常にコルーチン関数です。直接呼び出すとコルーチンが返され、それを await すると `Response` が得られます。
+- **戻り値**：返した `Response` はそのままキャッシュされます。それ以外の値（dict、list、Pydantic モデル）は、デコレーターが FastAPI と同じ方法で、ルートの `response_model`（とその `response_model_include` / `exclude` / `by_alias` / `exclude_*` オプション）、`response_class`、`status_code` を使ってシリアライズします。エンドポイント（`response: Response`）やその依存関係が FastAPI の一時的な `Response` に設定したステータスコード、ヘッダー、Cookie は、FastAPI とまったく同じように適用され、そこで設定された 5xx はキャッシュされません。エンドポイントがそのレスポンスを宣言していなくても取得できるよう、デコレーターは FastAPI が検査する関数シグネチャに、隠しのキーワード専用引数（`_idemptx_response`。エンドポイントに同名の引数がすでにある場合は数字の接尾辞付き）を追加します。この引数は OpenAPI スキーマには現れません。FastAPI と同様に、エンドポイントが自分で `Response` を返した場合、その一時的なレスポンスへの変更は無視されます。デコレートされた関数は、エンドポイントが通常の `def` であっても、常にコルーチン関数です。そのため、直接呼び出すとコルーチンが返されます。それを await すると `Response` が得られます。関数をそのルート以外から呼び出した場合、エンドポイントが返した値のうち `Response` 以外のものは、素の JSON としてレンダリングされます。例外は、`required=False` で、リクエストに `Idempotency-Key` がない場合です。このときエンドポイントはロックもキャッシュもなしに実行され（`required` を参照）、await すると、エンドポイント自身の戻り値（たとえば `dict`）がそのまま得られます。
 - **リプレイされる内容**：ボディのバイト列、ステータスコード、ヘッダーがそのまま、元の順序で再現されます（複数の `Set-Cookie` のような重複したヘッダーも含みます）。`Content-Length` だけは保存されず、ボディから再計算されて、保存されたヘッダーの後に付けられます。`StreamingResponse` と `FileResponse` はキャッシュされることがなく、そのまま通過させたうえでエンドポイントごとに一度だけ警告がログに記録されるため、リトライではエンドポイントが再度実行されます。送出された例外（例：`HTTPException`）もキャッシュされません。
 - **ステータスコード**：デフォルトでは 5xx レスポンスはキャッシュされないため、リトライは再度実行されます。何をキャッシュするかは `cache_status_codes` で選べます。たとえば `cache_status_codes=range(200, 300)`、すべてをキャッシュするなら `range(100, 600)` です。
 - **リクエストシグネチャ**：メソッド、パス、クエリパラメーター（名前順にソート）、生のボディ、`signature_headers` に挙げたヘッダー（デフォルト：`('authorization', 'cookie')`）が対象です。そのほかのヘッダー（`User-Agent`、トレース ID など）は、リトライのたびに変わることがあります。`validate_signature=False` の場合、シグネチャは計算されず、新しいレスポンスには `X-Idempotency-Signature` が付きません。

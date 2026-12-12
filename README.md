@@ -153,7 +153,7 @@ longer than the time within which your clients may send a request again:
 - The default, 1 hour, covers a client's automatic retries, and a request sent again after a short outage, e.g. by a
   client that lost its connection for a few minutes.
 - For operations that must not run twice, such as payments and orders, use 24 hours, and reserve Redis memory for it
-  as shown below. For comparison, Stripe's API removes idempotency keys once they are at least 24 hours old
+  as shown below. For comparison, Stripe's API v1 removes idempotency keys once they are at least 24 hours old
   ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), and the idempotency utility of Powertools
   for AWS Lambda keeps its records for 1 hour by default
   ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
@@ -381,9 +381,18 @@ follows is what those settings mean for it.
 
   The async client needs the `Retry` of `redis.asyncio.retry`, the sync client the one of `redis.retry`, and
   `Redis.from_url(...)` takes the same arguments. Keep `retry_on_error`: with redis-py 4.x, `retry` alone did not
-  prevent the failure. With these timeouts, a command and its 2 retries end within about 6 s (three attempts of at
-  most 1 s to connect and 1 s to read), well within the 10 s between lock refreshes of the default `lock_ttl=30`.
-  Set `socket_connect_timeout` as well: redis-py 8 waits up to 5 s to connect otherwise.
+  prevent the failure. Set `socket_connect_timeout` as well: redis-py 8 waits up to 5 s to connect otherwise.
+
+  Retries make a command that fails take longer, and the timeouts do not cap the total: each applies to one step. A
+  retry reconnects, which takes up to `socket_connect_timeout` to connect and up to `socket_timeout` for each command
+  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO` or `SELECT`, depending on the redis-py
+  version and the client's settings), before the command itself waits up to `socket_timeout` again. In a test with
+  the settings above and a server that never answered the command, the command failed after 3.1 s with every
+  redis-py version tested when the server answered the setup commands at once. When it answered each of them after
+  0.9 s, the command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3 to 7.4, 11.3 s with 8.1 and 8.2,
+  and 14 s with 8.1 and `db=1`: longer than the 10 s between lock refreshes of the default `lock_ttl=30`. Measure
+  how long a failing command takes with your client, network and Redis, and choose the timeouts, the retries and
+  `lock_ttl` so that it ends well within `lock_ttl / 3`, as described above.
 - **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
   a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
   policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it
@@ -451,7 +460,7 @@ before `validate_signature` was turned off.
 ## ❗️Limitations
 
 - **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
-- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. If the decorated function is called outside its own route, the value is rendered as plain JSON. The decorated function is always a coroutine function, also when the endpoint is a plain `def`: calling it directly returns a coroutine, and awaiting that gives the `Response`.
+- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. The decorated function is always a coroutine function, also when the endpoint is a plain `def`, so calling it directly returns a coroutine. Awaiting it gives the `Response`; if the function is called outside its own route, a value the endpoint returns other than a `Response` is rendered as plain JSON. The exception is `required=False` with a request that has no `Idempotency-Key`: the endpoint then runs with no lock and no caching (see `required`), and awaiting gives the endpoint's own return value as it is, e.g. a `dict`.
 - **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
+<!-- source: README.md sha256:4a4efc16f5d670bd6097ac43e35a112c8d429625c3899c5ce04f34b158596f5f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -116,7 +116,7 @@ async def create_order(request: Request):
 只有在响应仍在缓存中时，也就是第一个请求存储响应后的 `key_ttl` 秒内，重试才能拿到已存储的响应。之后再用同一个 `Idempotency-Key` 发送的请求会作为新请求，再次执行端点。请选择比客户端可能再次发送请求的时间更长的 `key_ttl`：
 
 - 默认的 1 小时覆盖客户端的自动重试，以及短暂中断后再次发送的请求，例如断线了几分钟的客户端发送的请求。
-- 对于绝不能执行两次的操作，例如支付和订单，请使用 24 小时，并按下文所示为它预留 Redis 内存。作为对比，Stripe 的 API 会在幂等键存在至少 24 小时后将其删除（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)），而 Powertools for AWS Lambda 的幂等性工具默认将记录保留 1 小时（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
+- 对于绝不能执行两次的操作，例如支付和订单，请使用 24 小时，并按下文所示为它预留 Redis 内存。作为对比，Stripe 的 API v1 会在幂等键存在至少 24 小时后将其删除（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)），而 Powertools for AWS Lambda 的幂等性工具默认将记录保留 1 小时（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
 
 `key_ttl` 按端点设置，因此只有需要更长 `key_ttl` 的端点才会为此多占用内存：
 
@@ -259,7 +259,9 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
   )
   ```
 
-  异步客户端需要 `redis.asyncio.retry` 中的 `Retry`，同步客户端需要 `redis.retry` 中的 `Retry`，而 `Redis.from_url(...)` 接受相同的参数。请保留 `retry_on_error`：在 redis-py 4.x 上，只设置 `retry` 无法避免这个失败。使用这些超时设置时，一条命令连同 2 次重试会在约 6 秒内结束（三次尝试，每次最多 1 秒连接、1 秒读取），远低于默认 `lock_ttl=30` 时两次锁续期之间的 10 秒。也请设置 `socket_connect_timeout`：否则 redis-py 8 最多会等待 5 秒来建立连接。
+  异步客户端需要 `redis.asyncio.retry` 中的 `Retry`，同步客户端需要 `redis.retry` 中的 `Retry`，而 `Redis.from_url(...)` 接受相同的参数。请保留 `retry_on_error`：在 redis-py 4.x 上，只设置 `retry` 无法避免这个失败。也请设置 `socket_connect_timeout`：否则 redis-py 8 最多会等待 5 秒来建立连接。
+
+  重试会让失败的命令耗时更长，而超时设置并不限制总时间：每个超时只作用于其中一个步骤。重试会重新连接，这最多需要 `socket_connect_timeout` 来连接，再加上 redis-py 为建立连接而发送的每条命令（例如 `HELLO`、`CLIENT SETINFO` 或 `SELECT`，取决于 redis-py 版本和客户端设置）各最多 `socket_timeout`，之后命令本身还会再等待最多 `socket_timeout`。在使用上述设置、搭配一个从不回复该命令的服务器所做的测试中，如果服务器立即回复建立连接的命令，该命令在测试过的每个 redis-py 版本上都在 3.1 秒后失败。如果服务器在 0.9 秒后才回复每条建立连接的命令，该命令在 redis-py 4.5.5 和 4.6 上于 3.1 秒后失败，在 5.3 到 7.4 上于 8.5 秒后失败，在 8.1 和 8.2 上于 11.3 秒后失败，在 8.1 且 `db=1` 时则于 14 秒后失败：11.3 秒和 14 秒都超过了默认 `lock_ttl=30` 时两次锁续期之间的 10 秒。请用你自己的客户端、网络和 Redis 测量失败的命令要花多长时间，并选择超时、重试次数和 `lock_ttl`，使它远在 `lock_ttl / 3` 之内结束，如上文所述。
 - **内存上限与淘汰**：idemptx 存储的每个键都有 TTL（缓存的响应是 `key_ttl`，锁是 `lock_ttl`），因此一旦 Redis 达到 `maxmemory`，除 `noeviction` 以外的任何 `maxmemory-policy` 都可能淘汰它们，`volatile-*` 策略也不例外。响应被淘汰后，重试会再次执行端点。锁被淘汰后，重试会在第一个请求仍在执行端点时执行端点；如果第一个请求的端点在下一次续期时仍在执行，第一个请求会记录 `Lost idempotency lock ...`。在把 Redis 7.4 和 8.12 填充到超过 `maxmemory` 的测试中，每一种会淘汰键的策略都淘汰了已存储的响应，而且除 `allkeys-lfu` 和 `volatile-lfu` 之外，也都淘汰了端点正在执行的请求的锁，导致重试第二次执行了端点。
 
   使用 `noeviction` 时，Redis 会保留每个键，转而拒绝可能使用更多内存的命令。它会回复 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 会将其作为 `OutOfMemoryError` 抛出，这是一种 `ResponseError`（redis-py 4.5.5 抛出的是普通的 `ResponseError`）：
@@ -305,7 +307,7 @@ async def create_something(request: Request):
 ## ❗️限制
 
 - **Request 参数**：端点需要一个类型注解为 `Request` 的参数，名称无所谓。`async def` 和普通 `def` 端点都受支持（普通函数与在 FastAPI 中一样，在线程池中运行）。
-- **返回值**：你返回的 `Response` 会原样缓存。其他任何值（dict、list、Pydantic 模型）都会由装饰器按 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 选项）、`response_class` 和 `status_code`。由端点（`response: Response`）或其依赖项在 FastAPI 的临时 `Response` 上设置的状态码、响应头和 cookie，会完全按照 FastAPI 的方式应用，而且在那里设置的 5xx 不会被缓存。为了在端点没有声明那个响应时也能拿到它，装饰器会在 FastAPI 检查的函数签名中加入一个隐藏的仅限关键字参数（`_idemptx_response`，如果端点已经有同名参数，则加上数字后缀）；它不会出现在 OpenAPI schema 中。与 FastAPI 一样，当端点自己返回 `Response` 时，对那个临时响应所做的修改会被忽略。如果在被装饰的函数自身的路由之外调用它，返回值会被渲染为普通 JSON。被装饰的函数始终是协程函数（coroutine function），端点是普通 `def` 时也一样：直接调用它会返回一个协程，而 await 这个协程会得到 `Response`。
+- **返回值**：你返回的 `Response` 会原样缓存。其他任何值（dict、list、Pydantic 模型）都会由装饰器按 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 选项）、`response_class` 和 `status_code`。由端点（`response: Response`）或其依赖项在 FastAPI 的临时 `Response` 上设置的状态码、响应头和 cookie，会完全按照 FastAPI 的方式应用，而且在那里设置的 5xx 不会被缓存。为了在端点没有声明那个响应时也能拿到它，装饰器会在 FastAPI 检查的函数签名中加入一个隐藏的仅限关键字参数（`_idemptx_response`，如果端点已经有同名参数，则加上数字后缀）；它不会出现在 OpenAPI schema 中。与 FastAPI 一样，当端点自己返回 `Response` 时，对那个临时响应所做的修改会被忽略。被装饰的函数始终是协程函数（coroutine function），端点是普通 `def` 时也一样，因此直接调用它会返回一个协程。await 这个协程会得到 `Response`；如果在被装饰的函数自身的路由之外调用它，端点返回的值如果不是 `Response`，会被渲染为普通 JSON。例外是 `required=False` 且请求没有 `Idempotency-Key` 的情况：此时端点会在不加锁、也不缓存的情况下执行（参见 `required`），而 await 得到的是端点自己的返回值，原样不变，例如一个 `dict`。
 - **重放的内容**：完全相同的响应体字节、状态码和响应头，并保持原来的顺序（包括重复的响应头，例如多个 `Set-Cookie`）。只有 `Content-Length` 不会存储：它会根据响应体重新计算，并排在存储的响应头之后。`StreamingResponse` 和 `FileResponse` 绝不会被缓存：它们会被直接透传，每个端点记录一次警告，因此重试会再次执行端点。抛出的异常（例如 `HTTPException`）也不会被缓存。
 - **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。
 - **请求签名**：HTTP 方法、路径、查询参数（按名称排序）、原始请求体，以及 `signature_headers` 中列出的请求头（默认：`('authorization', 'cookie')`）。其他请求头（`User-Agent`、追踪 ID 等）在重试之间可能会变化。设置 `validate_signature=False` 时不计算签名，新的响应也不会带有 `X-Idempotency-Signature`。
