@@ -20,9 +20,29 @@ from tests.redis_compat import aclose_client, close_client
 # Set IDEMPTX_TEST_REDIS_URL (e.g. redis://localhost:6379/0) to also run every backend test against a real
 # Redis server. Each test gets its own key prefix, and its keys are deleted afterwards.
 REDIS_URL = os.environ.get('IDEMPTX_TEST_REDIS_URL')
+# Set IDEMPTX_REQUIRE_REAL_REDIS=1, as CI does, to make the run fail instead of leaving out or skipping the real-Redis
+# tests when IDEMPTX_TEST_REDIS_URL is not set or no Redis server answers there.
+REQUIRE_REAL_REDIS = os.environ.get('IDEMPTX_REQUIRE_REAL_REDIS', '') not in ('', '0')
 BACKENDS = ['memory', 'redis', 'async-redis']
 if REDIS_URL:
     BACKENDS += ['real-redis', 'real-async-redis']
+
+
+def pytest_configure(config):
+    if not REQUIRE_REAL_REDIS:
+        return
+    if not REDIS_URL:
+        raise pytest.UsageError('IDEMPTX_REQUIRE_REAL_REDIS is set, but IDEMPTX_TEST_REDIS_URL is not')
+    try:
+        client = redis.Redis.from_url(REDIS_URL, socket_timeout=5)
+        try:
+            client.ping()
+        finally:
+            close_client(client)
+    except (redis.RedisError, ValueError) as exc:
+        raise pytest.UsageError(
+            f'IDEMPTX_REQUIRE_REAL_REDIS is set, but no Redis server answers at IDEMPTX_TEST_REDIS_URL: {exc}'
+        ) from exc
 
 
 @pytest_asyncio.fixture(params=BACKENDS)
