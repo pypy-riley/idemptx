@@ -31,7 +31,8 @@ Supports Redis as backend for deduplication, distributed locking, and response c
 pip install idemptx
 ```
 
-Requires Python 3.10+.
+Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
+supported Redis servers and the client settings that matter.
 
 ---
 
@@ -171,6 +172,69 @@ from idemptx.backend import AsyncRedisBackend
 async_client = aioredis.Redis(host='localhost', port=6379, db=0)
 async_backend = AsyncRedisBackend(async_client)
 ```
+
+---
+
+## 🧩 Redis Compatibility
+
+| Supported             | Tested in CI                                                                |
+|-----------------------|-----------------------------------------------------------------------------|
+| redis-py `>=4.5.5,<9` | 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range allows |
+| Redis server 7.x, 8.x | `redis:7-alpine` and `redis:8-alpine`, standalone                           |
+| Backends              | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
+| Client settings       | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
+
+idemptx uses the client you pass in as it is: it never changes its protocol, retries, timeouts or pool. What
+follows is what those settings mean for it.
+
+- **Why 4.5.5**: idemptx cancels Redis commands in flight in normal operation, e.g. a lock refresh still waiting for
+  its reply when the request ends. In earlier redis-py versions, cancelling an async command can let a later command
+  on the same connection read its reply, so that a request gets another request's cached response (4.2.0 to 4.4.3
+  and 4.5.0 to 4.5.3, [CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) and
+  [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)), or leave the connection unusable (4.4.4 and
+  4.5.4, on the `WATCH`/`MULTI` fallback described below).
+- **Lua scripting**: lock operations run as Lua scripts (`EVALSHA`, and `SCRIPT LOAD` when the server
+  answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). Only a server that does not know these commands at
+  all gets the fallback: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC` transactions run instead. An
+  ACL that denies them (`NOPERM`) is not worked around: the operation raises. If your Redis user has no scripting
+  permissions, allow at least `+evalsha +script|load`.
+- **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
+  `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
+  back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on
+  Python 3.10 (8.2 needs Python 3.11). Create the client with `protocol=2` for such a server:
+  `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
+- **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections (`max_connections`; earlier
+  versions have no limit), and a command that needs one more fails at once with `MaxConnectionsError`, a storage
+  failure for idemptx (see *Storage failures*). `AsyncRedisBackend` does not limit how many requests use the client
+  at the same time (`RedisBackend` runs its calls in at most 40 worker threads per event loop). If more than 100
+  commands can be in flight on one client, your application's own included, raise `max_connections`, or use a
+  `BlockingConnectionPool` so that extra commands wait for a connection, with a `timeout` so they do not wait
+  forever:
+
+  ```python
+  pool = aioredis.BlockingConnectionPool.from_url('redis://localhost:6379/0', max_connections=100, timeout=2)
+  async_client = aioredis.Redis(connection_pool=pool)
+  ```
+
+- **Retries and timeouts** depend on the redis-py version and on how the client is created (sync and async alike;
+  the timeouts are `socket_connect_timeout` and `socket_timeout`):
+
+  | redis-py  | Retries, `Redis(...)`                 | Retries, `Redis.from_url(...)` | Connect and read timeout |
+  |-----------|---------------------------------------|--------------------------------|--------------------------|
+  | 4.5.5–5.x | none (1 with `retry_on_timeout=True`) | none                           | none (wait forever)      |
+  | 6.x, 7.x  | 3                                     | none                           | none (wait forever)      |
+  | 8.x       | 10                                    | none                           | 5 s                      |
+
+  A request refreshes its lock every `lock_ttl / 3` seconds (10 s with the default `lock_ttl=30`). Choose
+  `socket_timeout` so that a command, with all its retries, ends well within that: otherwise a stalled connection can
+  hold up the refreshes until the lock expires, and a retry with the same key then runs the endpoint a second time.
+  Retries also make a call to an unreachable Redis take longer before it fails, and `wait_timeout` does not cut a
+  call short. Rather than rely on defaults that change between versions, set `retry` and `socket_timeout` on the
+  client yourself.
+- **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and
+  client-side caching. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback does not work, and the lock
+  scripts need a request's cache entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag
+  for that, which a `prefix` containing `{` or `}` breaks. Keep braces out of `prefix`.
 
 ---
 

@@ -1,0 +1,91 @@
+name: redis-py canary
+
+# Once a week, runs the tests against the newest redis-py there is, pre-releases included, even beyond the range
+# pyproject.toml supports. That is on purpose: CI only tests that range, and this is how a new redis-py major shows
+# up while its betas are out. Either result asks for a look at the upper bound (see CONTRIBUTING.md):
+# - the job fails: a new redis-py, or a beta of one, breaks idemptx; fix that before lifting the bound;
+# - the job passes with a redis-py the range excludes (e.g. 9.x while pyproject.toml says <9): the bound can be
+#   lifted once a full CI run with that version passes too.
+# GitHub disables scheduled workflows of a public repository after 60 days without activity in it; re-enable this
+# one under Actions if that happens. It also runs on demand (workflow_dispatch).
+on:
+  schedule:
+    - cron: '17 4 * * 1'  # Mondays, 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  POETRY_NO_INTERACTION: '1'
+
+jobs:
+  canary:
+    name: Test (Python 3.13, newest redis-py incl. pre-releases, FastAPI latest, Redis latest)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:latest
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      IDEMPTX_TEST_REDIS_URL: redis://localhost:6379/0
+      IDEMPTX_REQUIRE_REAL_REDIS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install Poetry
+        run: python -m pip install 'poetry>=2,<3'
+      - name: Install dependencies
+        run: make install
+      # As in ci.yml: install over what Poetry chose, and never run `poetry install` or `poetry sync` afterwards.
+      - name: Install the newest FastAPI and redis-py
+        run: |
+          # The newest stable releases, with their dependencies (starlette, pydantic-core, ...) moved up as well.
+          poetry run python -m pip install --upgrade --upgrade-strategy eager redis fastapi 'pydantic>=2,<3'
+          # Then the newest redis-py, a pre-release if one is newer. Only redis-py: pre-releases of anything else
+          # would only add noise. No `pip check`: it rejects a redis-py beyond the range of pyproject.toml, which is
+          # exactly what this job is for.
+          poetry run python -m pip install --upgrade --pre redis
+      - name: Show the versions under test
+        run: |
+          poetry run python -I -c "
+          import importlib.metadata as md
+          import importlib.util
+
+          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis'):
+              print(name, md.version(name))
+          # As in ci.yml: without lupa, the fakeredis backends test the WATCH/MULTI fallback.
+          assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
+          "
+      - name: Test
+        run: make test
+      - name: Point out a passing redis-py that the supported range excludes
+        # packaging is a dev dependency in pyproject.toml.
+        run: |
+          poetry run python -I -c "
+          import importlib.metadata as md
+
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          declared = next(r for r in map(Requirement, md.requires('idemptx')) if r.name == 'redis')
+          version = md.version('redis')
+          if not declared.specifier.contains(Version(version), prereleases=True):
+              print(
+                  f'::notice title=redis-py {version} passed::The tests pass with redis-py {version}, which the'
+                  f' redis{declared.specifier} of pyproject.toml excludes: consider widening it (CONTRIBUTING.md).'
+              )
+          "

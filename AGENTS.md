@@ -18,6 +18,9 @@ same key.
   `install_exception_handlers`.
 - Public API: the names in `__all__` of `src/idemptx/__init__.py` and `src/idemptx/backend/__init__.py`. The CI wheel
   smoke test imports some of them.
+- Supported redis-py versions: the `redis` range in `pyproject.toml` (`>=4.5.5,<9`). Changing it also means
+  changing the redis requirement the build job of `.github/workflows/ci.yml` expects in the wheel, and the README
+  (Installation, Redis Compatibility); CONTRIBUTING.md lists the steps for a new redis-py major.
 
 ## Commands
 
@@ -35,11 +38,18 @@ make build      # poetry build
 
 Tests use `InMemoryBackend` and fakeredis by default. Set `IDEMPTX_TEST_REDIS_URL` to also run every backend test
 against a real Redis server, as CI does (`.github/workflows/ci.yml`); each test uses its own key prefix and deletes
-its keys afterwards:
+its keys afterwards. Point it only at a Redis meant for testing, never a shared one: some tests change the whole
+server (`SCRIPT FLUSH`, a temporary ACL user), which no key prefix keeps from other users (see CONTRIBUTING.md).
+`IDEMPTX_REQUIRE_REAL_REDIS=1`, which CI also sets, makes the run fail at the start when that server does not
+answer, instead of testing less:
 
 ```bash
-IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
+IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test
 ```
+
+CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
+resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
+included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally.
 
 ## Core invariant
 
@@ -62,6 +72,11 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   Run `make format` and `make lint` before committing.
 - Code must run on Python 3.10 (CI tests 3.10–3.13): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
   `asyncio.TaskGroup` in `src/` or `tests/`.
+- Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
+  with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
+  that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
+- Don't add `lupa` (or `fakeredis[lua]`) to the dev dependencies: CI checks that it is absent, so that fakeredis
+  exercises the `WATCH`/`MULTI` fallback.
 - Don't upgrade the ruff version in `pyproject.toml` or the ruff hook `rev` in `.pre-commit-config.yaml` on your own.
 - `poetry.lock` is git-ignored; don't commit it.
 

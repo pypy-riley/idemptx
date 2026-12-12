@@ -35,15 +35,30 @@ jobs:
         run: make lint
 
   test:
-    name: Test (Python ${{ matrix.python-version }})
+    name: >-
+      Test (Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},
+      Redis ${{ matrix.redis-server }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        # "latest" is the newest release that pyproject.toml allows on that Python; a version pins it (5.* is the
+        # newest 5.x). Every pair of Python and FastAPI, of redis-py 4.5.5 or latest and Redis server 7 or 8, and of
+        # the lowest and newest redis-py and FastAPI runs at least once, and each redis-py major in between once.
+        include:
+          - {python: '3.10', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
+          - {python: '3.13', redis-py: '4.5.5', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.11', redis-py: '5.*', fastapi: 'latest', redis-server: '7'}
+          - {python: '3.12', redis-py: '6.*', fastapi: '0.110.1', redis-server: '8'}
+          - {python: '3.10', redis-py: '7.*', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.10', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
+          - {python: '3.11', redis-py: 'latest', fastapi: '0.110.1', redis-server: '8'}
+          - {python: '3.12', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
+          - {python: '3.13', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
+          - {python: '3.13', redis-py: 'latest', fastapi: 'latest', redis-server: '8'}
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:${{ matrix.redis-server }}-alpine
         ports:
           - 6379:6379
         options: >-
@@ -54,15 +69,56 @@ jobs:
     env:
       # Makes tests/conftest.py add the real-redis and real-async-redis backends next to fakeredis.
       IDEMPTX_TEST_REDIS_URL: redis://localhost:6379/0
+      # Fail, instead of testing less, if that Redis does not answer.
+      IDEMPTX_REQUIRE_REAL_REDIS: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ matrix.python }}
       - name: Install Poetry
         run: python -m pip install 'poetry>=2,<3'
       - name: Install dependencies
         run: make install
+      # Poetry resolves one set of versions for all of python = "^3.10", so `make install` gives every Python the
+      # newest versions that still support 3.10. Install this job's versions over them with pip, and never run
+      # `poetry install` or `poetry sync` afterwards, which would put Poetry's back.
+      - name: Install redis-py ${{ matrix.redis-py }} and FastAPI ${{ matrix.fastapi }}
+        env:
+          REDIS_PY: ${{ matrix.redis-py }}
+          FASTAPI: ${{ matrix.fastapi }}
+        run: |
+          # "latest" takes the range pyproject.toml declares, e.g. redis>=4.5.5,<9: never a redis-py 9 while it
+          # says <9 (the weekly redis-py canary workflow tests those).
+          spec() {
+            if [ "$2" = latest ]; then
+              range="$(sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" pyproject.toml)"
+              test -n "$range" || { echo "no $1 dependency in pyproject.toml" >&2; return 1; }
+              echo "$1$range"
+            else
+              echo "$1==$2"
+            fi
+          }
+          redis_spec="$(spec redis "$REDIS_PY")"
+          fastapi_spec="$(spec fastapi "$FASTAPI")"
+          echo "Installing $redis_spec $fastapi_spec"
+          # eager: also move the dependencies of these (starlette, pydantic-core, ...) to the newest versions they
+          # allow on this Python, rather than keeping the ones Poetry chose for Python 3.10.
+          poetry run python -m pip install --upgrade --upgrade-strategy eager \
+            "$redis_spec" "$fastapi_spec" 'pydantic>=2,<3'
+          poetry run python -m pip check
+      - name: Show the versions under test
+        run: |
+          poetry run python -I -c "
+          import importlib.metadata as md
+          import importlib.util
+
+          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis'):
+              print(name, md.version(name))
+          # Without lupa, fakeredis rejects Lua scripts: the fakeredis backends then run the WATCH/MULTI fallback and
+          # the real-Redis ones the Lua scripts, so the whole suite covers both.
+          assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
+          "
       - name: Test with coverage
         run: make test-cov
 
@@ -103,5 +159,7 @@ jobs:
           version = md.version('idemptx')
           assert version == os.environ['EXPECTED_VERSION'], version
           assert (pathlib.Path(idemptx.__file__).parent / 'py.typed').is_file(), 'py.typed missing from wheel'
+          # The redis dependency of pyproject.toml, as poetry-core writes it: change both together.
+          assert 'redis (>=4.5.5,<9)' in md.requires('idemptx'), md.requires('idemptx')
           print('idemptx', version, 'Requires-Python', md.metadata('idemptx')['Requires-Python'], md.requires('idemptx'))
           "
