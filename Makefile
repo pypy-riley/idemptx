@@ -27,6 +27,9 @@ format: check-env
 build:
 	poetry build
 
+# Manual fallback only. Releases normally go through .github/workflows/release.yml: pushing a vX.Y.Z tag
+# publishes to PyPI with Trusted Publishing (see CONTRIBUTING.md). This target needs a PyPI token configured
+# for Poetry: poetry config pypi-token.pypi <token>
 publish: build
 	poetry publish
 
