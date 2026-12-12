@@ -175,6 +175,7 @@ jobs:
 
           version = md.version('idemptx')
           assert version == os.environ['EXPECTED_VERSION'], version
+          assert idemptx.__version__ == version, idemptx.__version__
           assert (pathlib.Path(idemptx.__file__).parent / 'py.typed').is_file(), 'py.typed missing from wheel'
           # The redis dependency of pyproject.toml, as poetry-core writes it: change both together.
           assert 'redis (>=4.5.5,<9)' in md.requires('idemptx'), md.requires('idemptx')

@@ -11,6 +11,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ### Added
 
+- `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
+  imported without its metadata, e.g. from a source tree). It is not in `__all__`, so `from idemptx import *` does
+  not import it.
 - CI tests Python 3.14 and 3.15, which the package's classifiers already listed, with the lowest and the newest
   supported redis-py and FastAPI (#12).
 - The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
