@@ -18,6 +18,7 @@ import socket
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
 from collections import Counter, defaultdict
 from functools import partial
@@ -257,11 +258,12 @@ def redis_server_url():
 
 
 @contextlib.asynccontextmanager
-async def backend_of_kind(request, kind: str, **client_options):
+async def backend_of_kind(request, kind: str, *, url: str | None = None, **client_options):
     """
     A fresh backend: 'memory', 'fakeredis', 'fakeredis-async', 'real-redis' or 'real-redis-async'.
 
     `client_options` are passed to the Redis client, e.g. decode_responses=True for replies as str instead of bytes.
+    The real-Redis kinds connect to `url` if given, else to the redis_server_url fixture's server.
     """
     if kind == 'memory':
         yield InMemoryBackend()
@@ -270,24 +272,24 @@ async def backend_of_kind(request, kind: str, **client_options):
     elif kind == 'fakeredis-async':
         yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis(**client_options))
     else:
-        url = request.getfixturevalue('redis_server_url')
+        server_url = request.getfixturevalue('redis_server_url')
         prefix = f'idemptx-test:{uuid.uuid4().hex}:'
         try:
             if kind == 'real-redis':
-                client = redis.Redis.from_url(url, **client_options)
+                client = redis.Redis.from_url(url or server_url, **client_options)
                 try:
                     yield RedisBackend(client, prefix=prefix)
                 finally:
                     close_client(client)
             else:
-                client = aioredis.Redis.from_url(url, **client_options)
+                client = aioredis.Redis.from_url(url or server_url, **client_options)
                 try:
                     yield AsyncRedisBackend(client, prefix=prefix)
                 finally:
                     await aclose_client(client)
         finally:
             # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
-            cleanup_client = redis.Redis.from_url(url)
+            cleanup_client = redis.Redis.from_url(server_url)
             try:
                 for key in cleanup_client.scan_iter(match=f'{prefix}*'):
                     cleanup_client.delete(key)
@@ -2006,27 +2008,39 @@ async def test_async_redis_backend_falls_back_to_watch_when_server_has_no_lua(ca
     assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
 
 
-def test_redis_backend_propagates_unexpected_script_errors():
+# Errors a server with Lua can answer a script with. Only a server without scripting falls back to WATCH/MULTI: an ACL
+# that denies scripting (NOPERM) is a configuration to report, not to work around.
+UNEXPECTED_SCRIPT_ERRORS = {
+    'WRONGTYPE': (redis.ResponseError, 'WRONGTYPE Operation against a key holding the wrong kind of value'),
+    'NOPERM': (redis.exceptions.NoPermissionError, "User app has no permissions to run the 'evalsha' command"),
+}
+
+
+@pytest.mark.parametrize('error', UNEXPECTED_SCRIPT_ERRORS)
+def test_redis_backend_propagates_unexpected_script_errors(error):
+    error_class, message = UNEXPECTED_SCRIPT_ERRORS[error]
     storage = RedisBackend(fakeredis.FakeRedis())
 
-    def wrong_type(keys, args):
-        raise redis.ResponseError('WRONGTYPE Operation against a key holding the wrong kind of value')
+    def failing(keys, args):
+        raise error_class(message)
 
-    storage._release_script = wrong_type
-    with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
+    storage._release_script = failing
+    with pytest.raises(error_class, match=re.escape(message)):
         storage.release_lock('k', token='a')
     assert storage._scripting_supported is True
 
 
 @pytest.mark.asyncio
-async def test_async_redis_backend_propagates_unexpected_script_errors():
+@pytest.mark.parametrize('error', UNEXPECTED_SCRIPT_ERRORS)
+async def test_async_redis_backend_propagates_unexpected_script_errors(error):
+    error_class, message = UNEXPECTED_SCRIPT_ERRORS[error]
     storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
 
-    async def wrong_type(keys, args):
-        raise redis.ResponseError('WRONGTYPE Operation against a key holding the wrong kind of value')
+    async def failing(keys, args):
+        raise error_class(message)
 
-    storage._release_script = wrong_type
-    with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
+    storage._release_script = failing
+    with pytest.raises(error_class, match=re.escape(message)):
         await storage.release_lock('k', token='a')
     assert storage._scripting_supported is True
 
@@ -2107,6 +2121,81 @@ async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transac
     if rewritten_token == 'b':
         assert await client.get(lock_key) == b'b'
         assert await client.get(storage._key('k')) is None
+
+
+REAL_REDIS_KINDS = ['real-redis', 'real-redis-async']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
+async def test_lock_scripts_are_loaded_again_after_script_flush(request, kind):
+    """After SCRIPT FLUSH (or a restart), EVALSHA answers NOSCRIPT and the client loads the script again."""
+    async with backend_of_kind(request, kind) as storage:
+        shas = [script.sha for script in (storage._release_script, storage._refresh_script, storage._commit_script)]
+        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
+        assert await resolve(storage.refresh_lock('k', ttl=10, token='a')) is True
+
+        # This empties the script cache of the whole server: any other client of it loads its scripts again too.
+        await resolve(storage.redis.script_flush())
+        assert not any(await resolve(storage.redis.script_exists(*shas)))
+
+        assert await resolve(storage.refresh_lock('k', ttl=20, token='a')) is True
+        assert await resolve(storage.commit_result('k', {'v': 1}, ttl=10, token='a')) is True
+        assert await resolve(storage.acquire_lock('k', ttl=10, token='b')) is True
+        assert await resolve(storage.release_lock('k', token='b')) is True
+
+        assert all(await resolve(storage.redis.script_exists(*shas)))
+        assert await resolve(storage.get('k')) == {'v': 1}
+        assert storage._scripting_supported is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
+@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
+async def test_error_inside_a_lock_script_raises_instead_of_falling_back_to_watch(request, kind, operation):
+    async with backend_of_kind(request, kind) as storage:
+        lock_key = storage._lock_key('k')
+        await resolve(storage.redis.hset(lock_key, 'owner', 'a'))  # not a string: the script's GET fails
+
+        with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
+            await resolve(WATCH_OPERATIONS[operation](storage))
+
+        assert storage._scripting_supported is True
+        assert await resolve(storage.redis.hgetall(lock_key)) == {b'owner': b'a'}
+
+
+@contextlib.contextmanager
+def redis_user_without_scripting(server_url: str):
+    """
+    The URL of a new ACL user of the test server that may run every command but the scripting ones, as on a managed
+    Redis whose ACL disallows Lua. The user is deleted afterwards.
+    """
+    username, password = f'idemptx-test-{uuid.uuid4().hex}', uuid.uuid4().hex
+    admin = redis.Redis.from_url(server_url)
+    try:
+        admin.execute_command('ACL', 'SETUSER', username, 'on', f'>{password}', '~*', '&*', '+@all', '-@scripting')
+        url = urllib.parse.urlsplit(server_url)
+        host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
+        yield url._replace(netloc=f'{username}:{password}@{host}:{url.port or 6379}').geturl()
+    finally:
+        admin.execute_command('ACL', 'DELUSER', username)
+        close_client(admin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
+async def test_lock_scripts_denied_by_acl_raise_instead_of_falling_back_to_watch(request, redis_server_url, kind):
+    with redis_user_without_scripting(redis_server_url) as user_url:
+        async with backend_of_kind(request, kind, url=user_url) as storage:
+            assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
+
+            for operation in WATCH_OPERATIONS.values():
+                with pytest.raises(redis.exceptions.NoPermissionError):
+                    await resolve(operation(storage))
+
+            assert storage._scripting_supported is True
+            assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'a'  # neither released nor committed
+            assert await resolve(storage.get('k')) is None
 
 
 # --------------------------------------------------------------------------- sync backends stay off the event loop
