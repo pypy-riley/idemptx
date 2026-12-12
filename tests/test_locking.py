@@ -7,6 +7,8 @@ Concurrent scenarios are scheduled explicitly with asyncio.Event gates and backe
 
 import asyncio
 import contextlib
+import contextvars
+import gc
 import inspect
 import json
 import logging
@@ -20,6 +22,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import weakref
 from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
@@ -2948,6 +2951,42 @@ async def test_stopped_work_that_goes_on_although_cancelled_calls_the_backend_no
     with pytest.raises(asyncio.CancelledError):
         await work.task
     assert called == []
+
+
+# Codex review, round 4, item 2: the context of the task of a step holds nothing that holds the task, so the context,
+# and what the request's context variables hold, is freed with the task, without the cycle collector.
+@pytest.mark.asyncio
+@pytest.mark.parametrize('step', ['lock-cleanup', 'heartbeat'])
+async def test_finished_detached_work_frees_the_context_of_its_request_without_the_cycle_collector(step):
+    request_data = contextvars.ContextVar('request_data')
+    refs = []
+
+    class RequestData:
+        pass
+
+    async def one_request():
+        data = RequestData()
+        token = request_data.set(data)
+        refs.append(weakref.ref(data))
+        try:
+            if step == 'lock-cleanup':
+                await decorator_module._run_cleanup(asyncio.sleep(0), None)
+            else:
+                lease = decorator_module._Lease(InMemoryBackend(), 'freed', ttl=60)
+                heartbeat = decorator_module._Detached(decorator_module._keep_lock_alive(lease))
+                await decorator_module._settle_lock(heartbeat, lease, 'none')
+        finally:
+            request_data.reset(token)
+
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(100):
+            await one_request()
+        alive = sum(ref() is not None for ref in refs)
+    finally:
+        gc.enable()
+    assert alive == 0
 
 
 # Codex review, round 2, item 2: a response whose rendering outlasts the time limit treats the lock as on_cache_error

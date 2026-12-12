@@ -60,8 +60,8 @@ _backend_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_backend_lim
 # Tasks that nothing waits for any more, referenced here until they finish (see _keep_until_done): the event loop
 # itself only keeps weak references to tasks.
 _abandoned_tasks: set[asyncio.Future[Any]] = set()
-# The work that a request runs in the current task and may stop (see _Detached), if any.
-_current_detached: ContextVar['_Detached | None'] = ContextVar('idemptx_detached', default=None)
+# The state of the work that a request runs in the current task and may stop (see _Detached), if any.
+_current_detached: ContextVar['_DetachedState | None'] = ContextVar('idemptx_detached', default=None)
 
 
 # Headers included in the request signature by default: the usual credentials, so that a reused Idempotency-Key
@@ -202,7 +202,7 @@ async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
     a call that has started keeps its token until it returns, and one that had not started never does.
 
     If the current task runs work that its request may stop (see _Detached), the call is registered with it until it
-    ends, so that stopping the work drops the call at once if it has not started.
+    ends (see _DetachedState), so that stopping the work drops the call at once if it has not started.
     """
     call = _BackendCall(func, _backend_limiter())
     work = _current_detached.get()
@@ -310,20 +310,31 @@ async def _wait_shielded(task: asyncio.Future[Any], timeout: float | None = None
     return cancellation
 
 
+class _DetachedState:
+    """
+    The sync backend calls that the task of a _Detached makes, registered while they run (see _run_in_backend_thread),
+    and whether the work was stopped. The task's context holds this, so it holds nothing that holds the task: the
+    context, and whatever the request's context variables hold, is freed with the task, without the cycle collector.
+    """
+
+    def __init__(self) -> None:
+        self.stopped = False
+        self.calls: set[_BackendCall] = set()
+
+
 class _Detached:
     """
     Work that a request runs in a task of its own and may stop before it ends: storing its response after a
     cancellation or settling its lock, which the request stops waiting for after a time limit (see _abandon), and
-    keeping its lock alive (see _settle_lock). The sync backend calls made in the task are registered with it while they
-    run (see _run_in_backend_thread).
+    keeping its lock alive (see _settle_lock). The sync backend calls made in the task are registered with its state
+    while they run (see _DetachedState).
     """
 
     def __init__(self, work: Coroutine[Any, Any, Any], name: str | None = None) -> None:
-        self.stopped = False
-        self.calls: set[_BackendCall] = set()
-        # A task runs in a copy of the context that it is created in: only the work sees itself as current.
+        self.state = _DetachedState()
+        # A task runs in a copy of the context that it is created in: only the work sees its state as current.
         context = copy_context()
-        context.run(_current_detached.set, self)
+        context.run(_current_detached.set, self.state)
         self.task: asyncio.Task[Any] = context.run(asyncio.create_task, work, name=name)
 
     def stop(self) -> None:
@@ -333,8 +344,8 @@ class _Detached:
         thread may start it before that. None of them starts afterwards, nor does any backend call that the work makes
         from then on (see _call_backend). A call that has started goes on until it returns.
         """
-        self.stopped = True
-        for call in self.calls:
+        self.state.stopped = True
+        for call in self.state.calls:
             call.drop()
         self.task.cancel()
 
