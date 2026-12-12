@@ -9,6 +9,14 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.3.0rc2] - 2026-12-12
+
+Second release candidate of 0.3.0. Coming from 0.3.0rc1, two changes can affect you: `key_ttl` defaults to 3600
+seconds instead of 300 (see *Breaking changes*), and more precise type annotations can make a type checker report new
+errors in your code (see *Changed*). Coming from 0.2.x, read [Upgrading from 0.2.x](#upgrading-from-02x) under
+0.3.0rc1 together with this section: the additions below complete those notes, and the changes listed here apply on
+top of them, such as a default `key_ttl` of 3600 seconds instead of 0.2.x's 300.
+
 ### Upgrading from 0.2.x: additions to the notes of 0.3.0rc1
 
 These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the notes of 0.3.0 will include them.
@@ -39,7 +47,7 @@ These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the note
 - The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
   (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
   top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
-  for the current `README.md`.
+  for the current `README.md` (#13).
 - README sections *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that cached
   responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses needs
   `maxmemory-policy noeviction` and what idemptx does when that Redis is full (#15).
@@ -321,5 +329,6 @@ must never happen twice, deduplicate it in the system that stores it as well. Wh
 outcome of a cache write or a release is unknown. See
 [Known limitations of the lock](README.md#known-limitations-of-the-lock) in the README for the full list.
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc1...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc2...HEAD
+[0.3.0rc2]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc1...v0.3.0rc2
 [0.3.0rc1]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0rc1
