@@ -246,3 +246,75 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | en la medida de lo posible (best effort) |
 | stall, stalled | atascarse, atascado |
 | OpenAPI schema | esquema de OpenAPI |
+
+### 日本語 (`README.ja.md`)
+
+- Polite form (です・ます調) in sentences; list items that are noun phrases in `README.md` (the features) may end
+  without it.
+- Loanwords as Japanese developers write them, with the long-vowel mark (キャッシュ, ロック, リトライ, エンドポイント,
+  サーバー, ユーザー, ヘッダー, ハンドラー, デコレーター, パラメーター); Python's own terms as in the Japanese Python
+  documentation (例外を送出する, キーワード専用引数, 型注釈).
+- Full-width punctuation: 、。（）「」：. Section names are quoted with 「」 (下記「ストレージ障害」).
+- A half-width space between Japanese and Latin letters, digits or inline code, but none next to full-width
+  punctuation.
+- Bold labels end before the full-width punctuation that follows them, as in Chinese.
+- *response* (HTTP) is レスポンス and *reply* (Redis) is 応答, so that the two stay apart.
+
+| English | 日本語 |
+|---|---|
+| idempotency / idempotency key | 冪等性 / 冪等キー |
+| decorator | デコレーター |
+| endpoint | エンドポイント |
+| request / response | リクエスト / レスポンス |
+| header | ヘッダー |
+| body | ボディ |
+| status code | ステータスコード |
+| query parameters | クエリパラメーター |
+| request signature | リクエストシグネチャ |
+| hash | ハッシュ |
+| cache, cached | キャッシュ、キャッシュされた |
+| replay | リプレイ |
+| retry | リトライ |
+| (storage) backend | （ストレージ）バックエンド |
+| lock | ロック |
+| lease | リース |
+| owner token | 所有者トークン |
+| take / hold / release a lock | ロックを取得 / 保持 / 解放する |
+| refresh a lock | 更新する |
+| take over a key | 引き継ぐ |
+| expire | 期限が切れる、期限切れになる |
+| exception / raise | 例外 / 送出する |
+| exception handler | ハンドラー |
+| default | デフォルト |
+| timeout | タイムアウト |
+| worker thread / threadpool | ワーカースレッド / スレッドプール |
+| event loop | イベントループ |
+| process | プロセス |
+| concurrency | 同時実行 |
+| connection / connection pool | 接続 / コネクションプール |
+| server / client | サーバー / クライアント |
+| user / tenant | ユーザー / テナント |
+| credentials | 認証情報 |
+| command (Redis) | コマンド |
+| reply (Redis) | 応答 |
+| Lua scripting / script | Lua スクリプト |
+| transaction | トランザクション |
+| fallback | フォールバック |
+| permission | 権限 |
+| prefix | プレフィックス |
+| slot / hash tag | スロット（slot） / ハッシュタグ（hash tag） |
+| persistence / failover / replica / eviction | 永続化 / フェイルオーバー / レプリカ / エビクション |
+| side effect | 副作用 |
+| exactly once | 厳密に 1 回だけ |
+| streaming / file response | ストリーミングレスポンス / ファイルレスポンス |
+| sync / async | 同期 / 非同期 |
+| in-memory | インメモリ |
+| dependency (FastAPI) | 依存関係 |
+| pre-release / release candidate | プレリリース / リリース候補 |
+| changelog | 変更履歴 |
+| compatibility | 互換性 |
+| log (an error) | ログに記録する |
+| best effort | ベストエフォート |
+| stall, stalled | 停止する、停止した |
+| OpenAPI schema | OpenAPI スキーマ |
+| parameter (of a function) | 引数 |
