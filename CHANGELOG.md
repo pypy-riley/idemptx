@@ -9,6 +9,11 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as
+  much memory for cached responses as they take now, or pass `key_ttl=300` to keep the old default.
+
 ### Added
 
 - `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
@@ -36,6 +41,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
     `logger` are annotated, so that `pyright --verifytypes idemptx` finds the public API fully typed (100%, from
     59.6%).
+- **Behavior change:** `key_ttl` defaults to 3600 seconds (1 hour) instead of 300 (5 minutes), the default in
+  0.3.0rc1 and 0.2.x. Five minutes covered a client's automatic retries, but a request resent after a longer outage,
+  or submitted again by the user a few minutes later, ran the endpoint again. Responses now stay cached 12 times as
+  long, so Redis holds up to 12 times as many of them: within an hour of the upgrade, the memory they take grows to up
+  to 12 times what it was (it is about cached responses per second × memory per response × `key_ttl`). To keep the
+  old default, pass `key_ttl=300`.
 
 ## [0.3.0rc1] - 2026-12-12
 

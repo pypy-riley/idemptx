@@ -111,7 +111,7 @@ A handler you register yourself for one of these exceptions takes precedence ove
 
 The example lists every option in the order of `idempotent()`'s parameters.
 
-- `key_ttl` (default `300`): Seconds a completed response stays cached for replay. Must be > 0.
+- `key_ttl` (default `3600`, i.e. 1 hour): Seconds a completed response stays cached for replay. Must be > 0.
 - `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds
   (checked every 0.1 s): its cached response is replayed as soon as it appears, and if that request releases the key
   without caching one (it failed, or its response is not cached), this request takes over the key and runs the
@@ -349,7 +349,7 @@ transaction, or with fencing tokens checked by that system.
   and the retry reaches Redis after the response that the first attempt stored has expired, it stores the response
   again for a full `key_ttl`, unless another request holds the key or has stored a response by then. That only takes
   a retry delayed by longer than what was left of `key_ttl`, by the client's retries and backoff or a stalled
-  process, so it can happen with any `key_ttl`, the default 300 s included: idemptx does not limit how long a cache
+  process, so it can happen with any `key_ttl`, the default 3600 s included: idemptx does not limit how long a cache
   write takes.
 - **Custom backends** must follow the lock contract in `src/idemptx/backend/base.py`: compare the owner token
   atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
