@@ -49,22 +49,24 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and, before publishing, on releases:
 
 - **Lint**: `make lint`.
-- **Test**, ten jobs, named after what they install: a Python version, a redis-py version (4.5.5, the newest 5.x,
-  6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a FastAPI version
-  (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI version, and
-  redis-py 4.5.5 and `latest` each run with each FastAPI version and each Redis server. Each job installs its
-  versions as above, runs `pip check`, prints the versions under test and runs `make test-cov` against its Redis
-  server. It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
-  fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs the scripts.
-- **Build**, on Python 3.10 and 3.13: the wheel is installed into a clean virtualenv and imported, and the redis
-  requirement in its metadata is checked.
+- **Test**, twelve jobs, named after what they install: a Python version (3.10 to 3.15), a redis-py version (4.5.5,
+  the newest 5.x, 6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a
+  FastAPI version (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
+  version and with redis-py `latest`, and redis-py 4.5.5 and `latest` each run with each FastAPI version, each Redis
+  server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
+  test and runs `make test-cov` against its Redis server. It also checks that `lupa` is not installed: without it
+  fakeredis rejects Lua scripts, so the fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs
+  the scripts.
+- **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
+  virtualenv and imported, and the redis requirement in its metadata is checked.
 
 ### redis-py canary
 
 `.github/workflows/redis-canary.yml` runs every Monday, and on demand (**Actions → redis-py canary → Run workflow**).
-On Python 3.13 and `redis:latest`, it tests the newest FastAPI and the newest redis-py, pre-releases included, even
-one that the range in `pyproject.toml` excludes. Its purpose is to keep the upper bound of the redis dependency from
-falling behind, as `<6.0` once did: the betas of a new redis-py major show up here weeks before its release.
+On Python 3.15, the newest Python that CI tests, and `redis:latest`, it tests the newest FastAPI and the newest
+redis-py, pre-releases included, even one that the range in `pyproject.toml` excludes. Its purpose is to keep the
+upper bound of the redis dependency from falling behind, as `<6.0` once did: the betas of a new redis-py major show
+up here weeks before its release.
 
 - If it fails, find out what the new redis-py changed, and fix idemptx or the tests.
 - If it passes with a redis-py the range excludes, the run shows a notice saying so: time to widen the range (see

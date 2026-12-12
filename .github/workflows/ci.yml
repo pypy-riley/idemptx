@@ -45,17 +45,20 @@ jobs:
         # "latest" is the newest release that pyproject.toml allows on that Python; a version pins it (5.* is the
         # newest 5.x). Every pair of Python and FastAPI, of redis-py 4.5.5 or latest and Redis server 7 or 8, and of
         # the lowest and newest redis-py and FastAPI runs at least once, and each redis-py major in between once.
+        # The newest Python runs both redis-py 4.5.5 and latest, and every Python runs latest.
         include:
           - {python: '3.10', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
-          - {python: '3.13', redis-py: '4.5.5', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.14', redis-py: '4.5.5', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.15', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
           - {python: '3.11', redis-py: '5.*', fastapi: 'latest', redis-server: '7'}
           - {python: '3.12', redis-py: '6.*', fastapi: '0.110.1', redis-server: '8'}
-          - {python: '3.10', redis-py: '7.*', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.13', redis-py: '7.*', fastapi: 'latest', redis-server: '8'}
           - {python: '3.10', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
           - {python: '3.11', redis-py: 'latest', fastapi: '0.110.1', redis-server: '8'}
           - {python: '3.12', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
           - {python: '3.13', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
-          - {python: '3.13', redis-py: 'latest', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.14', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
+          - {python: '3.15', redis-py: 'latest', fastapi: 'latest', redis-server: '8'}
     services:
       redis:
         image: redis:${{ matrix.redis-server }}-alpine
@@ -128,7 +131,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.13']
+        python-version: ['3.10', '3.15']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

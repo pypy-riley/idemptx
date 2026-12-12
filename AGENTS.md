@@ -72,7 +72,7 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   otherwise.
 - Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.10.
   Run `make format` and `make lint` before committing.
-- Code must run on Python 3.10 (CI tests 3.10–3.13): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
+- Code must run on Python 3.10 (CI tests 3.10–3.15): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
   `asyncio.TaskGroup` in `src/` or `tests/`.
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check

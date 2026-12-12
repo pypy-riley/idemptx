@@ -2209,11 +2209,29 @@ DOCUMENTED_ACL_RULES = {
 }
 
 
+# Where the README lists them: the rules of its `ACL SETUSER` example, and the permissions the WATCH/MULTI fallback
+# needs "in place of" the scripting ones.
+README_ACL_SETUSER = re.compile(r'^ *ACL SETUSER \S+ (.*)$', re.MULTILINE)
+README_ACL_FALLBACK = re.compile(r'needs\s+`([^`]*)`\s+in\s+place\s+of\s+`([^`]*)`')
+
+
 def test_readme_lists_the_acl_permissions_that_are_tested():
+    """The README lists exactly the tested permissions: none missing and none extra, in any order."""
     readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
-    assert f'~idempotency:* {" ".join(DOCUMENTED_ACL_RULES["lua"])}' in readme
-    fallback_only = [rule for rule in DOCUMENTED_ACL_RULES['watch-fallback'] if rule not in DOCUMENTED_ACL_RULES['lua']]
-    assert f'`{" ".join(fallback_only)}`' in readme
+    lua, fallback = set(DOCUMENTED_ACL_RULES['lua']), set(DOCUMENTED_ACL_RULES['watch-fallback'])
+
+    examples = README_ACL_SETUSER.findall(readme)
+    assert len(examples) == 1, examples
+    rules = examples[0].split()
+    assert 'on' in rules
+    default_prefix = inspect.signature(RedisBackend).parameters['prefix'].default
+    assert [rule for rule in rules if rule.startswith('~')] == [f'~{default_prefix}*']
+    assert {rule for rule in rules if rule != 'on' and not rule.startswith(('>', '~'))} == lua
+
+    replacements = README_ACL_FALLBACK.findall(readme)
+    assert len(replacements) == 1, replacements
+    added, replaced = (set(listed.split()) for listed in replacements[0])
+    assert (added, replaced) == (fallback - lua, lua - fallback)
 
 
 @pytest.mark.asyncio
