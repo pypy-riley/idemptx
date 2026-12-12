@@ -875,6 +875,10 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
     def raises(request: Request) -> str:
         raise ValueError(f'no tenant for {SECRET_ID}')
 
+    def raises_unicode_error(request: Request) -> str:
+        # Raised by the function itself, so 'raised': the check of the result's encoding is not what failed.
+        return str.encode(f'user-v1:{SECRET_ID}{LONE_SURROGATE}', 'utf-8').decode()
+
     def returning(value):
         return lambda request: value
 
@@ -889,6 +893,7 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
         'lone-surrogate': returning(f'user-v1:{SECRET_ID}{LONE_SURROGATE}'),
         'surrogate-pair': returning(f'user-v1:{SECRET_ID}{SURROGATE_PAIR}'),
         'raises': raises,
+        'raises-unicode-error': raises_unicode_error,
         'future-after-one-await': returns_nested_future,
         'coroutine-after-one-await': returns_coroutine,
     }[case]
@@ -905,6 +910,7 @@ FAILURES = {
     'lone-surrogate': ('invalid unicode', 'str'),
     'surrogate-pair': ('invalid unicode', 'str'),
     'raises': ('raised', 'ValueError'),
+    'raises-unicode-error': ('raised', 'UnicodeEncodeError'),
     'future-after-one-await': ('wrong type', 'Future'),
     'coroutine-after-one-await': ('wrong type', 'coroutine'),
 }
@@ -1199,6 +1205,17 @@ def scope_with_query_default(request: Request, tenant: str = Query('acme')) -> s
     return f'tenant-v1:{tenant}'
 
 
+def scope_with_unresolvable_annotation(request: Request, prefix: 'NotDefinedAnywhere' = 'user-v1') -> str:  # noqa: F821
+    return f'{prefix}:{request.state.user.id}'
+
+
+def scope_with_unresolvable_annotation_and_marker(
+    request: Request,
+    tenant: 'NotDefinedAnywhere' = Header(),  # noqa: F821
+) -> str:
+    return f'tenant-v1:{tenant}'
+
+
 class CallableWithMarker:
     def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
         return f'tenant-v1:{x_tenant_id}'
@@ -1228,6 +1245,7 @@ NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
         (lambda: scope_with_header_default, NOT_A_DEPENDENCY),
         (lambda: scope_with_query_default, NOT_A_DEPENDENCY),
         (lambda: partial(scope_with_header_default), NOT_A_DEPENDENCY),
+        (lambda: scope_with_unresolvable_annotation_and_marker, NOT_A_DEPENDENCY),
         (CallableWithMarker, NOT_A_DEPENDENCY),
         *[(lambda scope=scope: scope, NOT_A_DEPENDENCY) for scope in key_scope_markers.SCOPES_WITH_MARKERS.values()],
     ],
@@ -1248,6 +1266,7 @@ NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
         'header-default',
         'query-default',
         'partial-with-header-default',
+        'unresolvable-annotation-with-header-default',
         'callable-object-with-header-default',
         *[f'future-{name}' for name in key_scope_markers.SCOPES_WITH_MARKERS],
     ],
@@ -1284,9 +1303,10 @@ class WithoutSignature:
     [
         lambda request, prefix='user-v1': f'{prefix}:{request.state.user.id}',
         key_scope_markers.annotated_plain_metadata,
+        scope_with_unresolvable_annotation,
         WithoutSignature(),
     ],
-    ids=['optional-parameter', 'future-annotated-plain-metadata', 'no-signature'],
+    ids=['optional-parameter', 'future-annotated-plain-metadata', 'unresolvable-annotation', 'no-signature'],
 )
 async def test_functions_that_take_the_request_alone_are_accepted(scope):
     app, runs = user_app(InMemoryBackend(), 'async', key_scope=scope)
