@@ -13,7 +13,7 @@ import pytest_asyncio
 from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
-from idemptx.decorator import idempotent
+from idemptx.decorator import _storage_key, idempotent
 from idemptx.exceptions import IdempotencyException, RequestInProgressException, install_exception_handlers
 from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
 from pydantic import BaseModel, ConfigDict
@@ -83,6 +83,11 @@ def passthrough(func):
         return await func(*args, **kwargs)
 
     return wrapper
+
+
+def storage_key(path: str, idempotency_key: str = 'key-1') -> str:
+    """The backend key the decorator uses for a POST to `path` with `idempotency_key`."""
+    return _storage_key('POST', path, idempotency_key)
 
 
 async def maybe_await(value):
@@ -749,7 +754,8 @@ async def test_streaming_and_file_responses_are_not_cached_and_warn_once(client,
     assert [response.content for response in responses] == [content] * 3
     assert [response.headers['X-Idempotency-Status'] for response in responses] == ['new'] * 3
     assert calls[url.lstrip('/')] == 3
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    # Only idemptx.responses: the Redis backends may also warn once that the server cannot run Lua scripts.
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'idemptx.responses']
     assert len(warnings) == 1
     assert 'cannot be replayed' in warnings[0].getMessage()
 
@@ -814,7 +820,7 @@ async def test_missing_key_and_request_in_progress_status_codes(client, backend,
     assert missing.status_code == 400
     assert missing.json() == {'detail': 'Missing Idempotency-Key'}
 
-    assert await maybe_await(backend.acquire_lock('idempotency:/dict:key-1', ttl=60))
+    assert await maybe_await(backend.acquire_lock(storage_key('/dict'), ttl=60, token='another-request'))
     in_progress = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
     assert in_progress.status_code == 409
     assert in_progress.headers['Retry-After'] == str(RequestInProgressException.default_retry_after)
@@ -936,7 +942,7 @@ async def test_missing_request_parameter_raises(client):
 async def test_cache_record_is_versioned_and_json_serializable(client, backend):
     await client.post('/cookies', headers={'Idempotency-Key': 'key-1'})
 
-    record = await maybe_await(backend.get('idempotency:/cookies:key-1'))
+    record = await maybe_await(backend.get(storage_key('/cookies')))
 
     assert record['version'] == 2
     assert record['status_code'] == 200
@@ -957,7 +963,7 @@ LEGACY_RECORD = {
 
 
 async def test_legacy_record_is_replayed_without_signature_validation(client, backend, calls):
-    await maybe_await(backend.set('idempotency:/legacy-no-validation:key-1', LEGACY_RECORD, ttl=60))
+    await maybe_await(backend.set(storage_key('/legacy-no-validation'), LEGACY_RECORD, ttl=60))
 
     response = await client.post('/legacy-no-validation', headers={'Idempotency-Key': 'key-1'})
 
@@ -970,7 +976,7 @@ async def test_legacy_record_is_replayed_without_signature_validation(client, ba
 
 
 async def test_legacy_record_conflicts_when_validating_signature(client, backend, calls):
-    await maybe_await(backend.set('idempotency:/dict:key-1', LEGACY_RECORD, ttl=60))
+    await maybe_await(backend.set(storage_key('/dict'), LEGACY_RECORD, ttl=60))
 
     response = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
 
