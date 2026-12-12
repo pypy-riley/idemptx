@@ -7,7 +7,7 @@ import math
 import numbers
 import time
 import uuid
-from collections.abc import Callable, Container, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 from functools import partial, wraps
 from operator import itemgetter
 from typing import Annotated, Any, Literal, TypeVar
@@ -38,8 +38,12 @@ _ON_CACHE_ERROR_CHOICES = ('hold_lock', 'release_lock')
 
 # Seconds between cache/lock polls while waiting for another request with the same key.
 _WAIT_POLL_INTERVAL = 0.1
-# The lock is refreshed every lock_ttl / _HEARTBEAT_DIVISOR seconds while the handler runs.
+# The lock is refreshed every lock_ttl / _HEARTBEAT_DIVISOR seconds from the moment it is acquired.
 _HEARTBEAT_DIVISOR = 3
+# A lease is trusted until lock_ttl * (1 - _LEASE_SAFETY_FRACTION) after its last acquire/refresh was sent.
+_LEASE_SAFETY_FRACTION = 0.1
+# How many times a request re-claims the key after finding its lease lost before the handler started.
+_MAX_CLAIM_ATTEMPTS = 3
 # Worker threads available per event loop to synchronous backend calls. Kept apart from AnyIO's default
 # limiter, which Starlette also uses for sync endpoints, so busy endpoints cannot starve lock heartbeats.
 _BACKEND_THREAD_LIMIT = 40
@@ -180,9 +184,12 @@ async def _replay_or_acquire_lock(
     interval: float = _WAIT_POLL_INTERVAL,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = asyncio.sleep,
+    on_acquired: Callable[[float], None] | None = None,
 ) -> Response | None:
     """
     Returns the cached response for cache_key, or acquires its lock with `lock_token`.
+
+    `on_acquired`, if given, is called with the clock() time at which the successful acquire was sent.
 
     While another request holds the lock, keeps polling for up to `timeout` seconds: each round
     checks the cache, then retries the lock, so a holder that fails or releases without caching hands
@@ -212,7 +219,10 @@ async def _replay_or_acquire_lock(
             raise RequestInProgressException('Request is being processed. Try again later.')
         first_round = False
 
+        sent_at = clock()
         if await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lock_ttl, token=lock_token):
+            if on_acquired is not None:
+                on_acquired(sent_at)
             return None
 
         remaining = deadline - clock()
@@ -221,29 +231,105 @@ async def _replay_or_acquire_lock(
         await sleep(min(interval, remaining))
 
 
-async def _keep_lock_alive(
-    storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, lock_token: str, lock_ttl: float
-) -> None:
+class _Lease:
     """
-    Refreshes the lock every lock_ttl / 3 seconds so a handler running longer than lock_ttl keeps it.
+    This request's hold on the lock, managed from the moment it is acquired until it is released.
 
-    Runs until cancelled. Stops early if the lock is no longer owned by this request.
+    The lock is trusted until `sent_at + ttl - margin`, where sent_at is when the last successful acquire
+    or refresh was sent: the backend cannot have set an earlier expiry than that. The margin (ttl / 10)
+    covers clock drift between this process and the backend. The lease is lost for good as soon as a
+    refresh reports that the lock is gone or belongs to another request.
     """
-    interval = lock_ttl / _HEARTBEAT_DIVISOR
+
+    def __init__(
+        self,
+        storage_backend: StorageBackend | AsyncStorageBackend,
+        key: str,
+        ttl: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.storage_backend = storage_backend
+        self.key = key
+        self.ttl = ttl
+        self.token = uuid.uuid4().hex
+        self.lost = False
+        self._clock = clock
+        self._margin = ttl * _LEASE_SAFETY_FRACTION
+        self._valid_until = -math.inf
+
+    def renewed(self, sent_at: float) -> None:
+        """Records a successful acquire or refresh that was sent at `sent_at`."""
+        self._valid_until = max(self._valid_until, sent_at + self.ttl - self._margin)
+
+    @property
+    def valid(self) -> bool:
+        return not self.lost and self._clock() < self._valid_until
+
+    async def refresh(self) -> bool:
+        """Extends the lock if this request still owns it; marks the lease lost otherwise."""
+        sent_at = self._clock()
+        if await _call_backend(self.storage_backend, 'refresh_lock', self.key, ttl=self.ttl, token=self.token):
+            self.renewed(sent_at)
+            return True
+        self.lost = True
+        return False
+
+    async def confirm(self) -> bool:
+        """Checks with the backend that the lock is still ours and that the lease has not run out locally."""
+        return await self.refresh() and self.valid
+
+    async def release(self) -> None:
+        """Releases the lock without letting a backend failure replace the handler's result or exception."""
+        try:
+            released = await _call_backend(self.storage_backend, 'release_lock', self.key, token=self.token)
+        except Exception:
+            logger.exception('Failed to release idempotency lock %s; it will expire after lock_ttl.', self.key)
+            return
+        if not released:
+            logger.warning(
+                'Idempotency lock %s was no longer held by this request on release (it expired or was taken over).',
+                self.key,
+            )
+
+    async def hold(self) -> None:
+        """
+        Keeps the lock for a full lock_ttl from now instead of releasing it, so retries get
+        RequestInProgressException rather than running the handler again.
+        """
+        try:
+            held = await self.refresh()
+        except Exception:
+            logger.exception('Failed to extend idempotency lock %s; it will expire after lock_ttl.', self.key)
+            return
+        if not held:
+            logger.warning(
+                'Could not hold idempotency lock %s: it is no longer held by this request, '
+                'so a retry may run the handler again.',
+                self.key,
+            )
+
+
+async def _keep_lock_alive(lease: _Lease) -> None:
+    """
+    Refreshes the lease every lock_ttl / 3 seconds, so a request keeps the lock for as long as it works on it.
+
+    Runs until cancelled. A refresh error is logged and retried on the next beat (the lease keeps its last
+    known expiry); a refresh that finds the lock gone marks the lease lost and stops the heartbeat.
+    """
+    interval = lease.ttl / _HEARTBEAT_DIVISOR
     while True:
         await asyncio.sleep(interval)
         try:
-            still_owner = await _call_backend(
-                storage_backend, 'refresh_lock', cache_key, ttl=lock_ttl, token=lock_token
-            )
+            renewed = await lease.refresh()
         except Exception:
-            logger.exception('Failed to refresh idempotency lock %s; retrying in %.3fs.', cache_key, interval)
+            logger.exception('Failed to refresh idempotency lock %s; retrying in %.3fs.', lease.key, interval)
             continue
-        if not still_owner:
+        if not renewed:
             logger.error(
-                'Lost idempotency lock %s before the handler finished; '
+                'Lost idempotency lock %s before the request finished; '
                 'another request with the same key may be running concurrently.',
-                cache_key,
+                lease.key,
             )
             return
 
@@ -254,33 +340,68 @@ async def _stop_heartbeat(heartbeat: asyncio.Task) -> None:
     await asyncio.wait({heartbeat})
 
 
-async def _release_lock(storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, lock_token: str) -> None:
+async def _run_under_lease(
+    lease: _Lease,
+    call: Callable[[], Awaitable[Response]],
+    *,
+    response_capture: ResponseCapture,
+    idempotency_key: str,
+    req_signature: str | None,
+    validate: bool,
+    key_ttl: float,
+    on_cache_error: OnCacheError,
+) -> Response | None:
     """
-    Releases the lock without letting a backend failure replace the handler's result or exception.
-    """
-    try:
-        released = await _call_backend(storage_backend, 'release_lock', cache_key, token=lock_token)
-    except Exception:
-        logger.exception('Failed to release idempotency lock %s; it will expire after lock_ttl.', cache_key)
-        return
-    if not released:
-        logger.warning(
-            'Idempotency lock %s was no longer held by this request on release (it expired or was taken over).',
-            cache_key,
-        )
+    Runs the endpoint while holding `lease` and caches its response.
 
+    `call` runs the endpoint and renders its return value into the final Response.
 
-async def _hold_lock(
-    storage_backend: StorageBackend | AsyncStorageBackend, cache_key: str, lock_token: str, lock_ttl: float
-) -> None:
+    Returns None, without running the endpoint, if the lease turns out to be lost before it could start.
     """
-    Keeps the lock for a full lock_ttl from now instead of releasing it, so retries get
-    RequestInProgressException rather than running the handler again.
-    """
+    storage_backend, cache_key = lease.storage_backend, lease.key
+    heartbeat = asyncio.create_task(_keep_lock_alive(lease), name=f'idemptx-heartbeat:{cache_key}')
+    hold_lock = False
     try:
-        await _call_backend(storage_backend, 'refresh_lock', cache_key, ttl=lock_ttl, token=lock_token)
-    except Exception:
-        logger.exception('Failed to extend idempotency lock %s after a cache write failure.', cache_key)
+        # Another request may have cached its response between our first check and acquiring the lock.
+        cached_response = await _get_cached_response(storage_backend, cache_key, req_signature, validate=validate)
+        if cached_response:
+            return cached_response
+
+        # The lock may have expired while we were acquiring it or checking the cache, and another request
+        # may have taken it over: only start the endpoint while the lease is confirmed.
+        if not await lease.confirm():
+            logger.warning('Idempotency lock %s expired before the handler started; claiming the key again.', cache_key)
+            return None
+
+        response = await call()
+        response.headers['Idempotency-Key'] = idempotency_key
+        if req_signature is not None:
+            response.headers['X-Idempotency-Signature'] = req_signature
+
+        # A response that is not cached at all (record is None: status code not in cache_status_codes,
+        # streaming or file response) releases the lock normally. A failure to store one that is cached
+        # is reported here, so that on_cache_error decides what happens to the lock.
+        try:
+            record = response_capture.capture(response, req_signature)
+            if record is not None:
+                await _call_backend(storage_backend, 'set', cache_key, record, ttl=key_ttl)
+        except Exception:
+            hold_lock = on_cache_error == 'hold_lock'
+            logger.exception(
+                'Failed to cache idempotent response for %s; %s.',
+                cache_key,
+                'holding the lock until lock_ttl expires' if hold_lock else 'releasing the lock',
+            )
+
+        response.headers['X-Idempotency-Status'] = 'new'
+        return response
+
+    finally:
+        await _stop_heartbeat(heartbeat)
+        if hold_lock:
+            await lease.hold()
+        else:
+            await lease.release()
 
 
 def idempotent(  # noqa: C901
@@ -329,14 +450,14 @@ def idempotent(  # noqa: C901
         raise TypeError('signature_headers must be a sequence of header names, not a string')
     _validate_options(key_ttl, lock_ttl, wait_timeout, on_cache_error)
 
-    def decorator(func: F) -> F:  # noqa: C901
+    def decorator(func: F) -> F:
         is_async = _is_async_callable(func)
         response_capture = ResponseCapture(
             endpoint_name=f'{func.__module__}.{func.__qualname__}', cache_status_codes=cache_status_codes
         )
 
         @wraps(func)
-        async def wrapper(*args, **kwargs):  # noqa: C901
+        async def wrapper(*args, **kwargs):
             sub_response = pop_sub_response(kwargs, sub_response_parameter)
             request = _find_request(args, kwargs)
             if request is None:
@@ -356,61 +477,40 @@ def idempotent(  # noqa: C901
             )
             cache_key = _storage_key(request.method, request.url.path, idempotency_key)
 
-            lock_token = uuid.uuid4().hex
-            cached_response = await _replay_or_acquire_lock(
-                storage_backend,
-                cache_key,
-                lock_token,
-                lock_ttl,
-                req_signature,
-                validate=validate_signature,
-                timeout=wait_timeout,
-            )
-            if cached_response:
-                return cached_response
+            async def call_endpoint() -> Response:
+                result = await _call_endpoint(func, is_async, args, kwargs)
+                return await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
 
-            heartbeat = None
-            hold_lock = False
-            try:
-                # Another request may have cached its response between our first check and acquiring the lock.
-                cached_response = await _get_cached_response(
-                    storage_backend, cache_key, req_signature, validate=validate_signature
+            deadline = time.monotonic() + wait_timeout
+            for _ in range(_MAX_CLAIM_ATTEMPTS):
+                lease = _Lease(storage_backend, cache_key, lock_ttl)
+                cached_response = await _replay_or_acquire_lock(
+                    storage_backend,
+                    cache_key,
+                    lease.token,
+                    lock_ttl,
+                    req_signature,
+                    validate=validate_signature,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    on_acquired=lease.renewed,
                 )
                 if cached_response:
                     return cached_response
 
-                heartbeat = asyncio.create_task(_keep_lock_alive(storage_backend, cache_key, lock_token, lock_ttl))
-                result = await _call_endpoint(func, is_async, args, kwargs)
-                response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
-                response.headers['Idempotency-Key'] = idempotency_key
-                if req_signature is not None:
-                    response.headers['X-Idempotency-Signature'] = req_signature
+                response = await _run_under_lease(
+                    lease,
+                    call_endpoint,
+                    response_capture=response_capture,
+                    idempotency_key=idempotency_key,
+                    req_signature=req_signature,
+                    validate=validate_signature,
+                    key_ttl=key_ttl,
+                    on_cache_error=on_cache_error,
+                )
+                if response is not None:
+                    return response
 
-                # A response that is not cached at all (record is None: status code not in cache_status_codes,
-                # streaming or file response) releases the lock normally. A failure to store one that is cached
-                # is reported here, so that on_cache_error decides what happens to the lock.
-                try:
-                    record = response_capture.capture(response, req_signature)
-                    if record is not None:
-                        await _call_backend(storage_backend, 'set', cache_key, record, ttl=key_ttl)
-                except Exception:
-                    hold_lock = on_cache_error == 'hold_lock'
-                    logger.exception(
-                        'Failed to cache idempotent response for %s; %s.',
-                        cache_key,
-                        'holding the lock until lock_ttl expires' if hold_lock else 'releasing the lock',
-                    )
-
-                response.headers['X-Idempotency-Status'] = 'new'
-                return response
-
-            finally:
-                if heartbeat is not None:
-                    await _stop_heartbeat(heartbeat)
-                if hold_lock:
-                    await _hold_lock(storage_backend, cache_key, lock_token, lock_ttl)
-                else:
-                    await _release_lock(storage_backend, cache_key, lock_token)
+            raise RequestInProgressException('Request is being processed. Try again later.')
 
         # Name of the hidden Response parameter added for FastAPI, None if the endpoint declares its own.
         sub_response_parameter = expose_sub_response(wrapper, func)

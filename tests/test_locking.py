@@ -322,6 +322,135 @@ async def test_concurrent_requests_with_same_key_run_handler_once(backend):
     assert all(r.json() == {'call': 1} for r in responses)
 
 
+@pytest.mark.asyncio
+async def test_recheck_reply_crossing_lease_expiry_replays_newer_result():
+    clock = FakeClock()
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+    a_rechecking = asyncio.Event()
+    resume_a = asyncio.Event()
+
+    async def pause_recheck(info):
+        if info.index == 2:  # A's re-check after acquiring the lock has read a miss
+            a_rechecking.set()
+            await wait_for(resume_a)
+
+    hooked.after['get'] = pause_recheck
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, lock_ttl=30)) as client:
+        task_a = asyncio.create_task(send(client, 'slow-recheck'))
+        await wait_for(a_rechecking)
+        clock.advance(31)  # A's lease runs out while its re-check reply is in flight
+        resp_b = await send(client, 'slow-recheck')
+        resume_a.set()
+        resp_a = await task_a
+        replay = await send(client, 'slow-recheck')
+
+    assert status(resp_b) == 'new'
+    assert status(resp_a) == 'hit'
+    assert resp_a.json() == resp_b.json() == replay.json() == {'call': 1}
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_acquire_reply_crossing_lease_expiry_does_not_start_handler():
+    clock = FakeClock()
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+    a_acquired = asyncio.Event()
+    resume_a = asyncio.Event()
+
+    async def pause_first_grant(info):
+        if info.result is True and not a_acquired.is_set():
+            a_acquired.set()
+            await wait_for(resume_a)
+
+    hooked.after['acquire_lock'] = pause_first_grant
+    handler = Handler()
+    gate_b = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, lock_ttl=30)) as client:
+        task_a = asyncio.create_task(send(client, 'slow-grant'))
+        await wait_for(a_acquired)
+        clock.advance(31)  # the lock A was granted expires before A hears about it
+        task_b = asyncio.create_task(send(client, 'slow-grant'))
+        await wait_for(handler.started[1])  # B took the expired lock and is running
+        resume_a.set()
+        resp_a = await task_a
+        gate_b.set()
+        resp_b = await task_b
+
+    assert is_in_progress(resp_a)
+    assert status(resp_b) == 'new'
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_starts_as_soon_as_lock_is_acquired():
+    hooked = HookedBackend(InMemoryBackend())
+    rechecking = asyncio.Event()
+    resume = asyncio.Event()
+    refreshed_while_rechecking = asyncio.Event()
+
+    async def pause_recheck(info):
+        if info.index == 2:
+            rechecking.set()
+            await wait_for(resume)
+
+    async def note_refresh(info):
+        if rechecking.is_set() and not resume.is_set():
+            refreshed_while_rechecking.set()
+
+    hooked.after['get'] = pause_recheck
+    hooked.after['refresh_lock'] = note_refresh
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
+        task = asyncio.create_task(send(client, 'beat-early'))
+        await wait_for(rechecking)
+        await wait_for(refreshed_while_rechecking)
+        resume.set()
+        resp = await task
+
+    assert status(resp) == 'new'
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_lease_is_invalid_when_refresh_reply_arrives_after_it_would_have_expired():
+    clock = FakeClock()
+    hooked = HookedBackend(InMemoryBackend())
+    lease = decorator_module._Lease(hooked, 'k', 10, clock=clock)
+    assert hooked.inner.acquire_lock('k', ttl=10, token=lease.token)
+    lease.renewed(clock())
+    assert lease.valid
+
+    async def slow_reply(info):
+        clock.advance(9.5)  # the backend extended the lock, but its reply took 9.5s of our 10s lease
+
+    hooked.after['refresh_lock'] = slow_reply
+
+    assert await lease.confirm() is False
+    assert lease.lost is False  # the backend still had our lock; it is just not safe to start work on it
+    assert lease.valid is False
+
+
+@pytest.mark.asyncio
+async def test_request_gives_up_when_every_claimed_lease_is_lost_before_starting():
+    class LeaseLosingBackend(InMemoryBackend):
+        def refresh_lock(self, key, ttl, token):
+            return False  # the lock always vanishes between acquiring it and confirming it
+
+    hooked = HookedBackend(LeaseLosingBackend())
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        resp = await send(client, 'flapping')
+
+    assert is_in_progress(resp)
+    assert handler.calls == 0
+    assert hooked.counts['acquire_lock'] == decorator_module._MAX_CLAIM_ATTEMPTS
+
+
 # --------------------------------------------------------------------------- 2. lock ownership, lock_ttl, heartbeat
 
 
@@ -394,7 +523,7 @@ async def test_expired_holder_cannot_release_lock_of_next_holder():
 
 @pytest.mark.asyncio
 async def test_heartbeat_keeps_lock_while_handler_outlives_lock_ttl():
-    lock_ttl = 0.03  # heartbeat every 10ms of real time
+    lock_ttl = 0.3  # heartbeat every 100ms of real time
     clock = FakeClock()
     hooked = HookedBackend(ClockedMemoryBackend(clock))
     refresh_results = []
@@ -435,8 +564,12 @@ async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(ca
     hooked = HookedBackend(storage)
     lost = asyncio.Event()
 
+    handler = Handler()
+    gate = handler.block(1)
+
     async def hand_lock_to_someone_else(info):
-        storage._locks[info.args[0]] = (time.monotonic() + 60, 'someone-else')
+        if handler.started[1].is_set():  # a heartbeat beat, not the check before the handler starts
+            storage._locks[info.args[0]] = (time.monotonic() + 60, 'someone-else')
 
     async def note_result(info):
         if info.result is False:
@@ -444,17 +577,15 @@ async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(ca
 
     hooked.before['refresh_lock'] = hand_lock_to_someone_else
     hooked.after['refresh_lock'] = note_result
-    handler = Handler()
-    gate = handler.block(1)
 
-    async with client_for(build_app(hooked, handler, lock_ttl=0.03)) as client:
+    async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
         task = asyncio.create_task(send(client, 'lost'))
         await wait_for(lost)
         gate.set()
         resp = await task
 
     assert status(resp) == 'new'
-    assert hooked.counts['refresh_lock'] == 1  # the heartbeat stops once ownership is lost
+    assert hooked.counts['refresh_lock'] == 2  # the pre-handler check, then one beat: it stops once the lock is lost
     assert logged(caplog, 'Lost idempotency lock')
     assert logged(caplog, 'was no longer held by this request')
     assert [entry[1] for entry in storage._locks.values()] == ['someone-else']
@@ -465,20 +596,23 @@ async def test_heartbeat_survives_refresh_errors(caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     hooked = HookedBackend(InMemoryBackend())
     refreshed = asyncio.Event()
+    handler = Handler()
+    gate = handler.block(1)
+    failed = []
 
-    async def fail_first(info):
-        if info.index == 1:
+    async def fail_first_beat(info):
+        if handler.started[1].is_set() and not failed:
+            failed.append(info.index)
             raise ConnectionError('redis blip')
 
     async def note_success(info):
-        refreshed.set()
+        if failed:
+            refreshed.set()
 
-    hooked.before['refresh_lock'] = fail_first
+    hooked.before['refresh_lock'] = fail_first_beat
     hooked.after['refresh_lock'] = note_success
-    handler = Handler()
-    gate = handler.block(1)
 
-    async with client_for(build_app(hooked, handler, lock_ttl=0.03)) as client:
+    async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
         task = asyncio.create_task(send(client, 'blip'))
         await wait_for(refreshed)
         gate.set()
@@ -553,8 +687,13 @@ async def test_cache_write_failure_with_release_lock_policy_is_fail_open(backend
 async def test_cache_write_failure_still_returns_response_when_holding_lock_fails(caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     hooked = HookedBackend(InMemoryBackend())
+
+    async def storage_down_after_cache_write(info):
+        if hooked.counts['set']:
+            raise RuntimeError('storage down')
+
     hooked.before['set'] = _storage_down
-    hooked.before['refresh_lock'] = _storage_down
+    hooked.before['refresh_lock'] = storage_down_after_cache_write
     handler = Handler()
 
     async with client_for(build_app(hooked, handler)) as client:
