@@ -45,6 +45,37 @@ one, and how to switch a running deployment.
     its raw headers): store it and return it as it is.
   - The methods of a sync backend now run in worker threads, up to 40 at a time per event loop, instead of on the
     event loop: they must be thread-safe.
+- **Exception constructors.** `IdempotencyException`, `MissingKeyException`, `IdempotencyConflictException` and
+  `ConflictRequestException` now take `(detail=None)`, and `RequestInProgressException` takes
+  `(detail=None, *, retry_after=None)`. In 0.2.x they took any positional arguments, as `Exception` does; more than
+  one now raises `TypeError` where the exception is created. Pass a single message, and keep anything else in an
+  attribute of your own subclass (this works on 0.2.x too, so it can be changed before the upgrade):
+
+  ```python
+  # 0.2.x
+  raise ConflictRequestException('Payload differs', order_id)
+
+  class OrderConflict(ConflictRequestException):
+      def __init__(self, message, order_id):
+          super().__init__(message, order_id)
+
+  # 0.3.0
+  raise ConflictRequestException(f'Payload differs for order {order_id}')
+
+  class OrderConflict(ConflictRequestException):
+      def __init__(self, message, order_id):
+          super().__init__(message)
+          self.order_id = order_id
+  ```
+
+  Created without a message, or with `None`, an exception now has its class's `default_detail` as `detail`,
+  `str(exc)` and `exc.args[0]`, where 0.2.x gave `''` or `'None'` as `str(exc)`. The exceptions that idemptx raises
+  itself carry the same messages as in 0.2.x.
+- **Code that calls a backend itself.** `acquire_lock` and `release_lock` of `RedisBackend`, `AsyncRedisBackend` and
+  `InMemoryBackend` require a `token`, and `release_lock` deletes the lock only for the token that holds it and
+  returns a `bool`. The key that idemptx passes to a backend is no longer `idempotency:<path>:<key>` but a hash of the
+  method, the path and the `Idempotency-Key`, and cached values have a new format, so code that read, stored or
+  released entries through a backend with 0.2.x's keys or values must change.
 - **redis-py 4.5.5 or newer** (`>=4.5.5,<9`; 0.2.x allowed `>=4.2,<6`). idemptx cancels Redis commands in flight in
   normal operation, e.g. a lock refresh that is still waiting for its reply when the request ends. With redis-py
   4.2.0–4.4.3 and 4.5.0–4.5.3, cancelling an async command can let a later command on the same connection read its
@@ -133,8 +164,10 @@ one, and how to switch a running deployment.
 
 ### Breaking changes
 
-- Custom backends must implement the owned-lock interface: `token` arguments, `refresh_lock` and `commit_result`
-  (#9).
+- Custom backends must implement, and code that calls a backend must use, the owned-lock interface: `token`
+  arguments, `refresh_lock` and `commit_result` (#9).
+- The exception classes take a single optional `detail`, and `RequestInProgressException` also a keyword-only
+  `retry_after`, instead of any positional arguments (#6).
 - Cached responses and locks use a new key format; 0.2.x data is not read, and old and new versions must not serve
   the same requests at the same time (#9).
 - A Redis user restricted by an ACL also needs `PEXPIRE`, `EXISTS`, `EVALSHA` and `SCRIPT LOAD` (#9).
