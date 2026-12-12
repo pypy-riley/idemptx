@@ -107,3 +107,69 @@ with the English term in parentheses.
 | log (an error) | 記錄到日誌 |
 | best effort | 盡力而為 |
 | stall, stalled | 停滯 |
+
+### 简体中文 (`README.zh-CN.md`)
+
+- Mainland Chinese usage, as in the glossary below; translated from `README.md` itself, not converted from the
+  Traditional Chinese translation. No traditional characters.
+- Full-width punctuation: ，。、；：（）“”. Section names are quoted with “” (下文“存储失败”).
+- A half-width space between Chinese and Latin letters, digits or inline code, but none next to full-width
+  punctuation, as in Traditional Chinese.
+- The reader is 你.
+- Bold labels end before the full-width punctuation that follows them, as in Traditional Chinese.
+
+| English | 简体中文 |
+|---|---|
+| idempotency / idempotency key | 幂等性／幂等键 |
+| decorator | 装饰器 |
+| endpoint | 端点 |
+| request / response | 请求／响应 |
+| header | 请求头、响应头 |
+| body | 请求体、响应体 |
+| status code | 状态码 |
+| query parameters | 查询参数 |
+| request signature | 请求签名 |
+| hash | 哈希 |
+| cache, cached | 缓存 |
+| replay | 重放 |
+| retry | 重试 |
+| (storage) backend | （存储）后端 |
+| lock | 锁 |
+| lease | 租约 |
+| owner token | 所有者令牌 |
+| take / hold / release a lock | 获取／持有／释放锁 |
+| refresh a lock | 续期 |
+| take over a key | 接管 |
+| expire | 过期 |
+| exception / raise | 异常／抛出 |
+| exception handler | 处理器 |
+| default | 默认 |
+| timeout | 超时 |
+| worker thread / threadpool | 工作线程／线程池 |
+| event loop | 事件循环 |
+| process | 进程 |
+| concurrency | 并发 |
+| connection / connection pool | 连接／连接池 |
+| server / client | 服务器／客户端 |
+| user / tenant | 用户／租户 |
+| credentials | 凭据 |
+| command (Redis) | 命令 |
+| Lua scripting / script | Lua 脚本 |
+| transaction | 事务 |
+| fallback | 回退方案 |
+| permission | 权限 |
+| prefix | 前缀 |
+| slot / hash tag | 哈希槽（slot）／哈希标签（hash tag） |
+| persistence / failover / replica / eviction | 持久化／故障转移／副本／淘汰 |
+| side effect | 副作用 |
+| exactly once | 恰好只发生一次 |
+| streaming / file response | 流式响应／文件响应 |
+| sync / async | 同步／异步 |
+| in-memory | 内存 |
+| dependency (FastAPI) | 依赖项 |
+| pre-release / release candidate | 预发布版本／候选版本 |
+| changelog | 更新日志 |
+| compatibility | 兼容性 |
+| log (an error) | 记录到日志 |
+| best effort | 尽力而为 |
+| stall, stalled | 卡住 |
