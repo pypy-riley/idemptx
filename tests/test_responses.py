@@ -1,0 +1,638 @@
+import base64
+import inspect
+import json
+import logging
+import threading
+from collections import Counter
+from functools import wraps
+
+import pytest
+import pytest_asyncio
+from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from httpx import ASGITransport, AsyncClient
+from idemptx.decorator import idempotent
+from idemptx.exceptions import ConflictRequestException, IdempotencyException
+from idemptx.responses import load_response
+from pydantic import BaseModel
+
+pytestmark = pytest.mark.asyncio
+
+
+class Item(BaseModel):
+    name: str
+    calls: int
+
+
+class PublicUser(BaseModel):
+    name: str
+    calls: int
+    nickname: str | None = None
+
+
+class PrettyJSONResponse(JSONResponse):
+    def render(self, content) -> bytes:
+        return json.dumps(content, indent=2).encode()
+
+
+def passthrough(func):
+    @wraps(func)
+    async def wrapper(*args, **kwargs):
+        return await func(*args, **kwargs)
+
+    return wrapper
+
+
+async def maybe_await(value):
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+@pytest.fixture
+def calls():
+    return Counter()
+
+
+@pytest.fixture
+def threads():
+    return []
+
+
+@pytest.fixture
+def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
+    app = FastAPI()
+    download = tmp_path / 'download.txt'
+    download.write_text('file body')
+
+    @app.exception_handler(ConflictRequestException)
+    async def handle_conflict(request: Request, exc: ConflictRequestException):
+        return JSONResponse(status_code=409, content={'detail': str(exc)})
+
+    @app.post('/dict')
+    @idempotent(storage_backend=backend)
+    async def return_dict(request: Request):
+        calls['dict'] += 1
+        return {'ok': True, 'calls': calls['dict']}
+
+    @app.post('/list')
+    @idempotent(storage_backend=backend)
+    async def return_list(request: Request):
+        calls['list'] += 1
+        return [1, 2, calls['list']]
+
+    @app.post('/model')
+    @idempotent(storage_backend=backend)
+    async def return_model(request: Request):
+        calls['model'] += 1
+        return Item(name='widget', calls=calls['model'])
+
+    @app.post('/filtered', response_model=PublicUser, status_code=201, response_model_exclude_none=True)
+    @idempotent(storage_backend=backend)
+    async def filtered(request: Request):
+        calls['filtered'] += 1
+        return {'name': 'alice', 'password': 'secret', 'calls': calls['filtered'], 'nickname': None}
+
+    @app.post('/annotated')
+    @idempotent(storage_backend=backend)
+    async def annotated(request: Request) -> PublicUser:
+        calls['annotated'] += 1
+        return {'name': 'bob', 'password': 'secret', 'calls': calls['annotated']}
+
+    @app.post('/stacked', response_model=PublicUser)
+    @passthrough
+    @idempotent(storage_backend=backend)
+    async def stacked(request: Request):
+        calls['stacked'] += 1
+        return {'name': 'carol', 'password': 'secret', 'calls': calls['stacked']}
+
+    @app.post('/text-class', response_class=PlainTextResponse)
+    @idempotent(storage_backend=backend)
+    async def text_class(request: Request):
+        calls['text-class'] += 1
+        return f'plain #{calls["text-class"]}'
+
+    @app.post('/no-content', status_code=204)
+    @idempotent(storage_backend=backend)
+    async def no_content(request: Request):
+        calls['no-content'] += 1
+
+    @idempotent(storage_backend=backend)
+    async def called_directly(request: Request):
+        calls['called-directly'] += 1
+        return Item(name='direct', calls=calls['called-directly'])
+
+    @app.post('/outer', response_model=PublicUser)
+    async def outer(request: Request):
+        return await called_directly(request)
+
+    @app.post('/sub-response')
+    @idempotent(storage_backend=backend)
+    async def sub_response(request: Request, response: Response):
+        calls['sub-response'] += 1
+        response.status_code = 202
+        response.headers['X-Custom'] = 'yes'
+        response.set_cookie('session', 'abc')
+        return {'calls': calls['sub-response']}
+
+    def set_dependency_header(response: Response):
+        response.headers['X-From-Dependency'] = 'yes'
+
+    @app.post('/dependency-header', dependencies=[Depends(set_dependency_header)])
+    @idempotent(storage_backend=backend)
+    async def dependency_header(request: Request, response: Response, background_tasks: BackgroundTasks):
+        calls['dependency-header'] += 1
+        background_tasks.add_task(calls.update, ['background'])
+        return {'calls': calls['dependency-header']}
+
+    @app.post('/sync-dict')
+    @idempotent(storage_backend=backend)
+    def sync_dict(request: Request):
+        calls['sync-dict'] += 1
+        threads.append(threading.get_ident())
+        return {'calls': calls['sync-dict']}
+
+    @app.post('/sync-json')
+    @idempotent(storage_backend=backend)
+    def sync_json(request: Request):
+        calls['sync-json'] += 1
+        threads.append(threading.get_ident())
+        return JSONResponse({'calls': calls['sync-json']})
+
+    @app.post('/sync-optional')
+    @idempotent(storage_backend=backend, required=False)
+    def sync_optional(request: Request):
+        calls['sync-optional'] += 1
+        return {'calls': calls['sync-optional']}
+
+    @app.post('/cookies')
+    @idempotent(storage_backend=backend)
+    async def cookies(request: Request):
+        calls['cookies'] += 1
+        response = JSONResponse({'calls': calls['cookies']})
+        response.set_cookie('a', '1')
+        response.set_cookie('b', '2')
+        return response
+
+    @app.post('/pretty')
+    @idempotent(storage_backend=backend)
+    async def pretty(request: Request):
+        calls['pretty'] += 1
+        return PrettyJSONResponse({'calls': calls['pretty'], 'nested': {'x': [1, 2]}})
+
+    @app.post('/text')
+    @idempotent(storage_backend=backend)
+    async def text(request: Request):
+        calls['text'] += 1
+        return PlainTextResponse(f'charged #{calls["text"]}', status_code=201)
+
+    @app.post('/bytes')
+    @idempotent(storage_backend=backend)
+    async def raw_bytes(request: Request):
+        calls['bytes'] += 1
+        return Response(content=b'\x00\xff' + bytes([calls['bytes']]), media_type='application/octet-stream')
+
+    @app.post('/stream')
+    @idempotent(storage_backend=backend)
+    async def stream(request: Request):
+        calls['stream'] += 1
+        return StreamingResponse(iter([b'chunk-1 ', b'chunk-2']), media_type='text/plain')
+
+    @app.post('/file')
+    @idempotent(storage_backend=backend)
+    async def file(request: Request):
+        calls['file'] += 1
+        return FileResponse(download)
+
+    @app.post('/binary-body')
+    @idempotent(storage_backend=backend)
+    async def binary_body(request: Request):
+        calls['binary-body'] += 1
+        return {'size': len(await request.body()), 'calls': calls['binary-body']}
+
+    @app.post('/binary-body-no-validation')
+    @idempotent(storage_backend=backend, validate_signature=False)
+    async def binary_body_no_validation(request: Request):
+        calls['binary-body-no-validation'] += 1
+        return {'size': len(await request.body()), 'calls': calls['binary-body-no-validation']}
+
+    @app.post('/echo')
+    @idempotent(storage_backend=backend)
+    async def echo(request: Request):
+        calls['echo'] += 1
+        return {'query': sorted(request.query_params.multi_items()), 'calls': calls['echo']}
+
+    @app.post('/tenant')
+    @idempotent(storage_backend=backend, signature_headers=('X-Tenant',))
+    async def tenant(request: Request):
+        calls['tenant'] += 1
+        return {'calls': calls['tenant']}
+
+    @app.post('/no-signature-headers')
+    @idempotent(storage_backend=backend, signature_headers=())
+    async def no_signature_headers(request: Request):
+        calls['no-signature-headers'] += 1
+        return {'calls': calls['no-signature-headers']}
+
+    @app.post('/flaky')
+    @idempotent(storage_backend=backend)
+    async def flaky(request: Request):
+        calls['flaky'] += 1
+        if calls['flaky'] == 1:
+            return JSONResponse({'detail': 'unavailable'}, status_code=503)
+        return {'calls': calls['flaky']}
+
+    @app.post('/flaky-cached')
+    @idempotent(storage_backend=backend, cache_status_codes=range(100, 600))
+    async def flaky_cached(request: Request):
+        calls['flaky-cached'] += 1
+        if calls['flaky-cached'] == 1:
+            return JSONResponse({'detail': 'unavailable'}, status_code=503)
+        return {'calls': calls['flaky-cached']}
+
+    @app.post('/only-2xx')
+    @idempotent(storage_backend=backend, cache_status_codes=range(200, 300))
+    async def only_2xx(request: Request):
+        calls['only-2xx'] += 1
+        return JSONResponse({'detail': 'bad request', 'calls': calls['only-2xx']}, status_code=400)
+
+    @app.post('/renamed')
+    @idempotent(storage_backend=backend)
+    async def renamed(req: Request):
+        calls['renamed'] += 1
+        return {'path': req.url.path, 'calls': calls['renamed']}
+
+    @app.post('/no-request')
+    @idempotent(storage_backend=backend)
+    async def no_request():
+        return {'ok': True}
+
+    @app.post('/legacy-no-validation')
+    @idempotent(storage_backend=backend, validate_signature=False)
+    async def legacy_no_validation(request: Request):
+        calls['legacy-no-validation'] += 1
+        return {'calls': calls['legacy-no-validation']}
+
+    return app
+
+
+@pytest_asyncio.fixture
+async def client(responses_app):
+    transport = ASGITransport(app=responses_app)
+    async with AsyncClient(transport=transport, base_url='http://test') as client:
+        yield client
+
+
+async def post_twice(client, url, key='key-1', **kwargs):
+    headers = {'Idempotency-Key': key, **kwargs.pop('headers', {})}
+    first = await client.post(url, headers=headers, **kwargs)
+    # Send the retry exactly like the first request, without cookies picked up from the first response.
+    client.cookies.clear()
+    second = await client.post(url, headers=headers, **kwargs)
+    return first, second
+
+
+def assert_replayed(first, second):
+    assert first.headers['X-Idempotency-Status'] == 'new'
+    assert second.headers['X-Idempotency-Status'] == 'hit'
+    assert second.status_code == first.status_code
+    assert second.content == first.content
+    assert second.headers['content-type'] == first.headers['content-type']
+    assert int(second.headers['content-length']) == len(second.content)
+
+
+@pytest.mark.parametrize(
+    ('url', 'expected'),
+    [
+        ('/dict', {'ok': True, 'calls': 1}),
+        ('/list', [1, 2, 1]),
+        ('/model', {'name': 'widget', 'calls': 1}),
+    ],
+)
+async def test_plain_return_values_are_cached_and_replayed(client, calls, url, expected):
+    first, second = await post_twice(client, url)
+
+    assert first.status_code == 200
+    assert first.json() == expected
+    assert_replayed(first, second)
+    assert calls[url.lstrip('/')] == 1
+
+
+@pytest.mark.parametrize(
+    ('url', 'status_code', 'expected'),
+    [
+        ('/filtered', 201, {'name': 'alice', 'calls': 1}),
+        ('/annotated', 200, {'name': 'bob', 'calls': 1, 'nickname': None}),
+    ],
+)
+async def test_response_model_filtering_is_respected(client, calls, url, status_code, expected):
+    first, second = await post_twice(client, url)
+
+    assert first.status_code == status_code
+    assert first.json() == expected
+    assert 'password' not in first.text
+    assert_replayed(first, second)
+    assert calls[url.lstrip('/')] == 1
+
+
+@pytest.mark.parametrize(
+    ('url', 'status_code', 'content_type', 'content'),
+    [
+        ('/stacked', 200, 'application/json', b'{"name":"carol","calls":1,"nickname":null}'),
+        ('/text-class', 200, 'text/plain; charset=utf-8', b'plain #1'),
+        ('/no-content', 204, 'application/json', b''),
+    ],
+)
+async def test_route_options_are_respected(client, calls, url, status_code, content_type, content):
+    first, second = await post_twice(client, url)
+
+    assert first.status_code == status_code
+    assert first.headers.get('content-type') == content_type
+    assert first.content == content
+    assert second.headers['X-Idempotency-Status'] == 'hit'
+    assert second.status_code == first.status_code
+    assert second.content == first.content
+    assert second.headers.get('content-type') == content_type
+    assert calls[url.lstrip('/')] == 1
+
+
+async def test_endpoint_called_outside_its_route_renders_plain_json(client, calls):
+    # The matched route belongs to /outer, so its response_model does not apply to the inner endpoint's result.
+    first, second = await post_twice(client, '/outer')
+
+    assert first.json() == {'name': 'direct', 'calls': 1}
+    assert_replayed(first, second)
+    assert calls['called-directly'] == 1
+
+
+async def test_injected_response_parameter_is_applied_and_replayed(client, calls):
+    first, second = await post_twice(client, '/sub-response')
+
+    assert first.status_code == 202
+    assert first.headers['X-Custom'] == 'yes'
+    assert first.headers['set-cookie'].startswith('session=abc')
+    assert_replayed(first, second)
+    assert second.headers['X-Custom'] == 'yes'
+    assert second.headers.get_list('set-cookie') == first.headers.get_list('set-cookie')
+    assert calls['sub-response'] == 1
+
+
+async def test_dependency_headers_and_background_tasks(client, calls):
+    first, second = await post_twice(client, '/dependency-header')
+
+    assert first.json() == {'calls': 1}
+    assert first.headers['X-From-Dependency'] == 'yes'
+    assert_replayed(first, second)
+    assert second.headers['X-From-Dependency'] == 'yes'
+    assert calls['dependency-header'] == 1
+    assert calls['background'] == 1
+
+
+@pytest.mark.parametrize('url', ['/sync-dict', '/sync-json'])
+async def test_sync_endpoint_runs_in_threadpool_and_is_replayed(client, calls, threads, url):
+    first, second = await post_twice(client, url)
+
+    assert first.status_code == 200
+    assert first.json() == {'calls': 1}
+    assert_replayed(first, second)
+    assert calls[url.lstrip('/')] == 1
+    assert threads and threading.get_ident() not in threads
+
+
+async def test_sync_endpoint_without_key_when_not_required(client, calls):
+    first = await client.post('/sync-optional')
+    second = await client.post('/sync-optional')
+
+    assert first.json() == {'calls': 1}
+    assert second.json() == {'calls': 2}
+    assert 'X-Idempotency-Status' not in second.headers
+
+
+async def test_multiple_set_cookie_headers_are_replayed(client, calls):
+    first, second = await post_twice(client, '/cookies')
+
+    assert len(first.headers.get_list('set-cookie')) == 2
+    assert second.headers.get_list('set-cookie') == first.headers.get_list('set-cookie')
+    assert_replayed(first, second)
+    assert calls['cookies'] == 1
+
+
+async def test_custom_json_response_subclass_is_replayed_byte_for_byte(client, calls):
+    first, second = await post_twice(client, '/pretty')
+
+    assert b'\n' in first.content
+    assert_replayed(first, second)
+    assert calls['pretty'] == 1
+
+
+@pytest.mark.parametrize(
+    ('url', 'status_code', 'content'),
+    [
+        ('/text', 201, b'charged #1'),
+        ('/bytes', 200, b'\x00\xff\x01'),
+    ],
+)
+async def test_non_json_responses_are_replayed(client, calls, url, status_code, content):
+    first, second = await post_twice(client, url)
+
+    assert first.status_code == status_code
+    assert first.content == content
+    assert_replayed(first, second)
+    assert calls[url.lstrip('/')] == 1
+
+
+@pytest.mark.parametrize(
+    ('url', 'content'),
+    [
+        ('/stream', b'chunk-1 chunk-2'),
+        ('/file', b'file body'),
+    ],
+)
+async def test_streaming_and_file_responses_are_not_cached_and_warn_once(client, calls, caplog, url, content):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    headers = {'Idempotency-Key': 'key-1'}
+
+    responses = [await client.post(url, headers=headers) for _ in range(3)]
+
+    assert [response.content for response in responses] == [content] * 3
+    assert [response.headers['X-Idempotency-Status'] for response in responses] == ['new'] * 3
+    assert calls[url.lstrip('/')] == 3
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert 'cannot be replayed' in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize('url', ['/binary-body', '/binary-body-no-validation'])
+async def test_non_utf8_body(client, calls, url):
+    first, second = await post_twice(client, url, content=b'\xff\xfe\xfd')
+
+    assert first.status_code == 200
+    assert first.json() == {'size': 3, 'calls': 1}
+    assert_replayed(first, second)
+    assert calls[url.lstrip('/')] == 1
+
+
+async def test_signature_is_not_computed_without_validation(client, monkeypatch):
+    def fail(*args, **kwargs):
+        raise AssertionError('hash_request must not be called when validate_signature=False')
+
+    monkeypatch.setattr('idemptx.decorator.hash_request', fail)
+
+    first, second = await post_twice(client, '/binary-body-no-validation', content=b'payload')
+
+    assert 'X-Idempotency-Signature' not in first.headers
+    assert_replayed(first, second)
+
+
+async def test_volatile_headers_do_not_conflict(client, calls):
+    headers = {'Idempotency-Key': 'key-1'}
+    first = await client.post(
+        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'one', 'User-Agent': 'a', 'Cookie': 'tracking=1'}
+    )
+    second = await client.post(
+        '/echo', json={'x': 1}, headers={**headers, 'X-Request-ID': 'two', 'User-Agent': 'b', 'Cookie': 'tracking=2'}
+    )
+
+    assert_replayed(first, second)
+    assert calls['echo'] == 1
+
+
+async def test_query_parameter_order_does_not_conflict(client, calls):
+    headers = {'Idempotency-Key': 'key-1'}
+    first = await client.post('/echo?a=1&b=2', headers=headers)
+    second = await client.post('/echo?b=2&a=1', headers=headers)
+
+    assert_replayed(first, second)
+    assert calls['echo'] == 1
+
+
+async def test_query_parameter_values_still_conflict(client):
+    headers = {'Idempotency-Key': 'key-1'}
+    first = await client.post('/echo?a=1&a=2', headers=headers)
+    other_order = await client.post('/echo?a=2&a=1', headers=headers)
+    other_value = await client.post('/echo?a=1&a=3', headers=headers)
+
+    assert first.status_code == 200
+    assert other_order.status_code == 409
+    assert other_value.status_code == 409
+
+
+async def test_authorization_is_part_of_the_signature_by_default(client, calls):
+    headers = {'Idempotency-Key': 'key-1'}
+    first = await client.post('/echo', headers={**headers, 'Authorization': 'Bearer user-a'})
+    second = await client.post('/echo', headers={**headers, 'Authorization': 'Bearer user-b'})
+
+    assert first.status_code == 200
+    assert second.status_code == 409
+    assert calls['echo'] == 1
+
+
+async def test_signature_headers_are_configurable(client, calls):
+    headers = {'Idempotency-Key': 'key-1'}
+
+    first = await client.post('/tenant', headers={**headers, 'X-Tenant': 'a', 'Authorization': 'Bearer user-a'})
+    same_tenant = await client.post('/tenant', headers={**headers, 'x-tenant': 'a', 'Authorization': 'Bearer user-b'})
+    other_tenant = await client.post('/tenant', headers={**headers, 'X-Tenant': 'b', 'Authorization': 'Bearer user-a'})
+    assert_replayed(first, same_tenant)
+    assert other_tenant.status_code == 409
+    assert calls['tenant'] == 1
+
+    first = await client.post('/no-signature-headers', headers={**headers, 'Authorization': 'Bearer user-a'})
+    second = await client.post('/no-signature-headers', headers={**headers, 'Authorization': 'Bearer user-b'})
+    assert_replayed(first, second)
+    assert calls['no-signature-headers'] == 1
+
+
+async def test_signature_headers_rejects_a_plain_string(backend):
+    with pytest.raises(TypeError, match='signature_headers must be a sequence'):
+        idempotent(storage_backend=backend, signature_headers='Authorization')
+
+
+async def test_server_errors_are_not_cached_by_default(client, calls):
+    headers = {'Idempotency-Key': 'key-1'}
+    failed = await client.post('/flaky', headers=headers)
+    retried = await client.post('/flaky', headers=headers)
+    replayed = await client.post('/flaky', headers=headers)
+
+    assert failed.status_code == 503
+    assert failed.headers['X-Idempotency-Status'] == 'new'
+    assert retried.status_code == 200
+    assert retried.json() == {'calls': 2}
+    assert_replayed(retried, replayed)
+    assert calls['flaky'] == 2
+
+
+async def test_cache_status_codes_is_configurable(client, calls):
+    first, second = await post_twice(client, '/flaky-cached')
+    assert first.status_code == 503
+    assert_replayed(first, second)
+    assert calls['flaky-cached'] == 1
+
+    first, second = await post_twice(client, '/only-2xx')
+    assert first.status_code == 400
+    assert second.status_code == 400
+    assert second.headers['X-Idempotency-Status'] == 'new'
+    assert calls['only-2xx'] == 2
+
+
+async def test_request_parameter_can_have_any_name(client, calls):
+    first, second = await post_twice(client, '/renamed')
+
+    assert first.json() == {'path': '/renamed', 'calls': 1}
+    assert_replayed(first, second)
+    assert calls['renamed'] == 1
+
+
+async def test_missing_request_parameter_raises(client):
+    with pytest.raises(ValueError, match='Request'):
+        await client.post('/no-request', headers={'Idempotency-Key': 'key-1'})
+
+
+async def test_cache_record_is_versioned_and_json_serializable(client, backend):
+    await client.post('/cookies', headers={'Idempotency-Key': 'key-1'})
+
+    record = await maybe_await(backend.get('idempotency:/cookies:key-1'))
+
+    assert record['version'] == 2
+    assert record['status_code'] == 200
+    assert record['media_type'] == 'application/json'
+    assert base64.b64decode(record['body']) == b'{"calls":1}'
+    assert ['content-type', 'application/json'] in record['headers']
+    assert [name for name, _ in record['headers']].count('set-cookie') == 2
+    assert 'content-length' not in [name for name, _ in record['headers']]
+    assert json.loads(json.dumps(record)) == record
+
+
+LEGACY_RECORD = {
+    'data': {'legacy': True},
+    'status_code': 201,
+    'headers': {'content-length': '999', 'content-type': 'application/json', 'x-legacy': 'yes'},
+    'request_signature': 'signature-from-idemptx-0.2',
+}
+
+
+async def test_legacy_record_is_replayed_without_signature_validation(client, backend, calls):
+    await maybe_await(backend.set('idempotency:/legacy-no-validation:key-1', LEGACY_RECORD, ttl=60))
+
+    response = await client.post('/legacy-no-validation', headers={'Idempotency-Key': 'key-1'})
+
+    assert response.status_code == 201
+    assert response.json() == {'legacy': True}
+    assert response.headers['x-legacy'] == 'yes'
+    assert response.headers['X-Idempotency-Status'] == 'hit'
+    assert int(response.headers['content-length']) == len(response.content)
+    assert calls['legacy-no-validation'] == 0
+
+
+async def test_legacy_record_conflicts_when_validating_signature(client, backend, calls):
+    await maybe_await(backend.set('idempotency:/dict:key-1', LEGACY_RECORD, ttl=60))
+
+    response = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
+
+    assert response.status_code == 409
+    assert calls['dict'] == 0
+
+
+async def test_unknown_record_version_is_rejected():
+    with pytest.raises(IdempotencyException, match='version'):
+        load_response({'version': 99, 'status_code': 200, 'headers': [], 'body': ''})
