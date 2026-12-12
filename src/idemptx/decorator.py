@@ -8,10 +8,10 @@ import numbers
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Sequence
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, ParamSpec, overload
 
 import anyio
 import anyio.to_thread
@@ -32,7 +32,7 @@ from .responses import (
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-F = TypeVar('F', bound=Callable)
+_P = ParamSpec('_P')
 
 OnCacheError = Literal['hold_lock', 'release_lock']
 _ON_CACHE_ERROR_CHOICES = ('hold_lock', 'release_lock')
@@ -573,6 +573,37 @@ async def _run_under_lease(
         await _run_cleanup(_settle_lock(heartbeat, lease, lock_action))
 
 
+# For type checkers: the decorated function returns a Response, unless required=False lets a request without an
+# Idempotency-Key through to the endpoint, whose own return value it then returns. Keep the parameters of both
+# overloads in step with the implementation's, whose defaults and descriptions are the reference.
+@overload
+def idempotent(
+    storage_backend: StorageBackend | AsyncStorageBackend,
+    key_ttl: float = ...,
+    required: Literal[True] = ...,
+    wait_timeout: float = ...,
+    validate_signature: bool = ...,
+    signature_headers: Sequence[str] = ...,
+    cache_status_codes: Container[int] = ...,
+    lock_ttl: float = ...,
+    on_cache_error: OnCacheError = ...,
+) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]: ...
+
+
+@overload
+def idempotent(
+    storage_backend: StorageBackend | AsyncStorageBackend,
+    key_ttl: float = ...,
+    required: bool = ...,
+    wait_timeout: float = ...,
+    validate_signature: bool = ...,
+    signature_headers: Sequence[str] = ...,
+    cache_status_codes: Container[int] = ...,
+    lock_ttl: float = ...,
+    on_cache_error: OnCacheError = ...,
+) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
+
+
 def idempotent(  # noqa: C901
     storage_backend: Annotated[
         StorageBackend | AsyncStorageBackend, 'Implements the idempotency storage logic (e.g., RedisBackend)'
@@ -606,9 +637,14 @@ def idempotent(  # noqa: C901
         'Responses that are not cached at all (see cache_status_codes; streaming and file responses) release '
         'the lock normally.',
     ] = 'hold_lock',
-) -> Callable[[F], F]:
+) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]:
     """
     FastAPI decorator that provides idempotency support.
+
+    The decorated function is a coroutine function with the endpoint's parameters, whether the endpoint is
+    ``async def`` or plain ``def``. It returns the ``Response`` sent to the client, rendered from the endpoint's
+    return value the way FastAPI does it, except with ``required=False`` for a request without an
+    ``Idempotency-Key``: the endpoint's own return value is then passed through to FastAPI.
 
     Raises:
         TypeError: at decoration time if signature_headers is a string.
@@ -619,14 +655,14 @@ def idempotent(  # noqa: C901
         raise TypeError('signature_headers must be a sequence of header names, not a string')
     _validate_options(key_ttl, lock_ttl, wait_timeout, on_cache_error)
 
-    def decorator(func: F) -> F:
+    def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Any]]:
         is_async = _is_async_callable(func)
         response_capture = ResponseCapture(
             endpoint_name=f'{func.__module__}.{func.__qualname__}', cache_status_codes=cache_status_codes
         )
 
         @wraps(func)
-        async def wrapper(*args, **kwargs):
+        async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
             sub_response = pop_sub_response(kwargs, sub_response_parameter)
             request = _find_request(args, kwargs)
             if request is None:

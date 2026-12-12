@@ -22,6 +22,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 - More precise type annotations. Nothing changes at runtime, but a type checker may report errors in your code that
   it did not report with 0.3.0rc1:
+  - `@idempotent(...)` gives the decorated function the type it has at runtime: a coroutine function with the
+    endpoint's parameters, for a plain `def` endpoint too, that returns a `Response`. With `required=False`, its
+    result is typed `Any`, since a request without an `Idempotency-Key` gets the endpoint's own return value. Until
+    now the decorated function kept the endpoint's type. Code that calls it directly, e.g. in a test, and uses the
+    result as the endpoint's return value, or calls a decorated plain `def` endpoint without `await`, now gets an
+    error: at runtime it gets a `Response`, or a coroutine.
   - The backend interface (`StorageBackend`, `AsyncStorageBackend`) and the bundled backends take and return the
     cached record as `dict[str, Any]` instead of a bare `dict`.
   - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
