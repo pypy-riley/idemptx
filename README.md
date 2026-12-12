@@ -34,6 +34,9 @@ pip install idemptx
 Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
 supported Redis servers and the client settings that matter.
 
+pip installs a pre-release, such as the release candidate `0.3.0rc1`, only when asked to: `pip install --pre idemptx`
+for the newest one, or `pip install idemptx==0.3.0rc1`.
+
 ---
 
 ## 🚀 Quick Start
