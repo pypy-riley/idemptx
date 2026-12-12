@@ -288,7 +288,9 @@ async def backend_of_kind(request, kind: str, *, url: str | None = None, **clien
                 finally:
                     await aclose_client(client)
         finally:
-            # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
+            # Delete this test's keys, like conftest.py does. That keeps the keys of other tests out of the way,
+            # but does not make a shared server safe to use: some tests change the whole server (SCRIPT FLUSH,
+            # an ACL user), so IDEMPTX_TEST_REDIS_URL must point at a Redis meant for testing only.
             cleanup_client = redis.Redis.from_url(server_url)
             try:
                 for key in cleanup_client.scan_iter(match=f'{prefix}*'):
