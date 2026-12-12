@@ -192,9 +192,12 @@ def logged(caplog, text: str, *, with_traceback: bool = False) -> bool:
 
 
 def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+    try:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            return sock.getsockname()[1]
+    except OSError as exc:  # e.g. EPERM in a sandbox that forbids binding sockets
+        pytest.skip(f'cannot bind a local port for redis-server: {exc}')
 
 
 @pytest.fixture(scope='module')
@@ -613,20 +616,28 @@ async def test_heartbeat_survives_refresh_errors(caplog):
             failed.append(info.index)
             raise ConnectionError('redis blip')
 
-    async def note_success(info):
+    results_after_error = []
+
+    async def note_result(info):
         if failed:
-            refreshed.set()
+            results_after_error.append(info.result)
+            if len(results_after_error) == 2:
+                refreshed.set()
 
     hooked.before['refresh_lock'] = fail_first_beat
-    hooked.after['refresh_lock'] = note_success
+    hooked.after['refresh_lock'] = note_result
 
     async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
         task = asyncio.create_task(send(client, 'blip'))
         await wait_for(refreshed)
+        contender = await send(client, 'blip')  # the lock is still exclusively ours after the failed beat
         gate.set()
         resp = await task
 
+    assert results_after_error[:2] == [True, True]
+    assert is_in_progress(contender)
     assert status(resp) == 'new'
+    assert handler.calls == 1
     assert logged(caplog, 'Failed to refresh idempotency lock', with_traceback=True)
 
 
@@ -1277,15 +1288,40 @@ async def test_real_redis_runs_lua_scripts(redis_server_url):
         await client.aclose()
 
 
+UNKNOWN_EVALSHA = "unknown command 'evalsha', with args beginning with: "
+
+
+def without_lua(storage):
+    """Make every lock script fail the way a server without scripting does, whatever fakeredis supports."""
+    calls = []
+
+    def unsupported(keys, args):
+        calls.append(keys)
+        raise redis.ResponseError(UNKNOWN_EVALSHA)
+
+    async def unsupported_async(keys, args):
+        return unsupported(keys, args)
+
+    script = unsupported_async if isinstance(storage, AsyncRedisBackend) else unsupported
+    storage._release_script = storage._refresh_script = storage._commit_script = script
+    return calls
+
+
 def test_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     storage = RedisBackend(fakeredis.FakeRedis())
+    script_calls = without_lua(storage)
 
     assert storage.acquire_lock('k', ttl=10, token='a') is True
     assert storage.refresh_lock('k', ttl=10, token='a') is True
-    assert storage.release_lock('k', token='a') is True
+    assert storage.release_lock('k', token='b') is False
+    assert storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
+    assert storage.get('k') == {'v': 1}
+    assert storage.acquire_lock('k', ttl=10, token='c') is True  # the commit released the lock
+    assert storage.release_lock('k', token='c') is True
 
     assert storage._scripting_supported is False
+    assert len(script_calls) == 1  # scripting is not retried once the server rejected it
     assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
 
 
@@ -1293,12 +1329,18 @@ def test_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
 async def test_async_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
+    script_calls = without_lua(storage)
 
     assert await storage.acquire_lock('k', ttl=10, token='a') is True
     assert await storage.refresh_lock('k', ttl=10, token='a') is True
-    assert await storage.release_lock('k', token='a') is True
+    assert await storage.release_lock('k', token='b') is False
+    assert await storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
+    assert await storage.get('k') == {'v': 1}
+    assert await storage.acquire_lock('k', ttl=10, token='c') is True
+    assert await storage.release_lock('k', token='c') is True
 
     assert storage._scripting_supported is False
+    assert len(script_calls) == 1
     assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
 
 
