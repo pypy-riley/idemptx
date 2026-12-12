@@ -41,10 +41,6 @@ lint.select = ["E", "F", "I", "W", "YTT", "RUF", "UP", "C90"]
 lint.ignore = ["E501"]
 format.quote-style = "single"
 
-[tool.ruff.lint.per-file-ignores]
-# py310 target flags `from typing import Callable`; drop this once decorator.py imports it from collections.abc.
-"src/idemptx/decorator.py" = ["UP035"]
-
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 
