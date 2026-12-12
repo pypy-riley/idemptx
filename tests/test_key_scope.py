@@ -15,8 +15,10 @@ import threading
 import time
 import traceback
 from collections import Counter
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from functools import partial
+from typing import Any
 
 import anyio.to_thread
 import idemptx
@@ -195,6 +197,35 @@ class Gates:
     def release_all(self) -> None:
         for event in self.release.values():
             event.set()
+
+
+class Running:
+    """
+    Requests sent as tasks while `gates` hold their endpoints. Leaving the block, whether the test passed or failed,
+    releases every gate and waits for every task it started (cancelling one still running after STEP_TIMEOUT), and
+    retrieves their exceptions: a failing test leaves no request running and no worker thread waiting on a gate, and
+    reports its own assertion.
+    """
+
+    def __init__(self, gates: Gates):
+        self.gates = gates
+        self.tasks: list[asyncio.Task] = []
+
+    def start(self, request: Awaitable[Any]) -> asyncio.Task:
+        task = asyncio.ensure_future(request)
+        self.tasks.append(task)
+        return task
+
+    async def __aenter__(self) -> 'Running':
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        self.gates.release_all()
+        if self.tasks:
+            _, still_running = await asyncio.wait(self.tasks, timeout=STEP_TIMEOUT)
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*self.tasks, return_exceptions=True)
 
 
 def user_app(
@@ -503,12 +534,10 @@ async def test_same_scope_sent_concurrently_runs_once(backend, kind):
     app, runs = user_app(backend, kind, gates=gates)
 
     async with client_for(app) as http:
-        first = asyncio.create_task(http.post('/pay', headers=headers('alice')))
-        try:
+        async with Running(gates) as running:
+            first = running.start(http.post('/pay', headers=headers('alice')))
             await wait_for_thread_event(gates.entered['alice'])
             concurrent = await http.post('/pay', headers=headers('alice'))
-        finally:
-            gates.release_all()
         first_response = await first
         after = await http.post('/pay', headers=headers('alice'))
 
@@ -527,14 +556,12 @@ async def test_different_scopes_sent_concurrently_do_not_block_each_other(backen
     app, runs = user_app(backend, kind, gates=gates)
 
     async with client_for(app) as http:
-        alice = asyncio.create_task(http.post('/pay', headers=headers('alice')))
-        bob = asyncio.create_task(http.post('/pay', headers=headers('bob')))
-        try:
+        async with Running(gates) as running:
+            alice = running.start(http.post('/pay', headers=headers('alice')))
+            bob = running.start(http.post('/pay', headers=headers('bob')))
             # Both endpoints are running at the same time, with the same Idempotency-Key.
             await wait_for_thread_event(gates.entered['alice'])
             await wait_for_thread_event(gates.entered['bob'])
-        finally:
-            gates.release_all()
         responses = await asyncio.gather(alice, bob)
 
     assert [status(r) for r in responses] == ['new', 'new']
@@ -550,18 +577,16 @@ async def test_waiting_and_every_backend_call_stay_within_the_scope(backend, spy
     app, runs = user_app(backend, 'async', gates=gates, wait_timeout=STEP_TIMEOUT)
 
     async with client_for(app) as http:
-        first = asyncio.create_task(http.post('/pay', headers=headers('alice')))
-        try:
+        async with Running(gates) as running:
+            first = running.start(http.post('/pay', headers=headers('alice')))
             await wait_for_thread_event(gates.entered['alice'])
-            waiter = asyncio.create_task(http.post('/pay', headers=headers('alice')))
+            waiter = running.start(http.post('/pay', headers=headers('alice')))
             # The waiter has tried the lock and found it taken: it waits for the first request.
             await wait_until(lambda: spy.backend_calls.count(('acquire_lock', scope_digest('alice'))) >= 2)
             assert not waiter.done()
             # Another user with the same key does not wait for alice's request.
             bob = await http.post('/pay', headers=headers('bob'))
             assert not waiter.done()
-        finally:
-            gates.release_all()
         first_response, waiter_response = await asyncio.gather(first, waiter)
 
     assert (status(first_response), status(waiter_response), status(bob)) == ('new', 'hit', 'new')
@@ -1029,17 +1054,19 @@ async def test_plain_function_scope_does_not_wait_for_the_threadpool_of_endpoint
         return {'paid_by': user.id}
 
     default_limiter.total_tokens = 1
+    gates = Gates()
+    gates.release['blocker'] = release
     try:
-        # A slow plain-function endpoint, say, holds the only thread of the default limiter.
-        blocker = asyncio.ensure_future(anyio.to_thread.run_sync(lambda: (busy.set(), release.wait(STEP_TIMEOUT))))
-        await wait_for_thread_event(busy)
-        assert default_limiter.borrowed_tokens == default_limiter.total_tokens
-        async with client_for(app) as http:
-            first = await asyncio.wait_for(http.post('/pay', headers=headers('alice')), STEP_TIMEOUT)
-            retry = await asyncio.wait_for(http.post('/pay', headers=headers('alice')), STEP_TIMEOUT)
-        assert not blocker.done()
+        async with Running(gates) as running:
+            # A slow plain-function endpoint, say, holds the only thread of the default limiter.
+            blocker = running.start(anyio.to_thread.run_sync(lambda: (busy.set(), release.wait(STEP_TIMEOUT))))
+            await wait_for_thread_event(busy)
+            assert default_limiter.borrowed_tokens == default_limiter.total_tokens
+            async with client_for(app) as http:
+                first = await asyncio.wait_for(http.post('/pay', headers=headers('alice')), STEP_TIMEOUT)
+                retry = await asyncio.wait_for(http.post('/pay', headers=headers('alice')), STEP_TIMEOUT)
+            assert not blocker.done()
     finally:
-        release.set()
         default_limiter.total_tokens = original_tokens
     await blocker
 
@@ -1111,12 +1138,10 @@ async def test_scope_never_appears_in_logs_backend_keys_stored_records_or_task_n
     caplog.set_level(logging.DEBUG)
 
     async with client_for(app) as http:
-        first = asyncio.create_task(http.post('/pay', headers=headers(SECRET_ID)))
-        try:
+        async with Running(gates) as running:
+            first = running.start(http.post('/pay', headers=headers(SECRET_ID)))
             await wait_for_thread_event(gates.entered[SECRET_ID])
             task_names = [task.get_name() for task in asyncio.all_tasks()]
-        finally:
-            gates.release_all()
         await first
         retry = await http.post('/pay', headers=headers(SECRET_ID))
 
