@@ -122,7 +122,10 @@ one, and how to switch a running deployment.
   `ConflictRequestException` with `422`, `RequestInProgressException` with `409` and `Retry-After: 1`, and
   `MissingKeyException` with `400`. 0.2.x had no handler (these errors were `500`s unless you added one), and this
   project's own tests mapped a conflict to `409`. To keep `409`, register your own handler for
-  `ConflictRequestException`. Without `install_exception_handlers`, the exceptions stay unhandled, as before.
+  `ConflictRequestException`. Without `install_exception_handlers`, the exceptions stay unhandled, as before. A
+  handler of your own for one of these exceptions takes precedence over `install_exception_handlers(app)` whenever you
+  register it, but a handler for their base class, `IdempotencyException`, e.g. one you added for 0.2.x, does so only
+  if you register it after that call: registered before, it is replaced.
 - **5xx responses are not cached** by default (`cache_status_codes=range(100, 500)`), so a retry after a server error
   runs the endpoint again. 0.2.x cached a `JSONResponse` whatever its status; `cache_status_codes=range(100, 600)`
   caches 5xx again.
@@ -234,6 +237,9 @@ one, and how to switch a running deployment.
   cached responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses
   needs `maxmemory-policy noeviction` and what idemptx does when that Redis is full (#15); and *Logging*, on
   configuring logging so that idemptx's warnings and errors show their time, level and logger (#15).
+- README, *Error Responses*: a handler for `IdempotencyException` itself takes precedence over
+  `install_exception_handlers(app)` only if it is registered after that call, which replaces a handler for the base
+  class registered before it (#15).
 - README, *Retries and timeouts* under Redis Compatibility: without retries on the Redis client, the first command on
   a pooled connection after Redis restarts or fails over can fail, and that request gets a `500` (the endpoint does
   not run). It shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5 to
@@ -358,9 +364,11 @@ Besides the changes since 0.3.0rc2:
   - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
     `logger` are annotated.
 - `idemptx.__version__` (#14).
-- README: *Choosing `key_ttl`*, *Memory limit and eviction*, *Logging*, the retry setting for the Redis client, and
-  what happens with missing Redis permissions (#15); the translations (#13). The README and the notes no longer refer
-  to the backend interface as `src/idemptx/backend/base.py`, a path that only the source tree has (#15).
+- README: *Choosing `key_ttl`*, *Memory limit and eviction*, *Logging*, the retry setting for the Redis client, what
+  happens with missing Redis permissions, and that a handler for `IdempotencyException` itself must be registered
+  after `install_exception_handlers(app)` to take precedence (#15); the translations (#13). The README and the notes
+  no longer refer to the backend interface as `src/idemptx/backend/base.py`, a path that only the source tree has
+  (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
 [Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...HEAD
