@@ -19,16 +19,27 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   (`'release_lock'`). anyio cancels a request again at every await for as long as it is in the cancelled scope, and
   that interrupted storing the response; the server cancels a request once (e.g. when it shuts down), and its
   cancellation did not.
-  - The request now stores the response before the cancellation goes through, whatever cancelled it, and a retry
-    replays it. The same goes for an `async def` endpoint that runs to its end although its request was cancelled by
-    an anyio cancel scope, as one waiting in `run_in_threadpool` does.
-  - Storing that response is given at most 5 seconds; if the backend has not answered by then, `on_cache_error`
-    applies. A timeout middleware therefore answers a little later than before once the endpoint has returned: a
-    few milliseconds later with a local Redis, and at most 5 seconds later with a backend that does not answer. A
-    request cancelled by the server used to wait for that write without limit.
+  - The request now tries to store the response before the cancellation goes through, whatever cancelled it, and a
+    retry replays it if it was stored; if storing it cannot be confirmed, `on_cache_error` applies. The same goes for
+    an `async def` endpoint that returns its value although an anyio cancel scope cancelled its request, as one does
+    whose last `await` is `run_in_threadpool`; one that awaits again after that work is interrupted there, as before.
+  - The request waits at most 5 seconds for storing that response, then, as before, at most 5 seconds for settling
+    the lock: at most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself
+    runs. A timeout middleware that waits for the whole app therefore answers a few milliseconds later than before
+    with a local Redis. A request cancelled by the server used to wait for that write without limit.
   - While a `def` endpoint kept running after such a cancellation, its request woke up on every iteration of the
-    event loop, keeping it busy. With anyio 4, a `def` endpoint that raised after the cancellation let a new
-    `CancelledError` escape the cancel scope, so a timeout middleware sent no timeout response. Both are fixed.
+    event loop, keeping it busy. Fixed.
+- A request cancelled while it settled its lock, or while its endpoint ran, did not always end with that
+  cancellation. With anyio 4, a new `CancelledError` escaped the cancel scope, so a timeout middleware sent no
+  timeout response: when the request was cancelled while it settled its lock, or when a `def` endpoint raised after
+  the cancellation, also a `CancelledError` of its own. A cancellation that arrived while the lock was settled
+  replaced the one that the request was already ending with. The request now ends with the first cancellation it
+  received, the same exception, and one that reaches it while it settles its lock goes through once that is done.
+- The 5-second limit on settling the lock did not hold for a backend call that does not give in to being cancelled
+  (e.g. a client that waits to clean up its connection first): the request waited for it without limit. The request
+  now stops waiting when the limit is reached; a write already sent may still complete, and never overwrites another
+  request's response. The lock's heartbeat now also stops once the lock is settled, even if a refresh in progress
+  swallows the cancellation that stops it.
 
 ## [0.3.0] - 2026-12-12
 

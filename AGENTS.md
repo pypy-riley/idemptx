@@ -82,7 +82,12 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   anyio cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which
   cancels again at every await until the request leaves the scope. `CANCEL_SOURCES` in `tests/test_locking.py`
   provides both. Code that keeps going after catching a cancellation must wait inside `anyio.CancelScope(shield=True)`
-  and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does not let its scope catch.
+  and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does not let its scope catch. After
+  the shield, it takes the cancellation that an anyio scope has pending (`_take_pending_cancellation` in
+  `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it, and the request may never reach
+  one. A wait with a time limit waits for a task of its own with `asyncio.wait(..., timeout=...)`, not
+  `asyncio.wait_for`, which waits for the cancelled work to finish: `ignoring_cancellation` in `tests/test_locking.py`
+  makes a backend call that does not give in to being cancelled.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 ## Code style

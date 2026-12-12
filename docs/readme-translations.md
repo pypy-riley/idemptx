@@ -122,6 +122,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | 取消 |
 | middleware | 中介軟體（middleware） |
 | cancel scope (anyio) | 取消範圍（cancel scope） |
+| time limit | 時限 |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -203,6 +204,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | 取消 |
 | middleware | 中间件（middleware） |
 | cancel scope (anyio) | 取消作用域（cancel scope） |
+| time limit | 时限 |
 
 ### Español (`README.es.md`)
 
@@ -285,6 +287,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | cancelar / cancelación |
 | middleware | middleware |
 | cancel scope (anyio) | ámbito de cancelación (cancel scope) |
+| time limit | tiempo límite |
 
 ### 日本語 (`README.ja.md`)
 
@@ -369,6 +372,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | キャンセル |
 | middleware | ミドルウェア |
 | cancel scope (anyio) | キャンセルスコープ（cancel scope） |
+| time limit | 制限時間 |
 
 ### 한국어 (`README.ko.md`)
 
@@ -453,6 +457,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | 취소 |
 | middleware | 미들웨어 |
 | cancel scope (anyio) | 취소 스코프(cancel scope) |
+| time limit | 제한 시간 |
 
 ### Deutsch (`README.de.md`)
 
@@ -538,3 +543,4 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel / cancellation | abbrechen / Abbruch |
 | middleware | die Middleware |
 | cancel scope (anyio) | der Cancel-Scope |
+| time limit | die Frist |
