@@ -190,9 +190,11 @@ Count only the requests that store a response: replays, and responses that are n
 take no memory. If traffic varies, count the responses cached in the busiest `key_ttl`-long period instead of
 multiplying a rate by `key_ttl`. A cached response takes more memory than its body: idemptx stores the body
 base64-encoded, which makes it 4/3 as large, in a JSON record with the status code, the headers and the request
-signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, this came to 4/3 of the body
-plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. To see what your responses take, run `MEMORY USAGE` on
-a few of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
+signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, a response with a body of up
+to 4 KB took 4/3 of the body plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. Larger responses took more
+on top of that, because Redis's memory allocator rounds each value up to one of its size classes: 4/3 of the body plus
+2.1 KB for a 6 KB body, and plus 10.8 KB for a 64 KB body. To see what your responses take, run `MEMORY USAGE` on a few
+of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
 
 With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
 
@@ -372,7 +374,7 @@ follows is what those settings mean for it.
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -398,14 +400,18 @@ follows is what those settings mean for it.
 
   Retries make a command that fails take longer, and the timeouts do not cap the total: each applies to one step. A
   retry reconnects, which takes up to `socket_connect_timeout` to connect and up to `socket_timeout` for each command
-  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO` or `SELECT`, depending on the redis-py
-  version and the client's settings), before the command itself waits up to `socket_timeout` again. In a test with
-  the settings above and a server that never answered the command, the command failed after 3.1 s with every
-  redis-py version tested when the server answered the setup commands at once. When it answered each of them after
-  0.9 s, the command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3 to 7.4, 11.3 s with 8.1 and 8.2,
-  and 14 s with 8.1 and `db=1`: longer than the 10 s between lock refreshes of the default `lock_ttl=30`. Measure
-  how long a failing command takes with your client, network and Redis, and choose the timeouts, the retries and
-  `lock_ttl` so that it ends well within `lock_ttl / 3`, as described above.
+  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO`, `CLIENT MAINT_NOTIFICATIONS` or `SELECT`,
+  depending on the redis-py version and the client's settings), before the command itself waits up to `socket_timeout`
+  again. In a test with the settings above and a server that never answered the command (the sync and the async client
+  gave the same results), the command failed after 3.1 s with every redis-py version tested (4.5.5, 4.6, 5.3, 6.4, 7.4,
+  8.1 and 8.2) when the server answered the setup commands at once. When it answered each of them after 0.9 s, the
+  command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3, 6.4 and 7.4, and 14 s with 8.1 and 8.2 (16.7 s
+  with `db=1` instead of the default `db=0`): longer than the 10 s between lock refreshes of the default `lock_ttl=30`.
+  redis-py 8.1 and 8.2 send `CLIENT MAINT_NOTIFICATIONS ON` by default as well, and wait for the answer even though
+  Redis 7.4 and 8.12 answer it with an error; with maintenance notifications turned off in the client, or a server that
+  sent that error at once, the command failed after 11.3 s (14 s with `db=1`). Measure how long a failing command takes
+  with your client, network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well within
+  `lock_ttl / 3`, as described above.
 - **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
   a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
   policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it

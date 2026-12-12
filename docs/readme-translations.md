@@ -116,6 +116,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | 基底類別 |
 | logger / logging (Python) | logger／logging |
 | last-resort handler (Python's logging) | 最後備用處理器（last-resort handler） |
+| memory allocator / size class | 記憶體配置器（allocator）／大小級別（size class） |
+| maintenance notifications (redis-py) | 維護通知（maintenance notifications） |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -191,6 +193,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | 基类 |
 | logger / logging (Python) | logger／logging |
 | last-resort handler (Python's logging) | 最后兜底处理器（last-resort handler） |
+| memory allocator / size class | 内存分配器（allocator）／大小等级（size class） |
+| maintenance notifications (redis-py) | 维护通知（maintenance notifications） |
 
 ### Español (`README.es.md`)
 
@@ -267,6 +271,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | clase base |
 | logger / logging (Python) | logger / registro (logging) |
 | last-resort handler (Python's logging) | manejador de último recurso (last-resort handler) |
+| memory allocator / size class | asignador de memoria / clase de tamaño (size class) |
+| maintenance notifications (redis-py) | notificaciones de mantenimiento (maintenance notifications) |
 
 ### 日本語 (`README.ja.md`)
 
@@ -345,6 +351,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | 基底クラス |
 | logger / logging (Python) | ロガー / logging |
 | last-resort handler (Python's logging) | 最終手段のハンドラー（last-resort handler） |
+| memory allocator / size class | メモリアロケーター / サイズクラス（size class） |
+| maintenance notifications (redis-py) | メンテナンス通知（maintenance notifications） |
 
 ### 한국어 (`README.ko.md`)
 
@@ -423,6 +431,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | 기본 클래스 |
 | logger / logging (Python) | 로거 / 로깅 |
 | last-resort handler (Python's logging) | 최후 수단 핸들러(last-resort handler) |
+| memory allocator / size class | 메모리 할당자 / 크기 클래스(size class) |
+| maintenance notifications (redis-py) | 유지 보수 알림(maintenance notifications) |
 
 ### Deutsch (`README.de.md`)
 
@@ -502,3 +512,5 @@ the English term in parentheses. A language may keep more terms in English, as i
 | base class | Basisklasse |
 | logger / logging (Python) | Logger / Logging |
 | last-resort handler (Python's logging) | Last-Resort-Handler |
+| memory allocator / size class | Speicher-Allocator / Größenklasse (Size Class) |
+| maintenance notifications (redis-py) | Wartungsbenachrichtigungen (Maintenance Notifications) |

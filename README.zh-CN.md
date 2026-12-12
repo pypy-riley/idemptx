@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
+<!-- source: README.md sha256:92d72101258c796a3ec1f8c8827dee58d44e34d6baea2b3d0ea43a7096273ebe -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -142,7 +142,7 @@ async def create_payment(request: Request):
 memory ≈ responses cached per second × memory per response × key_ttl
 ```
 
-只统计会存储响应的请求：重放，以及不会被缓存的响应（参见 `cache_status_codes`），都不占用内存。如果流量有波动，请统计最繁忙的、长度为 `key_ttl` 的时间段内缓存的响应数，而不是用速率乘以 `key_ttl`。缓存的响应占用的内存比它的响应体多：idemptx 以 base64 编码存储响应体，使其变为原来的 4/3 倍，并把它放在一条包含状态码、响应头和请求签名的 JSON 记录中，而 Redis 还会为每个键加上自身的开销。用 Redis 7.4 和 8.12 实测，结果是响应体的 4/3 再加上最多约 1 KB，例如 2 KB 的 JSON 响应体占用 3.6 到 3.8 KB。要查看你的响应占用多少内存，请对 idemptx 存储的几个键（使用默认前缀时为 `idempotency:cache:{...}`）执行 `MEMORY USAGE`。
+只统计会存储响应的请求：重放，以及不会被缓存的响应（参见 `cache_status_codes`），都不占用内存。如果流量有波动，请统计最繁忙的、长度为 `key_ttl` 的时间段内缓存的响应数，而不是用速率乘以 `key_ttl`。缓存的响应占用的内存比它的响应体多：idemptx 以 base64 编码存储响应体，使其变为原来的 4/3 倍，并把它放在一条包含状态码、响应头和请求签名的 JSON 记录中，而 Redis 还会为每个键加上自身的开销。用 Redis 7.4 和 8.12 实测，响应体不超过 4 KB 的响应占用响应体的 4/3 再加上最多约 1 KB，例如 2 KB 的 JSON 响应体占用 3.6 到 3.8 KB。更大的响应在此之外还会占用更多内存，因为 Redis 的内存分配器（allocator）会把每个值向上取整到它的某个大小等级（size class）：6 KB 的响应体占用响应体的 4/3 再加上 2.1 KB，64 KB 的响应体则是再加上 10.8 KB。要查看你的响应占用多少内存，请对 idemptx 存储的几个键（使用默认前缀时为 `idempotency:cache:{...}`）执行 `MEMORY USAGE`。
 
 响应体为 2 KB、每条按 4 KB 计算时（1 KB = 1024 字节，1 MB = 1024 KB，1 GB = 1024 MB）：
 
@@ -248,7 +248,7 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -270,7 +270,7 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
 
   异步客户端需要 `redis.asyncio.retry` 中的 `Retry`，同步客户端需要 `redis.retry` 中的 `Retry`，而 `Redis.from_url(...)` 接受相同的参数。请保留 `retry_on_error`：在 redis-py 4.x 上，只设置 `retry` 无法避免这个失败。也请设置 `socket_connect_timeout`：否则 redis-py 8 最多会等待 5 秒来建立连接。
 
-  重试会让失败的命令耗时更长，而超时设置并不限制总时间：每个超时只作用于其中一个步骤。重试会重新连接，这最多需要 `socket_connect_timeout` 来连接，再加上 redis-py 为建立连接而发送的每条命令（例如 `HELLO`、`CLIENT SETINFO` 或 `SELECT`，取决于 redis-py 版本和客户端设置）各最多 `socket_timeout`，之后命令本身还会再等待最多 `socket_timeout`。在使用上述设置、搭配一个从不回复该命令的服务器所做的测试中，如果服务器立即回复建立连接的命令，该命令在测试过的每个 redis-py 版本上都在 3.1 秒后失败。如果服务器在 0.9 秒后才回复每条建立连接的命令，该命令在 redis-py 4.5.5 和 4.6 上于 3.1 秒后失败，在 5.3 到 7.4 上于 8.5 秒后失败，在 8.1 和 8.2 上于 11.3 秒后失败，在 8.1 且 `db=1` 时则于 14 秒后失败：11.3 秒和 14 秒都超过了默认 `lock_ttl=30` 时两次锁续期之间的 10 秒。请用你自己的客户端、网络和 Redis 测量失败的命令要花多长时间，并选择超时、重试次数和 `lock_ttl`，使它远在 `lock_ttl / 3` 之内结束，如上文所述。
+  重试会让失败的命令耗时更长，而超时设置并不限制总时间：每个超时只作用于其中一个步骤。重试会重新连接，这最多需要 `socket_connect_timeout` 来连接，再加上 redis-py 为建立连接而发送的每条命令（例如 `HELLO`、`CLIENT SETINFO`、`CLIENT MAINT_NOTIFICATIONS` 或 `SELECT`，取决于 redis-py 版本和客户端设置）各最多 `socket_timeout`，之后命令本身还会再等待最多 `socket_timeout`。在使用上述设置、搭配一个从不回复该命令的服务器所做的测试中（同步和异步客户端的结果相同），如果服务器立即回复建立连接的命令，该命令在测试过的每个 redis-py 版本（4.5.5、4.6、5.3、6.4、7.4、8.1 和 8.2）上都在 3.1 秒后失败。如果服务器在 0.9 秒后才回复每条建立连接的命令，该命令在 redis-py 4.5.5 和 4.6 上于 3.1 秒后失败，在 5.3、6.4 和 7.4 上于 8.5 秒后失败，在 8.1 和 8.2 上于 14 秒后失败（使用 `db=1` 而非默认的 `db=0` 时为 16.7 秒）：这超过了默认 `lock_ttl=30` 时两次锁续期之间的 10 秒。redis-py 8.1 和 8.2 默认还会发送 `CLIENT MAINT_NOTIFICATIONS ON` 并等待其回复，尽管 Redis 7.4 和 8.12 对它回复的是错误；在客户端关闭维护通知（maintenance notifications），或服务器立即发送该错误时，该命令于 11.3 秒后失败（`db=1` 时为 14 秒）。请用你自己的客户端、网络和 Redis 测量失败的命令要花多长时间，并选择超时、重试次数和 `lock_ttl`，使它远在 `lock_ttl / 3` 之内结束，如上文所述。
 - **内存上限与淘汰**：idemptx 存储的每个键都有 TTL（缓存的响应是 `key_ttl`，锁是 `lock_ttl`），因此一旦 Redis 达到 `maxmemory`，除 `noeviction` 以外的任何 `maxmemory-policy` 都可能淘汰它们，`volatile-*` 策略也不例外。响应被淘汰后，重试会再次执行端点。锁被淘汰后，重试会在第一个请求仍在执行端点时执行端点；如果第一个请求的端点在下一次续期时仍在执行，第一个请求会记录 `Lost idempotency lock ...`。在把 Redis 7.4 和 8.12 填充到超过 `maxmemory` 的测试中，每一种会淘汰键的策略都淘汰了已存储的响应，而且除 `allkeys-lfu` 和 `volatile-lfu` 之外，也都淘汰了端点正在执行的请求的锁，导致重试第二次执行了端点。
 
   使用 `noeviction` 时，Redis 会保留每个键，转而拒绝可能使用更多内存的命令。它会回复 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 会将其作为 `OutOfMemoryError` 抛出，这是一种 `ResponseError`（redis-py 4.5.5 抛出的是普通的 `ResponseError`）：

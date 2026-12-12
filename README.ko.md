@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
+<!-- source: README.md sha256:92d72101258c796a3ec1f8c8827dee58d44e34d6baea2b3d0ea43a7096273ebe -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -142,7 +142,7 @@ async def create_payment(request: Request):
 memory ≈ responses cached per second × memory per response × key_ttl
 ```
 
-응답을 저장하는 요청만 세십시오. 재생과, 캐시되지 않는 응답(`cache_status_codes` 참고)은 메모리를 차지하지 않습니다. 트래픽이 변한다면, 비율에 `key_ttl`을 곱하는 대신 길이가 `key_ttl`인 가장 바쁜 구간에 캐시되는 응답 수를 세십시오. 캐시된 응답은 본문보다 많은 메모리를 차지합니다. idemptx는 본문을 base64로 인코딩해 저장하므로 크기가 4/3배가 되고, 이를 상태 코드, 헤더, 요청 시그니처와 함께 JSON 레코드에 담으며, Redis는 키마다 자체 오버헤드를 더합니다. Redis 7.4와 8.12에서 측정한 결과, 본문의 4/3에 최대 약 1 KB를 더한 값이었습니다. 예를 들어 2 KB JSON 본문은 3.6~3.8 KB를 차지합니다. 응답이 실제로 차지하는 양을 보려면, idemptx가 저장하는 키(기본 접두사에서는 `idempotency:cache:{...}`) 몇 개에 `MEMORY USAGE`를 실행하십시오.
+응답을 저장하는 요청만 세십시오. 재생과, 캐시되지 않는 응답(`cache_status_codes` 참고)은 메모리를 차지하지 않습니다. 트래픽이 변한다면, 비율에 `key_ttl`을 곱하는 대신 길이가 `key_ttl`인 가장 바쁜 구간에 캐시되는 응답 수를 세십시오. 캐시된 응답은 본문보다 많은 메모리를 차지합니다. idemptx는 본문을 base64로 인코딩해 저장하므로 크기가 4/3배가 되고, 이를 상태 코드, 헤더, 요청 시그니처와 함께 JSON 레코드에 담으며, Redis는 키마다 자체 오버헤드를 더합니다. Redis 7.4와 8.12에서 측정한 결과, 본문이 4 KB 이하인 응답은 본문의 4/3에 최대 약 1 KB를 더한 값이었습니다. 예를 들어 2 KB JSON 본문은 3.6~3.8 KB를 차지합니다. 더 큰 응답은 그보다 더 많이 차지했습니다. Redis의 메모리 할당자가 각 값을 자신의 크기 클래스(size class) 중 하나로 올림하기 때문이며, 6 KB 본문은 본문의 4/3에 2.1 KB를, 64 KB 본문은 10.8 KB를 더한 값이었습니다. 응답이 실제로 차지하는 양을 보려면, idemptx가 저장하는 키(기본 접두사에서는 `idempotency:cache:{...}`) 몇 개에 `MEMORY USAGE`를 실행하십시오.
 
 본문이 2 KB이고 응답 하나를 4 KB로 셀 때(1 KB = 1024바이트, 1 MB = 1024 KB, 1 GB = 1024 MB):
 
@@ -248,7 +248,7 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   from redis.backoff import ExponentialBackoff
   from redis.retry import Retry
 
-  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
 
   client = redis.Redis(
       host='localhost',
@@ -270,7 +270,7 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
 
   비동기 클라이언트에는 `redis.asyncio.retry`의 `Retry`가, 동기 클라이언트에는 `redis.retry`의 `Retry`가 필요하며, `Redis.from_url(...)`도 같은 인수를 받습니다. `retry_on_error`를 빼지 마십시오. redis-py 4.x에서는 `retry`만으로는 실패를 막지 못했습니다. `socket_connect_timeout`도 설정하십시오. 그렇지 않으면 redis-py 8은 연결에 최대 5초를 기다립니다.
 
-  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3~7.4에서 8.5초, 8.1과 8.2에서 11.3초, 8.1에서 `db=1`이면 14초 뒤에 실패했습니다. 뒤의 두 값은 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
+  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `CLIENT MAINT_NOTIFICATIONS`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트(동기 클라이언트와 비동기 클라이언트의 결과가 같았습니다)에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전(4.5.5, 4.6, 5.3, 6.4, 7.4, 8.1, 8.2)에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3, 6.4, 7.4에서 8.5초, 8.1과 8.2에서 14초(기본값 `db=0` 대신 `db=1`이면 16.7초) 뒤에 실패했습니다. 이는 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. redis-py 8.1과 8.2는 기본적으로 `CLIENT MAINT_NOTIFICATIONS ON`도 보내며, Redis 7.4와 8.12가 이 명령에 오류로 회신하는데도 그 회신을 기다립니다. 클라이언트에서 유지 보수 알림(maintenance notifications)을 끄거나 서버가 그 오류를 바로 보낸 경우에는 명령이 11.3초(`db=1`이면 14초) 뒤에 실패했습니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
 - **메모리 한도와 축출**: idemptx가 저장하는 모든 키에는 TTL이 있으므로(캐시된 응답에는 `key_ttl`, 락에는 `lock_ttl`), Redis가 `maxmemory`에 도달하면 `noeviction`을 제외한 모든 `maxmemory-policy`가 `volatile-*` 정책을 포함해 이 키들을 축출할 수 있습니다. 응답이 축출되면 재시도가 엔드포인트를 다시 실행합니다. 락이 축출되면 첫 번째 요청이 아직 엔드포인트를 실행하는 동안 재시도가 엔드포인트를 실행합니다. 첫 번째 요청은 다음 갱신 시점에 엔드포인트가 아직 실행 중이면 `Lost idempotency lock ...`을 로그에 기록합니다. Redis 7.4와 8.12를 `maxmemory` 이상으로 채운 테스트에서, 축출하는 모든 정책이 저장된 응답을 축출했고, `allkeys-lfu`와 `volatile-lfu`를 제외한 모든 정책이 엔드포인트가 실행 중인 요청의 락도 축출해, 재시도가 엔드포인트를 두 번째로 실행했습니다.
 
   `noeviction`에서는 Redis가 모든 키를 유지하는 대신, 메모리를 더 쓸 수 있는 명령을 거부합니다. Redis는 `OOM command not allowed when used memory > 'maxmemory'`로 회신하며, redis-py는 이를 `ResponseError`의 일종인 `OutOfMemoryError`로 발생시킵니다(redis-py 4.5.5는 일반 `ResponseError`를 발생시킵니다).

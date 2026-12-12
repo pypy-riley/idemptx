@@ -111,12 +111,12 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
     fail the request. The timeouts bound each connection attempt and each reply to 1 second, not a whole command:
     each retry reconnects and sends setup commands such as `HELLO` first, each with its own timeout, so a command
     that fails can take many times that. In the test described there, with these settings and a Redis that answered
-    each setup command after 0.9 seconds but never the command itself, a command failed after 11 to 14 seconds with
-    redis-py 8, which the image installs: longer than the 10 seconds between the lock refreshes of a running request
-    (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than it has left to live expires, and a
-    retry can then run the endpoint a second time. Measure how long a failing command takes with your client,
-    network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well within
-    `lock_ttl / 3`.
+    each setup command after 0.9 seconds but never the command itself, a command failed after about 14 seconds with
+    redis-py 8.1 and 8.2 and `db=0`, as here (the image installs redis-py 8): longer than the 10 seconds between the
+    lock refreshes of a running request (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than it
+    has left to live expires, and a retry can then run the endpoint a second time. Measure how long a failing command
+    takes with your client, network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well
+    within `lock_ttl / 3`.
   - `AsyncRedisBackend` stores the responses and locks in that Redis. The app is async, so it uses the async client;
     `RedisBackend` takes a sync `redis.Redis` client.
   - `install_exception_handlers(app)` turns idemptx's exceptions into the `400`, `409` and `422` responses above.
