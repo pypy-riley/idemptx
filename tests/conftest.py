@@ -8,7 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
-from idemptx.exceptions import ConflictRequestException, MissingKeyException
+from idemptx.exceptions import install_exception_handlers
 
 
 @pytest.fixture(params=['memory', 'redis', 'async-redis'])
@@ -26,14 +26,7 @@ def backend(request):
 @pytest.fixture
 def app(backend):
     app = FastAPI()
-
-    @app.exception_handler(MissingKeyException)
-    async def handle_missing_key(request: Request, exc: MissingKeyException):
-        return JSONResponse(status_code=400, content={'detail': str(exc)})
-
-    @app.exception_handler(ConflictRequestException)
-    async def handle_conflict(request: Request, exc: ConflictRequestException):
-        return JSONResponse(status_code=409, content={'detail': str(exc)})
+    install_exception_handlers(app)
 
     @app.post('/echo')
     @idempotent(storage_backend=backend)
