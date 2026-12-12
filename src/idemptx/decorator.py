@@ -14,13 +14,26 @@ from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable,
 from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, NoReturn, ParamSpec, cast, overload
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    NoReturn,
+    ParamSpec,
+    TypeAlias,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+    overload,
+)
 
 import anyio
 import anyio.to_thread
 from anyio.lowlevel import RunVar, checkpoint_if_cancelled
-from fastapi import Request, Response
+from fastapi import Request, Response, params
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
@@ -40,6 +53,28 @@ _P = ParamSpec('_P')
 OnCacheError = Literal['hold_lock', 'release_lock']
 _ON_CACHE_ERROR_CHOICES = ('hold_lock', 'release_lock')
 
+KeyScope: TypeAlias = Callable[[Request], str | Awaitable[str]]
+"""
+The type of `key_scope`: a function that takes the request and returns its scope, a string.
+
+`@idempotent(..., key_scope=...)` calls it with the request, once for each request that has an Idempotency-Key, before
+the request reads the cache or takes the lock, and adds the string it returns to the key the request is stored under,
+so that requests with different scopes never share a lock or a cached response. It is not called for a request without
+an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request and nothing else, so it reads an
+identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``.
+
+A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
+worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
+endpoints and dependencies in; a function that only reads ``request.state`` is best written as ``async def``. If the
+function returns an awaitable, it is awaited once.
+
+The scope must be a non-blank string that can be encoded as UTF-8: the same string for every attempt of a request, e.g.
+``f'user-v1:{user.id}'`` for a user that a dependency verified and put in ``request.state``. An HTTPException that the
+function raises is passed on as it is (a 401 or 403, say). If it raises anything else, or returns anything but such a
+string, the request fails with a RuntimeError (a 500). Either way it fails before its signature is computed, the backend
+is called or the endpoint runs.
+"""
+
 # Seconds between cache/lock polls while waiting for another request with the same key.
 _WAIT_POLL_INTERVAL = 0.1
 # The lock is refreshed every lock_ttl / _HEARTBEAT_DIVISOR seconds from the moment it is acquired.
@@ -58,6 +93,10 @@ _CLEANUP_TIMEOUT = 5.0
 # call keeps its thread until it returns, even once its request stopped waiting for it (see _run_in_backend_thread).
 _BACKEND_THREAD_LIMIT = 40
 _backend_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_backend_limiter')
+# Worker threads available per event loop to plain-function key_scope calls, apart from both: neither busy endpoints
+# nor a slow backend can hold up resolving a scope, and a slow scope cannot hold up lock heartbeats.
+_KEY_SCOPE_THREAD_LIMIT = 40
+_key_scope_thread_limiter: RunVar[anyio.CapacityLimiter] = RunVar('idemptx_key_scope_thread_limiter')
 # Tasks that nothing waits for any more, referenced here until they finish (see _keep_until_done): the event loop
 # itself only keeps weak references to tasks.
 _abandoned_tasks: set[asyncio.Future[Any]] = set()
@@ -169,6 +208,15 @@ class _BackendLimiter:
         """What anyio's CapacityLimiter.statistics() says, except the borrowers."""
         waiting = sum(not waiter.done() for waiter in self._waiters)
         return anyio.CapacityLimiterStatistics(self.borrowed_tokens, self.total_tokens, (), waiting)
+
+
+def _key_scope_limiter() -> anyio.CapacityLimiter:
+    try:
+        return _key_scope_thread_limiter.get()
+    except LookupError:
+        limiter = anyio.CapacityLimiter(_KEY_SCOPE_THREAD_LIMIT)
+        _key_scope_thread_limiter.set(limiter)
+        return limiter
 
 
 async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, method: str, *args, **kwargs) -> Any:
@@ -498,15 +546,171 @@ async def _get_cached_response(
     return response
 
 
-def _storage_key(method: str, path: str, idempotency_key: str) -> str:
+def _storage_key(method: str, path: str, idempotency_key: str, *, scope: str | None = None) -> str:
     """
-    Builds the backend key for a request from its HTTP method, path and Idempotency-Key.
+    Builds the backend key for a request from its HTTP method, path and Idempotency-Key, and its scope if it has one.
 
     The parts are JSON-encoded as a list (unambiguous, unlike joining them with ':') and hashed,
     so the key has a fixed length and client-supplied values cannot collide across routes or methods.
+
+    Without a scope the list has three items, exactly as in idemptx 0.3.0, so that keys stored before key_scope existed
+    are still found. With a scope it has four, so a scoped key never equals an unscoped one. The fourth item is the
+    scope's own; nothing else may ever be put there. The scope must be valid Unicode (see _key_scope_problem): JSON
+    escapes a lone surrogate the same way as part of a pair, so two different strings could otherwise encode alike.
     """
-    material = json.dumps([method.upper(), path, idempotency_key])
+    parts = [method.upper(), path, idempotency_key]
+    if scope is not None:
+        parts.append(scope)
+    material = json.dumps(parts)
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _key_scope_problem(scope: object) -> str | None:
+    """Returns what is wrong with a value returned by key_scope, as a fixed category, or None if it is a valid scope."""
+    if not isinstance(scope, str):
+        return 'wrong type'
+    # The methods of str itself, not those a subclass may override.
+    if not str.strip(scope):
+        return 'empty'
+    try:
+        str.encode(scope, 'utf-8')
+    except UnicodeEncodeError:
+        return 'invalid unicode'
+    return None
+
+
+_KEY_SCOPE_FAILED = (
+    'key_scope did not return a valid scope for this request, so it was not processed; '
+    'idemptx logged the reason as an error.'
+)
+
+
+async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, request: Request) -> str:
+    """
+    Calls key_scope(request) once and returns the scope, as a plain str, if it is valid.
+
+    A coroutine function runs on the event loop. A plain function runs in a worker thread, under a limiter of its own
+    (see _KEY_SCOPE_THREAD_LIMIT). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
+    awaited once. Cancellation propagates as usual, and so does an HTTPException: the application raised it to answer
+    the request with it.
+
+    If key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
+    logged and RuntimeError is raised with a fixed message, outside the except clause and without the original
+    exception, so that neither the scope nor the exception's message or traceback (which may hold user data) reaches
+    idemptx's log or the RuntimeError. The log line holds the function's name (`name`), the route's path template, a
+    fixed category ('raised', or what is wrong with the result) and the type name of the exception or the result.
+    """
+    try:
+        if is_async:
+            result: object = key_scope(request)
+        else:
+            result = await anyio.to_thread.run_sync(partial(key_scope, request), limiter=_key_scope_limiter())
+        if inspect.isawaitable(result):
+            result = await result
+    except StarletteHTTPException:
+        raise
+    except Exception as exc:
+        problem: str | None = 'raised'
+        type_name = type(exc).__name__
+    else:
+        # Checked apart from the call: a UnicodeEncodeError raised by key_scope itself is 'raised', not 'invalid unicode'.
+        problem, type_name = _key_scope_problem(result), type(result).__name__
+        if problem is None and isinstance(result, str):
+            # A plain str with the same characters, whatever a subclass of str overrides.
+            return str.__str__(result)
+        if inspect.iscoroutine(result):
+            result.close()  # awaited once already: don't leave it to warn that it was never awaited
+    logger.error(
+        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before it took the lock or ran '
+        'the endpoint.',
+        name,
+        request.method,
+        _route_template(request),
+        problem,
+        type_name,
+    )
+    raise RuntimeError(_KEY_SCOPE_FAILED) from None
+
+
+def _route_template(request: Request) -> str:
+    """
+    The path template of the route a request matched (`/users/{user_id}/payments`), for log messages: never the path
+    itself, whose parameters may hold personal data. '<unknown>' when the request did not come through a route.
+    """
+    path = getattr(request.scope.get('route'), 'path', None)
+    if not isinstance(path, str):
+        return '<unknown>'
+    root_path = request.scope.get('root_path', '')
+    return f'{root_path}{path}' if isinstance(root_path, str) else path
+
+
+# Defaults and Annotated metadata that FastAPI resolves for a dependency's parameters: Depends and Security, and
+# Path, Query, Header, Cookie, Body, Form and File (subclasses of Param or Body). idemptx does not resolve them.
+_FASTAPI_PARAMETER_MARKERS = (params.Depends, params.Param, params.Body)
+
+
+def _uses_fastapi_markers(key_scope: object, signature: inspect.Signature) -> bool:
+    """Whether a parameter of key_scope has a FastAPI marker as its default or in its Annotated[...] annotation."""
+    target = key_scope
+    while isinstance(target, partial):
+        target = target.func
+    if not inspect.isroutine(target):
+        target = getattr(type(target), '__call__', target)
+    try:
+        # Resolves string annotations too, e.g. under `from __future__ import annotations`.
+        hints = get_type_hints(target, include_extras=True)
+    except Exception:
+        hints = {}
+    for name, parameter in signature.parameters.items():
+        if isinstance(parameter.default, _FASTAPI_PARAMETER_MARKERS):
+            return True
+        annotation = hints.get(name, parameter.annotation)
+        if get_origin(annotation) is Annotated and any(
+            isinstance(metadata, _FASTAPI_PARAMETER_MARKERS) for metadata in get_args(annotation)[1:]
+        ):
+            return True
+    return False
+
+
+def _check_key_scope(key_scope: object) -> None:
+    """Raises TypeError if key_scope is not None and not a function that takes the request alone (messages hold no repr)."""
+    if key_scope is None:
+        return
+    # Before the check for callable: Depends(...) is not callable, and deserves its own message.
+    if isinstance(key_scope, params.Depends):  # Security(...) too
+        raise TypeError(
+            'key_scope takes a function that receives the Request and returns the scope, not Depends(...) or '
+            'Security(...): pass the function itself, and have a dependency put the identity it verified in '
+            'request.state for it to read.'
+        )
+    if inspect.isclass(key_scope):
+        raise TypeError(
+            'key_scope takes a function that receives the Request and returns the scope, not a class: pass a function, '
+            'or an instance whose __call__ takes the Request.'
+        )
+    if not callable(key_scope):
+        raise TypeError(
+            'key_scope must be a function that receives the Request and returns the scope, '
+            f'got an object of type {type(key_scope).__name__}.'
+        )
+    try:
+        signature = inspect.signature(key_scope)
+    except (TypeError, ValueError):
+        return  # a builtin without a signature: it is called as it is
+    try:
+        signature.bind(object())
+    except TypeError:
+        raise TypeError(
+            'key_scope must be a function that can be called with the Request as its only argument: '
+            'idemptx passes it nothing else.'
+        ) from None
+    if _uses_fastapi_markers(key_scope, signature):
+        raise TypeError(
+            'key_scope is not a FastAPI dependency: idemptx calls it with the Request alone and resolves none of its '
+            'parameters, so a default or an Annotated[...] with Depends(...), Security(...), Header(...), Query(...) '
+            'or another FastAPI parameter would stay as it is, the same for every request. Have a dependency put the '
+            'verified identity in request.state, and read it there.'
+        )
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -1020,6 +1224,8 @@ def idempotent(
     cache_status_codes: Container[int] = ...,
     lock_ttl: float = ...,
     on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]: ...
 
 
@@ -1034,6 +1240,8 @@ def idempotent(
     cache_status_codes: Container[int] = ...,
     lock_ttl: float = ...,
     on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
 
 
@@ -1072,6 +1280,17 @@ def idempotent(
         'Responses that are not cached at all (see cache_status_codes; streaming and file responses) release '
         'the lock normally.',
     ] = 'hold_lock',
+    *,
+    key_scope: Annotated[
+        KeyScope | None,
+        'Keyword-only. A function that takes the Request alone and returns the scope of a request with an '
+        'Idempotency-Key: a string derived from an identity the application has already authenticated (e.g. a user '
+        'or tenant ID that a dependency put in request.state). Requests with different scopes never share a lock or '
+        'a cached response. A coroutine function runs on the event loop, a plain function in a worker thread. An '
+        'HTTPException it raises is passed on; if it raises anything else or returns anything but a non-blank str, '
+        'the request fails with a 500. Either way the backend and the endpoint are not called. Default: None, no '
+        'scope: keys are the same as in idemptx 0.3.0.',
+    ] = None,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]:
     """
     FastAPI decorator that provides idempotency support.
@@ -1081,14 +1300,33 @@ def idempotent(
     return value the way FastAPI does it, except with ``required=False`` for a request without an
     ``Idempotency-Key``: the endpoint's own return value is then passed through to FastAPI.
 
+    A request is stored under its HTTP method, path and ``Idempotency-Key``, and with ``key_scope`` also under the
+    scope that ``key_scope(request)`` returns (see ``KeyScope``), so that two users or tenants who send the same key
+    each run the endpoint and get their own response. ``key_scope`` is called once per request that has an
+    ``Idempotency-Key``, after the check for a missing key and before the request signature is computed. Without
+    ``key_scope``, keys are byte for byte those of idemptx 0.3.0, so responses and locks stored before the upgrade are
+    still found.
+
     Raises:
-        TypeError: at decoration time if signature_headers is a string.
+        TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
+            that takes the request alone: ``Depends(...)`` or ``Security(...)``, a class, an object that is not
+            callable, a function that cannot be called with one argument, or one with a parameter whose default or
+            ``Annotated`` metadata is a FastAPI marker such as ``Depends(...)`` or ``Header()``, which idemptx would
+            not resolve.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
+
+    For a request with an ``Idempotency-Key``, an ``HTTPException`` raised by ``key_scope`` reaches FastAPI as it is.
+    If ``key_scope`` raises anything else, or returns anything but a non-blank ``str`` that can be encoded as UTF-8,
+    the decorated function raises RuntimeError, which FastAPI answers with a 500; the reason is logged as an error,
+    without the scope, the exception's message or its traceback.
     """
+    _check_key_scope(key_scope)
     if isinstance(signature_headers, str):
         raise TypeError('signature_headers must be a sequence of header names, not a string')
     _validate_options(key_ttl, lock_ttl, wait_timeout, on_cache_error)
+    key_scope_is_async = key_scope is not None and _is_async_callable(key_scope)
+    key_scope_name = getattr(key_scope, '__qualname__', type(key_scope).__qualname__)
 
     def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Any]]:
         is_async = _is_async_callable(func)
@@ -1112,10 +1350,17 @@ def idempotent(
                     raise MissingKeyException('Missing Idempotency-Key')
                 return await _call_endpoint(func, is_async, args, kwargs)
 
+            # Resolved once, before the signature is computed or the backend called, and outside the loop below:
+            # waiting for the key or claiming it again never calls key_scope a second time.
+            scope = (
+                await _resolve_key_scope(key_scope, key_scope_is_async, key_scope_name, request)
+                if key_scope is not None
+                else None
+            )
             req_signature = (
                 hash_request(request, await request.body(), signature_headers) if validate_signature else None
             )
-            cache_key = _storage_key(request.method, request.url.path, idempotency_key)
+            cache_key = _storage_key(request.method, request.url.path, idempotency_key, scope=scope)
 
             # One deadline for the whole request, however often it has to claim the key again.
             deadline = time.monotonic() + wait_timeout

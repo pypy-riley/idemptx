@@ -3962,8 +3962,10 @@ def test_memory_backend_rejects_non_positive_sweep_interval(sweep_interval):
 
 
 def test_idempotent_parameter_order_is_fixed():
-    # Positional callers depend on this order: new options are only ever appended.
-    assert list(inspect.signature(idempotent).parameters) == [
+    # Positional callers depend on this order: new options are only ever appended, and since key_scope they are
+    # keyword-only, so the nine positional parameters stay as they are.
+    parameters = inspect.signature(idempotent).parameters
+    assert list(parameters) == [
         'storage_backend',
         'key_ttl',
         'required',
@@ -3973,7 +3975,13 @@ def test_idempotent_parameter_order_is_fixed():
         'cache_status_codes',
         'lock_ttl',
         'on_cache_error',
+        'key_scope',
     ]
+    assert [name for name, p in parameters.items() if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD] == list(
+        parameters
+    )[:9]
+    assert parameters['key_scope'].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters['key_scope'].default is None
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,25 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Added
+
+- `key_scope` option of `@idempotent`, keyword-only: a function that takes the request and returns its scope, a string
+  such as the ID of the authenticated user or tenant. Requests with different scopes never share a lock or a stored
+  response, whatever their signatures. It is called once for each request with an `Idempotency-Key`, before the cache
+  is read or the lock taken; a coroutine function runs on the event loop, a plain function in a worker thread of its
+  own limiter (at most 40 per event loop), not in the threadpool of endpoints. An `HTTPException` it raises is passed
+  on; any other exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, fails the request
+  with a `RuntimeError` (a `500`) and logs one error without the scope, the exception's message or the request's path.
+  The decorator raises `TypeError` when `key_scope` is not a function of the request alone, e.g. `Depends(...)`, a
+  class, or a function with a FastAPI marker such as `Header()` among its parameters. See
+  [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
+- `KeyScope`, the type of `key_scope`, exported from `idemptx`.
+
+Without `key_scope`, or with `key_scope=None`, storage keys and Redis key names are those of 0.3.0 and 0.3.1:
+processes of these versions share locks and responses, and responses that they stored still replay. Setting, changing
+or removing `key_scope` on an endpoint changes its keys: read *Turning `key_scope` on, changing it or turning it off* in
+the README first.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

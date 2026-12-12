@@ -3,7 +3,8 @@ The keys idemptx 0.3.0 stores requests under, pinned byte for byte.
 
 A deployment that upgrades must find the responses and locks that 0.3.0 stored: a different key for the same request
 would run its endpoint again. The digests and the Redis key names below were computed with idemptx 0.3.0, and the
-record in LEGACY_V2_RECORD was stored by idemptx 0.3.0's RedisBackend.
+record in LEGACY_V2_RECORD was stored by idemptx 0.3.0's RedisBackend. Without key_scope, whether left out or passed as
+None, idemptx must keep using exactly these keys.
 """
 
 import asyncio
@@ -89,6 +90,8 @@ LEGACY_V2_RECORD = (
 )
 LEGACY_V2_BODY = b'{"order_id":"o-1","charged":1999}'
 
+# @idempotent options that must leave the keys as they were in 0.3.0.
+UNSCOPED_OPTIONS = pytest.mark.parametrize('options', [{}, {'key_scope': None}], ids=['no-key-scope', 'key-scope-none'])
 BACKEND_METHODS = ('get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
 
 
@@ -143,13 +146,16 @@ def test_redis_key_names_are_the_ones_of_0_3_0(method, path, key, material, dige
 
 
 @pytest.mark.asyncio
+@UNSCOPED_OPTIONS
 @pytest.mark.parametrize(('method', 'path', 'key', 'material', 'digest'), SENDABLE_KEYS)
-async def test_every_backend_call_of_a_request_uses_the_key_of_0_3_0(backend, method, path, key, material, digest):
+async def test_every_backend_call_of_a_request_uses_the_key_of_0_3_0(
+    backend, method, path, key, material, digest, options
+):
     calls = spy_on(backend)
     app = FastAPI()
 
     @app.api_route(path, methods=[method])
-    @idempotent(backend)
+    @idempotent(backend, **options)
     async def endpoint(request: Request):
         return {'ok': True}
 
@@ -163,8 +169,9 @@ async def test_every_backend_call_of_a_request_uses_the_key_of_0_3_0(backend, me
 
 
 @pytest.mark.asyncio
+@UNSCOPED_OPTIONS
 @pytest.mark.parametrize('kind', ['sync', 'async'])
-async def test_redis_key_names_written_are_the_ones_of_0_3_0(kind):
+async def test_redis_key_names_written_are_the_ones_of_0_3_0(kind, options):
     method, path, key, _, digest = SENDABLE_KEYS[0]
     if kind == 'sync':
         client = fakeredis.FakeRedis(decode_responses=True)
@@ -176,7 +183,7 @@ async def test_redis_key_names_written_are_the_ones_of_0_3_0(kind):
     app = FastAPI()
 
     @app.api_route(path, methods=[method])
-    @idempotent(storage)
+    @idempotent(storage, **options)
     async def endpoint(request: Request):
         entered.set()
         await asyncio.wait_for(release.wait(), STEP_TIMEOUT)
@@ -195,13 +202,14 @@ async def test_redis_key_names_written_are_the_ones_of_0_3_0(kind):
 
 
 @pytest.mark.asyncio
-async def test_response_stored_by_0_3_0_is_replayed(backend):
+@UNSCOPED_OPTIONS
+async def test_response_stored_by_0_3_0_is_replayed(backend, options):
     runs = Counter()
     app = FastAPI()
     install_exception_handlers(app)
 
     @app.post('/orders', status_code=201)
-    @idempotent(backend)
+    @idempotent(backend, **options)
     async def create_order(request: Request, response: Response):
         runs['create_order'] += 1
         response.headers['X-Order'] = 'o-2'

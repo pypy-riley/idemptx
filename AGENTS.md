@@ -5,10 +5,11 @@ Guidance for AI coding agents working in this repository. Human contributors: se
 ## Project
 
 idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per HTTP method, route path and
-`Idempotency-Key`, stores the response in a pluggable storage backend (Redis or in-memory), and replays it for retries
-with the same key.
+`Idempotency-Key` (and scope, when its `key_scope` option is set), stores the response in a pluggable storage backend
+(Redis or in-memory), and replays it for retries with the same key.
 
-- `src/idemptx/decorator.py`: the `@idempotent` decorator (key and request signature, lock, cache, waiting).
+- `src/idemptx/decorator.py`: the `@idempotent` decorator (key scope, key and request signature, lock, cache,
+  waiting).
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -69,8 +70,9 @@ included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to 
 
 ## Core invariant
 
-The handler must never run twice for the same idempotency key. Any change to the lock, cache reads or writes, the
-wait-for-result logic, or a backend must come with tests that prove it under concurrency:
+The handler must never run twice for the same idempotency key: the same HTTP method, path and `Idempotency-Key`, and,
+when `key_scope` is set, the same scope. Any change to the lock, cache reads or writes, the wait-for-result logic,
+`key_scope`, or a backend must come with tests that prove it under concurrency:
 
 - Make every race deterministic: order the steps with `asyncio.Event`, injected hooks or a fake clock. Never rely on
   `sleep` timing to make a race happen or not happen.
@@ -96,6 +98,10 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
   waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
+
+Without `key_scope`, storage keys and Redis key names must stay byte-for-byte those of idemptx 0.3.0, so that
+processes of different versions share locks and responses and stored responses still replay after an upgrade.
+`tests/test_storage_keys.py` pins them: never change its expected values to make a change pass.
 
 ## Code style
 
