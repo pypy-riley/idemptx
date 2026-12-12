@@ -537,7 +537,7 @@ async def _run_under_lease(
                 if not lease.valid:
                     logger.warning(
                         'Idempotency lock %s was lost while the handler ran; its response is stored only if no '
-                        'other request has claimed the key since.',
+                        'other request holds the lock and no response is stored for the key.',
                         cache_key,
                     )
                 stored = await _call_backend(

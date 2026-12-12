@@ -114,8 +114,9 @@ class StorageBackend(ABC):
 
         Stores ``value`` and returns True when the lock on ``key`` is held by ``token`` (the lock is
         released in the same step), or when nobody holds the lock and no response is stored for ``key``
-        (this request's lock expired but no other request claimed the key since). Otherwise another
-        request holds the lock, or a response is already stored: nothing changes and it returns False.
+        (e.g. this request's lock expired). Only the current state is checked: once both have expired,
+        nothing shows whether another request held the key in between. Otherwise another request holds
+        the lock, or a response is already stored: nothing changes and it returns False.
 
         :param key: The cache key to store the data under
         :param value: Dictionary with response data, status code, headers, etc.
