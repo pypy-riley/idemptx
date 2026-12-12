@@ -257,31 +257,30 @@ def redis_server_url():
 
 
 @contextlib.asynccontextmanager
-async def backend_of_kind(request, kind: str):
+async def backend_of_kind(request, kind: str, **client_options):
     """
-    A fresh backend: 'memory', 'fakeredis', 'fakeredis-async', 'real-redis' or 'real-redis-async'. A '-str' suffix
-    gives a Redis client that decodes replies to str (decode_responses=True) instead of returning bytes.
+    A fresh backend: 'memory', 'fakeredis', 'fakeredis-async', 'real-redis' or 'real-redis-async'.
+
+    `client_options` are passed to the Redis client, e.g. decode_responses=True for replies as str instead of bytes.
     """
-    decode_responses = kind.endswith('-str')
-    kind = kind.removesuffix('-str')
     if kind == 'memory':
         yield InMemoryBackend()
     elif kind == 'fakeredis':
-        yield RedisBackend(fakeredis.FakeRedis(decode_responses=decode_responses))
+        yield RedisBackend(fakeredis.FakeRedis(**client_options))
     elif kind == 'fakeredis-async':
-        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis(decode_responses=decode_responses))
+        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis(**client_options))
     else:
         url = request.getfixturevalue('redis_server_url')
         prefix = f'idemptx-test:{uuid.uuid4().hex}:'
         try:
             if kind == 'real-redis':
-                client = redis.Redis.from_url(url, decode_responses=decode_responses)
+                client = redis.Redis.from_url(url, **client_options)
                 try:
                     yield RedisBackend(client, prefix=prefix)
                 finally:
                     close_client(client)
             else:
-                client = aioredis.Redis.from_url(url, decode_responses=decode_responses)
+                client = aioredis.Redis.from_url(url, **client_options)
                 try:
                     yield AsyncRedisBackend(client, prefix=prefix)
                 finally:
@@ -296,19 +295,43 @@ async def backend_of_kind(request, kind: str):
                 close_client(cleanup_client)
 
 
-@pytest_asyncio.fixture(params=['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'])
+# The protocols the backend contract tests speak to a real Redis, as far as the installed redis-py supports them:
+# redis-py 4 only speaks RESP2; redis-py 5 adds `protocol` (RESP2 stays the default until redis-py 8 switches to
+# RESP3), and redis-py 8 adds the unified reply shapes of `legacy_responses=False`.
+_CLIENT_PARAMETERS = inspect.signature(redis.Redis.__init__).parameters
+if 'protocol' in _CLIENT_PARAMETERS:
+    REAL_REDIS_PROTOCOLS = {'resp2': {'protocol': 2}, 'resp3': {'protocol': 3}}
+    if 'legacy_responses' in _CLIENT_PARAMETERS:
+        REAL_REDIS_PROTOCOLS['resp3-unified'] = {'protocol': 3, 'legacy_responses': False}
+else:
+    REAL_REDIS_PROTOCOLS = {'resp2': {}}
+
+
+def redis_backend_params() -> list:
+    """Every Redis backend, with replies as bytes and as str and, on a real server, over every protocol."""
+    params = []
+    for kind in ('fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'):
+        protocols = REAL_REDIS_PROTOCOLS if kind.startswith('real-') else {'': {}}
+        for protocol, options in protocols.items():
+            for decode_responses in (False, True):
+                test_id = '-'.join(filter(None, [kind, protocol, 'str' if decode_responses else '']))
+                params.append(pytest.param((kind, {**options, 'decode_responses': decode_responses}), id=test_id))
+    return params
+
+
+@pytest_asyncio.fixture(params=[pytest.param(('memory', {}), id='memory'), *redis_backend_params()])
 async def lock_backend(request):
     """Every backend implementation; the 'real-redis' variants run the Lua scripts on a real server."""
-    async with backend_of_kind(request, request.param) as storage:
+    kind, client_options = request.param
+    async with backend_of_kind(request, kind, **client_options) as storage:
         yield storage
 
 
-@pytest_asyncio.fixture(
-    params=['fakeredis', 'fakeredis-str', 'fakeredis-async', 'fakeredis-async-str', 'real-redis', 'real-redis-async']
-)
+@pytest_asyncio.fixture(params=redis_backend_params())
 async def redis_lock_backend(request):
-    """Every Redis backend, with clients that return bytes and, for fakeredis, str."""
-    async with backend_of_kind(request, request.param) as storage:
+    """Every Redis backend, with the client settings of redis_backend_params()."""
+    kind, client_options = request.param
+    async with backend_of_kind(request, kind, **client_options) as storage:
         yield storage
 
 
