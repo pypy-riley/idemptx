@@ -1001,7 +1001,8 @@ async def test_cache_write_failure_holds_lock_so_retry_does_not_rerun_handler(ba
     assert is_in_progress(retry)
     assert handler.calls == 1
     assert hooked.counts['release_lock'] == 0
-    assert logged(caplog, 'Failed to cache idempotent response', with_traceback=True)
+    assert logged(caplog, 'Could not confirm storing the response', with_traceback=True)
+    assert logged(caplog, 'attempting to hold the lock until lock_ttl expires', with_traceback=True)
 
 
 @pytest.mark.asyncio
@@ -1036,7 +1037,7 @@ async def test_cache_write_failure_with_release_lock_policy_is_fail_open(backend
     assert status(first) == 'new'
     assert status(retry) == 'new'
     assert handler.calls == 2
-    assert logged(caplog, 'releasing the lock', with_traceback=True)
+    assert logged(caplog, 'attempting to release the lock', with_traceback=True)
 
 
 @pytest.mark.asyncio
@@ -1367,7 +1368,7 @@ async def test_uncached_response_releases_lock_even_with_hold_lock(backend, capl
     assert status(first) == status(retry) == 'new'  # not cached, and the lock was released rather than held
     assert handler.calls == 2
     assert hooked.counts['commit_result'] == 0
-    assert not logged(caplog, 'Failed to cache')
+    assert not logged(caplog, 'Could not confirm storing')
 
 
 @pytest.mark.asyncio
@@ -1387,7 +1388,7 @@ async def test_failed_write_of_any_cached_response_follows_on_cache_error(backen
     assert first.status_code == 200
     assert status(first) == 'new'  # the client still gets the endpoint's response
     assert hooked.counts['commit_result'] >= 1
-    assert logged(caplog, 'Failed to cache idempotent response', with_traceback=True)
+    assert logged(caplog, 'Could not confirm storing the response', with_traceback=True)
     if on_cache_error == 'hold_lock':
         assert is_in_progress(retry)
         assert handler.calls == 1
