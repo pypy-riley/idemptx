@@ -2094,6 +2094,26 @@ async def test_lazily_evaluated_annotations_of_the_request_are_accepted():
         assert runs == {'alice': 1}, name
 
 
+def test_what_a_signature_claims_is_read_without_evaluating_annotations():
+    """
+    The signatures that inspect reads for key_scope are checked too, and reading them evaluates no annotation: on Python
+    3.14+, a name imported only for type checking would raise NameError, and the claim would go unchecked.
+    """
+    modules = [key_scope_markers]
+    if sys.version_info >= (3, 14):
+        modules.append(key_scope_deferred)
+
+    for module in modules:
+        for name, scope in module.SCOPES_WITH_OTHER_PARAMETERS.items():
+            claims = key_scope_check._claimed_signatures(scope)
+            assert len(claims) == 2, name
+            assert not any(key_scope_check._takes_the_request_alone(claim) for claim in claims), name
+        for name, scope in module.SCOPES_TAKING_THE_REQUEST_ALONE.items():
+            claims = key_scope_check._claimed_signatures(scope)
+            assert len(claims) == 2, name
+            assert all(key_scope_check._takes_the_request_alone(claim) for claim in claims), name
+
+
 def test_key_scope_type_alias_is_exported():
     assert 'KeyScope' in idemptx.__all__
     assert idemptx.KeyScope is decorator_module.KeyScope

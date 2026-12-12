@@ -10,7 +10,8 @@ checking), the check refuses every parameter but the one the Request goes to, wh
 looks at the code that runs, not only at what a signature claims, and each of these must be callable with one
 positional argument, with no other named parameter (*args and **kwargs are fine):
 
-- the signature inspect reads for key_scope, as it is and as functools.wraps describes it, when inspect can read it;
+- the signature inspect reads for key_scope, as it is and as functools.wraps describes it, without evaluating
+  annotations, when inspect can read it;
 - the signature that the code of each function behind key_scope declares (not its `__signature__`), with what is bound
   on the way: through partials and what they bind, bound methods, the `__call__` of callable objects in its every form,
   and each function of a `__wrapped__` chain.
@@ -21,12 +22,16 @@ of what it binds.
 """
 
 import inspect
+import sys
 import types
 from collections.abc import Callable
 from functools import partial
 from typing import Any, NamedTuple
 
 from fastapi import params
+
+if sys.version_info >= (3, 14):
+    import annotationlib
 
 # What FastAPI resolves for a dependency's parameters: Depends and Security (a subclass of Depends), and FieldInfo, the
 # class of Path, Query, Header, Cookie, Body, Form and File (through params.Param and params.Body) and of a bare
@@ -37,6 +42,12 @@ FASTAPI_MARKERS: tuple[type, ...] = (params.Depends, params.FieldInfo)  # type: 
 
 # Calls followed at most (partials, methods, __call__ and __wrapped__), against cycles.
 _MAX_STEPS = 64
+
+# From Python 3.14, inspect.signature() evaluates annotations unless told otherwise, and raises NameError for a name
+# imported only for type checking: FORWARDREF leaves such a name as it is.
+_SIGNATURE_OPTIONS: dict[str, Any] = {}
+if sys.version_info >= (3, 14):
+    _SIGNATURE_OPTIONS['annotation_format'] = annotationlib.Format.FORWARDREF
 
 _NAMED = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 _MISSING = object()
@@ -102,15 +113,16 @@ def _takes_the_request_alone(signature: inspect.Signature) -> bool:
 
 def _claimed_signatures(key_scope: Callable[..., Any]) -> list[inspect.Signature]:
     """
-    The signatures inspect reads for key_scope, as it is and as functools.wraps describes it. One that it cannot read
-    is left out: on Python 3.14+, inspect evaluates annotations, and fails on a name imported only for type checking,
-    say. _CodeBehind checks the code that runs either way.
+    The signatures inspect reads for key_scope, as it is and as functools.wraps describes it, without evaluating
+    annotations. One that inspect cannot read, such as a `__signature__` that is not a Signature, is left out, and that
+    is safe: what a signature claims is never called, and the signatures of the code that runs, which _CodeBehind
+    reads from `__code__` and the arguments bound on the way, decide whether key_scope takes the Request alone.
     """
     signatures = []
     for follow_wrapped in (False, True):
         try:
-            signatures.append(inspect.signature(key_scope, follow_wrapped=follow_wrapped))
-        except Exception:  # ValueError, TypeError, NameError, or whatever a broken __signature__ raises
+            signatures.append(inspect.signature(key_scope, follow_wrapped=follow_wrapped, **_SIGNATURE_OPTIONS))
+        except Exception:  # ValueError, TypeError, or whatever a broken __signature__ or annotation raises
             continue
     return signatures
 
