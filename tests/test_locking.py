@@ -1,0 +1,977 @@
+"""
+Lock ownership, concurrency and storage-failure tests.
+
+Concurrent scenarios are scheduled explicitly with asyncio.Event gates and backend hooks
+(or a fake clock), so outcomes never depend on how long a sleep happens to take.
+"""
+
+import asyncio
+import inspect
+import logging
+import math
+import os
+import re
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+from collections import Counter, defaultdict
+from types import SimpleNamespace
+
+import fakeredis
+import pytest
+import pytest_asyncio
+import redis
+import redis.asyncio as aioredis
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from httpx import ASGITransport, AsyncClient
+from idemptx import decorator as decorator_module
+from idemptx.backend.base import AsyncStorageBackend
+from idemptx.backend.memory import InMemoryBackend
+from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
+from idemptx.decorator import idempotent
+from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
+
+# Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
+STEP_TIMEOUT = 5
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+async def resolve(result):
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+async def wait_for(event: asyncio.Event) -> None:
+    await asyncio.wait_for(event.wait(), STEP_TIMEOUT)
+
+
+class FakeClock:
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class ClockedMemoryBackend(InMemoryBackend):
+    """InMemoryBackend whose notion of time is a FakeClock."""
+
+    def __init__(self, clock: FakeClock, **kwargs):
+        self.clock = clock
+        super().__init__(**kwargs)
+
+    def _now(self) -> float:
+        return self.clock()
+
+
+class HookedBackend(AsyncStorageBackend):
+    """
+    Async wrapper around any backend that lets a test pause, observe or fail individual calls.
+
+    `before[name]` runs before delegating and may raise to fail the call; `after[name]` runs with the
+    result. Both receive a namespace with the method name, its 1-based call index, args, kwargs and result.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.before = {}
+        self.after = {}
+        self.counts = Counter()
+
+    async def _call(self, name, *args, **kwargs):
+        self.counts[name] += 1
+        info = SimpleNamespace(name=name, index=self.counts[name], args=args, kwargs=kwargs, result=None)
+        if name in self.before:
+            await self.before[name](info)
+        info.result = await resolve(getattr(self.inner, name)(*args, **kwargs))
+        if name in self.after:
+            await self.after[name](info)
+        return info.result
+
+    async def get(self, key):
+        return await self._call('get', key)
+
+    async def set(self, key, value, ttl):
+        return await self._call('set', key, value, ttl=ttl)
+
+    async def acquire_lock(self, key, ttl, token):
+        return await self._call('acquire_lock', key, ttl=ttl, token=token)
+
+    async def release_lock(self, key, token):
+        return await self._call('release_lock', key, token=token)
+
+    async def refresh_lock(self, key, ttl, token):
+        return await self._call('refresh_lock', key, ttl=ttl, token=token)
+
+
+class Handler:
+    """Endpoint body that counts executions and can block or fail a given (1-based) call."""
+
+    def __init__(self):
+        self.calls = 0
+        self.started = defaultdict(asyncio.Event)
+        self.gates = {}
+        self.errors = {}
+
+    def block(self, call_number: int) -> asyncio.Event:
+        self.gates[call_number] = asyncio.Event()
+        return self.gates[call_number]
+
+    async def __call__(self, request: Request):
+        self.calls += 1
+        number = self.calls
+        self.started[number].set()
+        if number in self.gates:
+            await wait_for(self.gates[number])
+        if number in self.errors:
+            raise self.errors[number]
+        return JSONResponse({'call': number})
+
+
+def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
+    app = FastAPI()
+
+    @app.exception_handler(MissingKeyException)
+    async def missing_key(request: Request, exc: MissingKeyException):
+        return JSONResponse(status_code=400, content={'error': 'missing_key'})
+
+    @app.exception_handler(ConflictRequestException)
+    async def conflict(request: Request, exc: ConflictRequestException):
+        return JSONResponse(status_code=409, content={'error': 'conflict'})
+
+    @app.exception_handler(RequestInProgressException)
+    async def in_progress(request: Request, exc: RequestInProgressException):
+        return JSONResponse(status_code=409, content={'error': 'in_progress'})
+
+    @idempotent(storage_backend=storage_backend, **options)
+    async def endpoint(request: Request):
+        return await handler(request)
+
+    for path in paths:
+        app.add_api_route(path, endpoint, methods=list(methods))
+    return app
+
+
+def client_for(app) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
+
+
+async def send(client: AsyncClient, key: str, *, path: str = '/pay', method: str = 'POST'):
+    return await client.request(method, path, json={'amount': 1}, headers={'Idempotency-Key': key})
+
+
+def status(response) -> str | None:
+    return response.headers.get('X-Idempotency-Status')
+
+
+def is_in_progress(response) -> bool:
+    return response.status_code == 409 and response.json() == {'error': 'in_progress'}
+
+
+def logged(caplog, text: str, *, with_traceback: bool = False) -> bool:
+    return any(text in r.getMessage() and (r.exc_info is not None or not with_traceback) for r in caplog.records)
+
+
+# --------------------------------------------------------------------------- backends
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+@pytest.fixture(scope='module')
+def redis_server_url():
+    """
+    A real Redis for the Lua lock scripts, which fakeredis cannot run without the optional `lupa` package.
+
+    Uses IDEMPTX_TEST_REDIS_URL if set, else starts a throwaway redis-server; skips when neither is available.
+    """
+    url = os.environ.get('IDEMPTX_TEST_REDIS_URL')
+    if url:
+        yield url
+        return
+
+    binary = shutil.which('redis-server')
+    if binary is None:
+        pytest.skip('redis-server not installed: Lua lock scripts are only exercised against a real Redis')
+
+    port = _free_port()
+    process = subprocess.Popen(
+        [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    client = redis.Redis(port=port)
+    deadline = time.monotonic() + STEP_TIMEOUT
+    try:
+        while True:
+            try:
+                client.ping()
+                break
+            except redis.ConnectionError:
+                if process.poll() is not None or time.monotonic() > deadline:
+                    pytest.skip('could not start redis-server')
+                time.sleep(0.05)
+        yield f'redis://127.0.0.1:{port}/0'
+    finally:
+        client.close()
+        process.terminate()
+        process.wait(STEP_TIMEOUT)
+
+
+@pytest_asyncio.fixture(params=['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'])
+async def lock_backend(request):
+    """Every backend implementation; the 'real-redis' variants run the Lua scripts on a real server."""
+    kind = request.param
+    if kind == 'memory':
+        yield InMemoryBackend()
+    elif kind == 'fakeredis':
+        yield RedisBackend(fakeredis.FakeRedis())
+    elif kind == 'fakeredis-async':
+        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
+    else:
+        url = request.getfixturevalue('redis_server_url')
+        prefix = f'idemptx-test:{uuid.uuid4().hex}:'
+        if kind == 'real-redis':
+            client = redis.Redis.from_url(url)
+            yield RedisBackend(client, prefix=prefix)
+            client.close()
+        else:
+            client = aioredis.Redis.from_url(url)
+            yield AsyncRedisBackend(client, prefix=prefix)
+            await client.aclose()
+
+
+async def force_expire_lock(storage, key: str) -> None:
+    """Make the lock on `key` disappear exactly as if its TTL had run out."""
+    if isinstance(storage, InMemoryBackend):
+        del storage._locks[key]
+    else:
+        await resolve(storage.redis.delete(storage._lock_key(key)))
+
+
+# --------------------------------------------------------------------------- 1. re-check cache under the lock
+
+
+@pytest.mark.asyncio
+async def test_lock_winner_rechecks_cache_before_running_handler(backend):
+    hooked = HookedBackend(backend)
+    b_missed = asyncio.Event()
+    resume_b = asyncio.Event()
+
+    async def pause_first_lookup(info):
+        if info.index == 1:  # request B's first cache lookup: a miss
+            b_missed.set()
+            await wait_for(resume_b)
+
+    hooked.after['get'] = pause_first_lookup
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        task_b = asyncio.create_task(send(client, 'toctou'))
+        await wait_for(b_missed)
+        resp_a = await send(client, 'toctou')  # A runs, caches and releases the lock while B is paused
+        resume_b.set()  # B now wins the lock A released
+        resp_b = await task_b
+
+    assert status(resp_a) == 'new'
+    assert status(resp_b) == 'hit'
+    assert resp_b.json() == resp_a.json() == {'call': 1}
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_with_same_key_run_handler_once(backend):
+    waiters = 4
+    hooked = HookedBackend(backend)
+    refused_tokens = set()
+    all_waiting = asyncio.Event()
+
+    async def track_refusals(info):
+        if info.result is False:
+            refused_tokens.add(info.kwargs['token'])
+            if len(refused_tokens) >= waiters:
+                all_waiting.set()
+
+    hooked.after['acquire_lock'] = track_refusals
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)) as client:
+        first = asyncio.create_task(send(client, 'burst'))
+        await wait_for(handler.started[1])
+        others = [asyncio.create_task(send(client, 'burst')) for _ in range(waiters)]
+        await wait_for(all_waiting)
+        gate.set()
+        responses = await asyncio.gather(first, *others)
+
+    assert handler.calls == 1
+    assert [status(r) for r in responses] == ['new'] + ['hit'] * waiters
+    assert all(r.json() == {'call': 1} for r in responses)
+
+
+# --------------------------------------------------------------------------- 2. lock ownership, lock_ttl, heartbeat
+
+
+@pytest.mark.asyncio
+async def test_acquire_lock_returns_bool(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is False
+
+
+@pytest.mark.asyncio
+async def test_only_lock_owner_can_release(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+
+    assert await resolve(lock_backend.release_lock('k', token='b')) is False
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='c')) is False  # still held by 'a'
+
+    assert await resolve(lock_backend.release_lock('k', token='a')) is True
+    assert await resolve(lock_backend.release_lock('k', token='a')) is False
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='c')) is True
+
+
+@pytest.mark.asyncio
+async def test_expired_owner_cannot_release_or_refresh_next_owners_lock(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    await force_expire_lock(lock_backend, 'k')
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is True
+
+    assert await resolve(lock_backend.release_lock('k', token='a')) is False
+    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='a')) is False
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='c')) is False  # 'b' still holds it
+
+    assert await resolve(lock_backend.release_lock('k', token='b')) is True
+
+
+@pytest.mark.asyncio
+async def test_refresh_lock_requires_live_owned_lock(lock_backend):
+    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='a')) is False
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='a')) is True
+    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='b')) is False
+
+
+@pytest.mark.asyncio
+async def test_expired_holder_cannot_release_lock_of_next_holder():
+    clock = FakeClock()
+    handler = Handler()
+    gate_a = handler.block(1)
+    handler.errors[1] = HTTPException(status_code=503)  # A fails, so nothing is cached for C to replay
+    gate_b = handler.block(2)
+
+    async with client_for(build_app(ClockedMemoryBackend(clock), handler, lock_ttl=10)) as client:
+        task_a = asyncio.create_task(send(client, 'stale'))
+        await wait_for(handler.started[1])
+        clock.advance(11)  # A's lock expires while A is still running (heartbeat is ~3.3s of real time away)
+
+        task_b = asyncio.create_task(send(client, 'stale'))
+        await wait_for(handler.started[2])
+        gate_a.set()
+        resp_a = await task_a  # A releases with its own token: B's lock must survive
+
+        resp_c = await send(client, 'stale')
+        gate_b.set()
+        resp_b = await task_b
+
+    assert resp_a.status_code == 503
+    assert is_in_progress(resp_c)
+    assert status(resp_b) == 'new'
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_keeps_lock_while_handler_outlives_lock_ttl():
+    lock_ttl = 0.03  # heartbeat every 10ms of real time
+    clock = FakeClock()
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+    refresh_results = []
+    refreshed = asyncio.Event()
+
+    async def age_lock(info):
+        # Each refresh lands when 90% of lock_ttl has passed in backend time, so after three refreshes
+        # the original lock would long be expired without the heartbeat.
+        clock.advance(lock_ttl * 0.9)
+
+    async def record_refresh(info):
+        refresh_results.append(info.result)
+        if info.index == 3:
+            refreshed.set()
+
+    hooked.before['refresh_lock'] = age_lock
+    hooked.after['refresh_lock'] = record_refresh
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, lock_ttl=lock_ttl)) as client:
+        task_a = asyncio.create_task(send(client, 'slow'))
+        await wait_for(refreshed)
+        resp_b = await send(client, 'slow')
+        gate.set()
+        resp_a = await task_a
+
+    assert all(refresh_results)
+    assert is_in_progress(resp_b)
+    assert status(resp_a) == 'new'
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    storage = InMemoryBackend()
+    hooked = HookedBackend(storage)
+    lost = asyncio.Event()
+
+    async def hand_lock_to_someone_else(info):
+        storage._locks[info.args[0]] = (time.monotonic() + 60, 'someone-else')
+
+    async def note_result(info):
+        if info.result is False:
+            lost.set()
+
+    hooked.before['refresh_lock'] = hand_lock_to_someone_else
+    hooked.after['refresh_lock'] = note_result
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, lock_ttl=0.03)) as client:
+        task = asyncio.create_task(send(client, 'lost'))
+        await wait_for(lost)
+        gate.set()
+        resp = await task
+
+    assert status(resp) == 'new'
+    assert hooked.counts['refresh_lock'] == 1  # the heartbeat stops once ownership is lost
+    assert logged(caplog, 'Lost idempotency lock')
+    assert logged(caplog, 'was no longer held by this request')
+    assert [entry[1] for entry in storage._locks.values()] == ['someone-else']
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_survives_refresh_errors(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(InMemoryBackend())
+    refreshed = asyncio.Event()
+
+    async def fail_first(info):
+        if info.index == 1:
+            raise ConnectionError('redis blip')
+
+    async def note_success(info):
+        refreshed.set()
+
+    hooked.before['refresh_lock'] = fail_first
+    hooked.after['refresh_lock'] = note_success
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, lock_ttl=0.03)) as client:
+        task = asyncio.create_task(send(client, 'blip'))
+        await wait_for(refreshed)
+        gate.set()
+        resp = await task
+
+    assert status(resp) == 'new'
+    assert logged(caplog, 'Failed to refresh idempotency lock', with_traceback=True)
+
+
+# --------------------------------------------------------------------------- 3. cache write failure
+
+
+async def _storage_down(info):
+    raise RuntimeError('storage down')
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_holds_lock_so_retry_does_not_rerun_handler(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    hooked.before['set'] = _storage_down
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        first = await send(client, 'unstored')
+        retry = await send(client, 'unstored')
+
+    assert status(first) == 'new'
+    assert first.json() == {'call': 1}
+    assert is_in_progress(retry)
+    assert handler.calls == 1
+    assert hooked.counts['release_lock'] == 0
+    assert logged(caplog, 'Failed to cache idempotent response', with_traceback=True)
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_hold_ends_after_lock_ttl():
+    clock = FakeClock()
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+    hooked.before['set'] = _storage_down
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, lock_ttl=10)) as client:
+        assert status(await send(client, 'unstored')) == 'new'
+        clock.advance(9)
+        assert is_in_progress(await send(client, 'unstored'))
+        clock.advance(2)
+        retry = await send(client, 'unstored')
+
+    assert status(retry) == 'new'
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_with_release_lock_policy_is_fail_open(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    hooked.before['set'] = _storage_down
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, on_cache_error='release_lock')) as client:
+        first = await send(client, 'unstored')
+        retry = await send(client, 'unstored')
+
+    assert status(first) == 'new'
+    assert status(retry) == 'new'
+    assert handler.calls == 2
+    assert logged(caplog, 'releasing the lock', with_traceback=True)
+
+
+@pytest.mark.asyncio
+async def test_cache_write_failure_still_returns_response_when_holding_lock_fails(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(InMemoryBackend())
+    hooked.before['set'] = _storage_down
+    hooked.before['refresh_lock'] = _storage_down
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        resp = await send(client, 'unstored')
+
+    assert status(resp) == 'new'
+    assert logged(caplog, 'Failed to extend idempotency lock', with_traceback=True)
+
+
+# --------------------------------------------------------------------------- 4. key namespaces and composition
+
+
+@pytest.mark.asyncio
+async def test_lock_and_cache_namespaces_do_not_collide(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('x', ttl=10, token='a')) is True
+    assert await resolve(lock_backend.get('x:lock')) is None
+    assert await resolve(lock_backend.get('x')) is None
+
+    await resolve(lock_backend.set('x:lock', {'v': 1}, ttl=10))
+    await resolve(lock_backend.set('x', {'v': 2}, ttl=10))
+    assert await resolve(lock_backend.release_lock('x', token='a')) is True
+
+    assert await resolve(lock_backend.get('x:lock')) == {'v': 1}
+    assert await resolve(lock_backend.get('x')) == {'v': 2}
+
+
+@pytest.mark.asyncio
+async def test_colons_in_path_and_key_do_not_collide(backend):
+    handler = Handler()
+    app = build_app(backend, handler, paths=('/orders', '/orders:cancel'))
+
+    async with client_for(app) as client:
+        cancel = await send(client, 'k8', path='/orders:cancel')
+        order = await send(client, 'cancel:k8', path='/orders')
+
+    assert status(cancel) == 'new'
+    assert status(order) == 'new'
+    assert order.json() == {'call': 2}
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('validate_signature', [True, False])
+async def test_http_method_is_part_of_cache_key(backend, validate_signature):
+    handler = Handler()
+    app = build_app(backend, handler, methods=('POST', 'PUT'), validate_signature=validate_signature)
+
+    async with client_for(app) as client:
+        post = await send(client, 'same', method='POST')
+        put = await send(client, 'same', method='PUT')
+
+    assert status(post) == 'new'
+    assert status(put) == 'new'
+    assert put.json() == {'call': 2}
+
+
+def test_storage_key_is_unambiguous_fixed_length_and_method_aware():
+    storage_key = decorator_module._storage_key
+
+    assert storage_key('POST', '/orders:cancel', 'k8') != storage_key('POST', '/orders', 'cancel:k8')
+    assert storage_key('POST', '/a', 'k') != storage_key('PUT', '/a', 'k')
+    assert storage_key('post', '/a', 'k') == storage_key('POST', '/a', 'k')
+    assert re.fullmatch(r'[0-9a-f]{64}', storage_key('POST', '/a', 'x' * 10_000 + ':lock'))
+
+
+@pytest.mark.asyncio
+async def test_redis_keys_use_one_prefix_and_a_separate_lock_namespace():
+    client = fakeredis.FakeRedis(decode_responses=True)
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(RedisBackend(client), handler)) as http:
+        task = asyncio.create_task(send(http, 'layout'))
+        await wait_for(handler.started[1])
+        keys_while_running = set(client.keys('*'))
+        gate.set()
+        await task
+    keys_after = set(client.keys('*'))
+
+    digest = decorator_module._storage_key('POST', '/pay', 'layout')
+    assert keys_while_running == {f'idempotency:lock:{digest}'}
+    assert keys_after == {f'idempotency:cache:{digest}'}
+
+
+# --------------------------------------------------------------------------- 5. waiting for an in-flight request
+
+
+@pytest.mark.asyncio
+async def test_waiter_takes_over_lock_released_without_cached_response(backend):
+    hooked = HookedBackend(backend)
+    b_waiting = asyncio.Event()
+
+    async def note_refusal(info):
+        if info.result is False:
+            b_waiting.set()
+
+    hooked.after['acquire_lock'] = note_refusal
+    handler = Handler()
+    gate_a = handler.block(1)
+    handler.errors[1] = HTTPException(status_code=503)
+
+    async with client_for(build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)) as client:
+        task_a = asyncio.create_task(send(client, 'handover'))
+        await wait_for(handler.started[1])
+        started = time.monotonic()
+        task_b = asyncio.create_task(send(client, 'handover'))
+        await wait_for(b_waiting)
+        gate_a.set()
+        resp_a = await task_a
+        resp_b = await task_b
+        elapsed = time.monotonic() - started
+
+    assert resp_a.status_code == 503
+    assert status(resp_b) == 'new'
+    assert resp_b.json() == {'call': 2}
+    assert elapsed < STEP_TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_waiter_replays_response_cached_while_waiting(backend):
+    hooked = HookedBackend(backend)
+    b_waiting = asyncio.Event()
+
+    async def note_refusal(info):
+        if info.result is False:
+            b_waiting.set()
+
+    hooked.after['acquire_lock'] = note_refusal
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)) as client:
+        task_a = asyncio.create_task(send(client, 'replay'))
+        await wait_for(handler.started[1])
+        task_b = asyncio.create_task(send(client, 'replay'))
+        await wait_for(b_waiting)
+        gate.set()
+        resp_a, resp_b = await asyncio.gather(task_a, task_b)
+
+    assert status(resp_a) == 'new'
+    assert status(resp_b) == 'hit'
+    assert resp_b.json() == {'call': 1}
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_deadline_includes_backend_latency():
+    clock = FakeClock(start=0.0)
+    get_latency = 0.15
+    timeout = 0.3
+    inner = InMemoryBackend()
+    assert inner.acquire_lock('k', ttl=60, token='holder')
+    hooked = HookedBackend(inner)
+    slept = []
+
+    async def slow_get(info):
+        clock.advance(get_latency)
+
+    async def fake_sleep(seconds):
+        slept.append(seconds)
+        clock.advance(seconds)
+
+    hooked.before['get'] = slow_get
+
+    with pytest.raises(RequestInProgressException):
+        await decorator_module._replay_or_acquire_lock(
+            hooked, 'k', 'me', 60, 'sig', validate=True, timeout=timeout, interval=0.1, clock=clock, sleep=fake_sleep
+        )
+
+    assert clock.now <= timeout + get_latency + 1e-9  # overshoots the deadline by at most one backend call
+    assert sum(slept) <= timeout
+    assert hooked.counts['get'] == 2
+
+
+# --------------------------------------------------------------------------- 6. release failures
+
+
+async def _release_fails(info):
+    raise RuntimeError('release failed')
+
+
+@pytest.mark.asyncio
+async def test_release_failure_does_not_mask_handler_exception(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    hooked.before['release_lock'] = _release_fails
+    handler = Handler()
+    handler.errors[1] = ValueError('boom')
+
+    async with client_for(build_app(hooked, handler)) as client:
+        with pytest.raises(ValueError, match='boom'):
+            await send(client, 'masked')
+
+    assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
+
+
+@pytest.mark.asyncio
+async def test_release_failure_does_not_mask_successful_response(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    hooked.before['release_lock'] = _release_fails
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        resp = await send(client, 'masked')
+
+    assert resp.status_code == 200
+    assert status(resp) == 'new'
+    assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
+
+
+# --------------------------------------------------------------------------- 7. Redis-specific behaviour
+
+
+@pytest.mark.asyncio
+async def test_real_redis_runs_lua_scripts(redis_server_url):
+    client = aioredis.Redis.from_url(redis_server_url)
+    storage = AsyncRedisBackend(client, prefix=f'idemptx-test:{uuid.uuid4().hex}:')
+    try:
+        assert await storage.acquire_lock('k', ttl=10, token='a') is True
+        assert await storage.refresh_lock('k', ttl=20, token='a') is True
+        assert 10_000 < await client.pttl(storage._lock_key('k')) <= 20_000
+        assert await storage.release_lock('k', token='b') is False
+        assert await storage.release_lock('k', token='a') is True
+        assert storage._scripting_supported is True
+    finally:
+        await client.aclose()
+
+
+def test_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    storage = RedisBackend(fakeredis.FakeRedis())
+
+    assert storage.acquire_lock('k', ttl=10, token='a') is True
+    assert storage.refresh_lock('k', ttl=10, token='a') is True
+    assert storage.release_lock('k', token='a') is True
+
+    assert storage._scripting_supported is False
+    assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
+
+    assert await storage.acquire_lock('k', ttl=10, token='a') is True
+    assert await storage.refresh_lock('k', ttl=10, token='a') is True
+    assert await storage.release_lock('k', token='a') is True
+
+    assert storage._scripting_supported is False
+    assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
+
+
+def test_redis_backend_propagates_unexpected_script_errors():
+    storage = RedisBackend(fakeredis.FakeRedis())
+
+    def wrong_type(keys, args):
+        raise redis.ResponseError('WRONGTYPE Operation against a key holding the wrong kind of value')
+
+    storage._release_script = wrong_type
+    with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
+        storage.release_lock('k', token='a')
+    assert storage._scripting_supported is True
+
+
+@pytest.mark.asyncio
+async def test_async_redis_backend_propagates_unexpected_script_errors():
+    storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
+
+    async def wrong_type(keys, args):
+        raise redis.ResponseError('WRONGTYPE Operation against a key holding the wrong kind of value')
+
+    storage._release_script = wrong_type
+    with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
+        await storage.release_lock('k', token='a')
+    assert storage._scripting_supported is True
+
+
+@pytest.mark.parametrize(('rewritten_token', 'released'), [('a', True), ('b', False)])
+def test_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(monkeypatch, rewritten_token, released):
+    client = fakeredis.FakeRedis()
+    storage = RedisBackend(client)
+    storage._scripting_supported = False
+    assert storage.acquire_lock('k', ttl=10, token='a') is True
+    lock_key = storage._lock_key('k')
+    make_pipeline = client.pipeline
+    interfered = []
+
+    def pipeline_with_interference(*args, **kwargs):
+        pipe = make_pipeline(*args, **kwargs)
+        watched_get = pipe.get
+
+        def get(key):
+            value = watched_get(key)
+            if not interfered:  # someone rewrites the lock between WATCH and EXEC, aborting the transaction
+                interfered.append(key)
+                client.set(lock_key, rewritten_token, px=10_000)
+            return value
+
+        pipe.get = get
+        return pipe
+
+    monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
+
+    assert storage.release_lock('k', token='a') is released
+    assert interfered == [lock_key]
+    assert (client.get(lock_key) is None) is released
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('rewritten_token', 'released'), [('a', True), ('b', False)])
+async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(
+    monkeypatch, rewritten_token, released
+):
+    client = fakeredis.aioredis.FakeRedis()
+    storage = AsyncRedisBackend(client)
+    storage._scripting_supported = False
+    assert await storage.acquire_lock('k', ttl=10, token='a') is True
+    lock_key = storage._lock_key('k')
+    make_pipeline = client.pipeline
+    interfered = []
+
+    def pipeline_with_interference(*args, **kwargs):
+        pipe = make_pipeline(*args, **kwargs)
+        watched_get = pipe.get
+
+        async def get(key):
+            value = await watched_get(key)
+            if not interfered:  # someone rewrites the lock between WATCH and EXEC, aborting the transaction
+                interfered.append(key)
+                await client.set(lock_key, rewritten_token, px=10_000)
+            return value
+
+        pipe.get = get
+        return pipe
+
+    monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
+
+    assert await storage.release_lock('k', token='a') is released
+    assert interfered == [lock_key]
+    assert (await client.get(lock_key) is None) is released
+
+
+# --------------------------------------------------------------------------- 8. in-memory backend
+
+
+def test_memory_backend_ignores_wall_clock_jumps(monkeypatch):
+    storage = InMemoryBackend()
+    storage.set('k', {'v': 1}, ttl=10)
+    real_time = time.time
+    monkeypatch.setattr(time, 'time', lambda: real_time() + 3600)
+
+    assert storage.get('k') == {'v': 1}
+
+
+def test_memory_backend_drops_expired_entries_on_read():
+    clock = FakeClock()
+    storage = ClockedMemoryBackend(clock)
+    storage.set('k', {'v': 1}, ttl=10)
+    assert storage.acquire_lock('lock', ttl=10, token='a') is True
+    clock.advance(10)
+
+    assert storage.get('k') is None
+    assert 'k' not in storage._store
+    assert storage.refresh_lock('lock', ttl=10, token='a') is False
+    assert 'lock' not in storage._locks
+    assert storage.acquire_lock('lock', ttl=10, token='b') is True
+
+
+def test_memory_backend_sweeps_expired_entries_periodically():
+    clock = FakeClock()
+    storage = ClockedMemoryBackend(clock, sweep_interval=60)
+    for i in range(100):
+        storage.set(f'k{i}', {'i': i}, ttl=10)
+        assert storage.acquire_lock(f'k{i}', ttl=10, token='a')
+    storage.set('long', {'keep': True}, ttl=600)
+
+    clock.advance(30)
+    storage.get('unrelated')  # sweep not due yet: expired entries are only dropped when read
+    assert len(storage._store) == 101
+
+    clock.advance(31)
+    storage.get('unrelated')  # any call runs the due sweep
+    assert set(storage._store) == {'long'}
+    assert storage._locks == {}
+
+
+@pytest.mark.parametrize('sweep_interval', [0, -1])
+def test_memory_backend_rejects_non_positive_sweep_interval(sweep_interval):
+    with pytest.raises(ValueError, match='sweep_interval'):
+        InMemoryBackend(sweep_interval=sweep_interval)
+
+
+# --------------------------------------------------------------------------- 9. option validation
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        {'key_ttl': 0},
+        {'key_ttl': -1},
+        {'key_ttl': math.nan},
+        {'key_ttl': math.inf},
+        {'key_ttl': True},
+        {'key_ttl': '300'},
+        {'lock_ttl': 0},
+        {'lock_ttl': -5},
+        {'wait_timeout': -0.1},
+        {'wait_timeout': math.nan},
+        {'on_cache_error': 'ignore'},
+    ],
+)
+def test_invalid_options_are_rejected_at_decoration_time(options):
+    name = next(iter(options))
+    with pytest.raises(ValueError, match=name):
+        idempotent(storage_backend=InMemoryBackend(), **options)
+
+
+def test_boundary_options_are_accepted():
+    idempotent(storage_backend=InMemoryBackend(), key_ttl=0.5, lock_ttl=0.1, wait_timeout=0)
