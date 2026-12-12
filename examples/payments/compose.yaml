@@ -1,0 +1,36 @@
+name: idemptx-payments-example
+
+services:
+  redis:
+    image: redis:8-alpine
+    # noeviction, Redis's default, made explicit: a policy that evicts keys can drop a lock or a stored response, and a
+    # retry would then charge the customer again (see "Memory limit and eviction" in idemptx's README).
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  app:
+    build:
+      # The root of the idemptx repository, to install the idemptx of this checkout (see Dockerfile).
+      context: ../..
+      dockerfile: examples/payments/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      # Only this machine can reach the app.
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)
+      interval: 2s
+      timeout: 3s
+      retries: 15

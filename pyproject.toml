@@ -57,9 +57,9 @@ format.quote-style = "single"
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 
-# `make typecheck`: the public API as a user's type checker sees it, on the oldest supported Python.
+# `make typecheck`: the public API as a user's type checker sees it, on the oldest supported Python, and the examples.
 [tool.mypy]
-files = ["tests/typing"]
+files = ["tests/typing", "examples"]
 python_version = "3.10"
 strict = true
 

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요합니다. 이름은 무엇이든 상관없습니다(예: `req: Request`).
+
+---
+
+## 💡 예제
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments)는 Docker Compose에서 Redis와 함께 실행되는 결제 API로, 이 문서가 결제에 권장하는 설정을 사용합니다. `docker compose up --build`로 시작한 다음, 데모인 `python3 client.py`를 실행하십시오. 데모는 결제를 재시도하고, 그 멱등성 키를 다른 결제에 재사용하고, 아직 처리 중인 결제를 재시도하고, 멱등성 키 없이 결제를 보낸 뒤, 각 응답과 각 결제가 몇 번 청구되었는지를 출력합니다. 예제의 README는 각 응답과 각 설정을 설명합니다.
 
 ---
 
@@ -312,7 +318,7 @@ async def create_something(request: Request):
 - **Request 매개변수**: 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요하며, 이름은 상관없습니다. `async def`와 일반 `def` 엔드포인트를 모두 지원합니다(일반 함수는 FastAPI에서처럼 스레드 풀에서 실행됩니다).
 - **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수이므로, 직접 호출하면 코루틴이 반환됩니다. 이를 await하면 `Response`를 얻으며, 함수를 자신의 라우트 밖에서 호출하면 엔드포인트가 반환한 값 중 `Response`가 아닌 값은 일반 JSON으로 렌더링됩니다. 예외는 `required=False`이고 요청에 `Idempotency-Key`가 없는 경우입니다. 이때 엔드포인트는 락도 캐시도 없이 실행되며(`required` 참고), await하면 엔드포인트 자신의 반환값(예: `dict`)을 그대로 얻습니다.
 - **재생되는 내용**: 정확히 같은 본문 바이트, 상태 코드, 헤더가 원래 순서대로 재생됩니다(여러 개의 `Set-Cookie`처럼 반복되는 헤더도 포함). `Content-Length`만은 저장되지 않으며, 본문으로부터 다시 계산되어 저장된 헤더 뒤에 붙습니다. `StreamingResponse`와 `FileResponse`는 절대 캐시되지 않습니다. 그대로 통과시키고 엔드포인트마다 한 번 경고를 로그에 기록하므로, 재시도하면 엔드포인트가 다시 실행됩니다. 발생한 예외(예: `HTTPException`)도 캐시되지 않습니다.
-- **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다.
+- **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다. 캐시되지 않은 응답 뒤나 엔드포인트가 예외를 발생시킨 뒤의 재시도는 엔드포인트를 다시 실행하므로, 첫 번째 시도가 실패하기 전에 한 일, 예를 들어 확인이 유실된 결제를 반복합니다. 그런 변경을 하는 서비스가 멱등성 키를 지원하면 `Idempotency-Key`를 그 서비스에 넘기거나, 변경을 기록하는 곳에서 중복을 제거하십시오.
 - **요청 시그니처**: 메서드, 경로, 쿼리 매개변수(이름순 정렬), 원시 본문, `signature_headers`에 나열된 헤더(기본값: `('authorization', 'cookie')`)입니다. 그 밖의 헤더(`User-Agent`, 추적 ID 등)는 재시도 사이에 바뀔 수 있습니다. `validate_signature=False`이면 시그니처를 계산하지 않으며, 새 응답에는 `X-Idempotency-Signature`가 붙지 않습니다.
 - **사용자 간 격리**: 캐시 키는 메서드, 경로, `Idempotency-Key`로만 이루어지며 사용자는 포함하지 않습니다. 두 사용자가 같은 키를 보낼 때 한 사용자가 다른 사용자의 캐시된 응답(본문과 `Set-Cookie`를 포함해 그대로 재생됨)을 받지 않도록 막는 것은 시그니처 검사이며, 이는 자격 증명이 `signature_headers`에 들어 있을 때만 작동합니다:
   - `Cookie`가 기본값에 포함된 것은 쿠키 기반 세션도 `Authorization`과 같은 방식으로 격리하기 위해서입니다. 키를 재사용한 다른 사용자는 첫 번째 사용자의 응답 대신 `ConflictRequestException`(`install_exception_handlers`를 사용하면 422)을 받습니다.

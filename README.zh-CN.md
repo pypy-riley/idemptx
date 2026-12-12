@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 端点需要一个类型注解为 `Request` 的参数，名称随意（例如 `req: Request`）。
+
+---
+
+## 💡 示例
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) 是一个在 Docker Compose 中与 Redis 一起运行的支付 API，使用本文档为支付推荐的设置。用 `docker compose up --build` 启动它，再运行它的演示程序 `python3 client.py`：演示程序会重试一笔支付、把这笔支付的幂等键用于另一笔不同的支付、在一笔支付仍在处理时重试，并发送一笔不带幂等键的支付，最后打印每个响应，以及每笔支付被扣款的次数。示例的 README 解释了每个响应和每项设置。
 
 ---
 
@@ -312,7 +318,7 @@ async def create_something(request: Request):
 - **Request 参数**：端点需要一个类型注解为 `Request` 的参数，名称无所谓。`async def` 和普通 `def` 端点都受支持（普通函数与在 FastAPI 中一样，在线程池中运行）。
 - **返回值**：你返回的 `Response` 会原样缓存。其他任何值（dict、list、Pydantic 模型）都会由装饰器按 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 选项）、`response_class` 和 `status_code`。由端点（`response: Response`）或其依赖项在 FastAPI 的临时 `Response` 上设置的状态码、响应头和 cookie，会完全按照 FastAPI 的方式应用，而且在那里设置的 5xx 不会被缓存。为了在端点没有声明那个响应时也能拿到它，装饰器会在 FastAPI 检查的函数签名中加入一个隐藏的仅限关键字参数（`_idemptx_response`，如果端点已经有同名参数，则加上数字后缀）；它不会出现在 OpenAPI schema 中。与 FastAPI 一样，当端点自己返回 `Response` 时，对那个临时响应所做的修改会被忽略。被装饰的函数始终是协程函数（coroutine function），端点是普通 `def` 时也一样，因此直接调用它会返回一个协程。await 这个协程会得到 `Response`；如果在被装饰的函数自身的路由之外调用它，端点返回的值如果不是 `Response`，会被渲染为普通 JSON。例外是 `required=False` 且请求没有 `Idempotency-Key` 的情况：此时端点会在不加锁、也不缓存的情况下执行（参见 `required`），而 await 得到的是端点自己的返回值，原样不变，例如一个 `dict`。
 - **重放的内容**：完全相同的响应体字节、状态码和响应头，并保持原来的顺序（包括重复的响应头，例如多个 `Set-Cookie`）。只有 `Content-Length` 不会存储：它会根据响应体重新计算，并排在存储的响应头之后。`StreamingResponse` 和 `FileResponse` 绝不会被缓存：它们会被直接透传，每个端点记录一次警告，因此重试会再次执行端点。抛出的异常（例如 `HTTPException`）也不会被缓存。
-- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。
+- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。在响应没有被缓存、或端点抛出异常之后，重试会再次执行端点，因此会重复第一次尝试在失败前已经做过的事，例如一笔确认信息丢失的扣款：如果执行这类变更的服务支持幂等键，请把 `Idempotency-Key` 传给它，或者在记录这项变更的地方去重。
 - **请求签名**：HTTP 方法、路径、查询参数（按名称排序）、原始请求体，以及 `signature_headers` 中列出的请求头（默认：`('authorization', 'cookie')`）。其他请求头（`User-Agent`、追踪 ID 等）在重试之间可能会变化。设置 `validate_signature=False` 时不计算签名，新的响应也不会带有 `X-Idempotency-Signature`。
 - **用户之间的隔离**：缓存键只由 HTTP 方法、路径和 `Idempotency-Key` 组成，并不包含用户。两个用户发送相同的键时，防止一个用户拿到另一个用户的缓存响应（包括响应体和 `Set-Cookie`，均原样重放）的机制是签名检查，而它只有在凭据位于 `signature_headers` 中时才有效：
   - `Cookie` 包含在默认值中，使基于 cookie 的会话和 `Authorization` 一样得到隔离：其他用户复用该键时会得到 `ConflictRequestException`（配合 `install_exception_handlers` 时为 422），而不是第一个用户的响应。

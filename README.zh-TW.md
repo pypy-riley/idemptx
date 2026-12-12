@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
+<!-- source: README.md sha256:930fd434421d95a15979936bae1d1807595498a5cfbb8f9e58a6f17e65924856 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -64,6 +64,12 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 端點需要一個型別註記為 `Request` 的參數，名稱不拘（例如 `req: Request`）。
+
+---
+
+## 💡 範例
+
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) 是一個在 Docker Compose 中搭配 Redis 執行的付款 API，使用本文件為付款建議的設定。用 `docker compose up --build` 啟動它，再執行它的示範程式 `python3 client.py`：示範程式會重試一筆付款、把這筆付款的冪等鍵用於另一筆不同的付款、在一筆付款仍在處理時重試，並送出一筆沒有冪等鍵的付款，最後印出每個回應，以及每筆付款被扣款的次數。範例的 README 說明了每個回應與每項設定。
 
 ---
 
@@ -312,7 +318,7 @@ async def create_something(request: Request):
 - **Request 參數**：端點需要一個型別註記為 `Request` 的參數，名稱不拘。`async def` 與一般 `def` 端點都支援（一般函式和在 FastAPI 中一樣，在執行緒池中執行）。
 - **回傳值**：你回傳的 `Response` 會原樣快取。其他任何值（dict、list、Pydantic 模型）會由裝飾器以 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 選項）、`response_class` 與 `status_code`。由端點（`response: Response`）或其相依項目在 FastAPI 的暫時 `Response` 上設定的狀態碼、標頭與 cookie，會完全依照 FastAPI 的方式套用，而且在那裡設定的 5xx 不會被快取。為了在端點沒有宣告那個回應時也能取得它，裝飾器會在 FastAPI 檢查的函式簽章中加入一個隱藏的僅限關鍵字參數（`_idemptx_response`，如果端點已經有同名的參數，則加上數字後綴）；它不會出現在 OpenAPI schema 中。和 FastAPI 一樣，當端點自己回傳 `Response` 時，對那個暫時回應所做的變更會被忽略。被裝飾的函式一律是協程函式（coroutine function），端點是一般 `def` 時也一樣，因此直接呼叫它會回傳一個協程。await 這個協程會得到 `Response`；如果在被裝飾的函式自己的路由之外呼叫它，端點回傳的值若不是 `Response`，會以一般 JSON 輸出。例外是 `required=False` 且請求沒有 `Idempotency-Key` 的情況：此時端點會在不加鎖也不快取的情況下執行（請參閱 `required`），而 await 得到的是端點自己的回傳值，原封不動，例如一個 `dict`。
 - **重播的內容**：完全相同的主體位元組、狀態碼與標頭，並保持原本的順序（包括重複的標頭，例如多個 `Set-Cookie`）。只有 `Content-Length` 不會儲存：它會根據主體重新計算，並排在儲存的標頭之後。`StreamingResponse` 與 `FileResponse` 絕不會被快取：它們會直接傳遞，每個端點會記錄一次警告，因此重試會再次執行端點。拋出的例外（例如 `HTTPException`）也不會被快取。
-- **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。
+- **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。在回應沒有被快取、或端點拋出例外之後，重試會再次執行端點，因此會重複第一次嘗試在失敗前已經做過的事，例如一筆確認訊息遺失的扣款：若執行這類變更的服務支援冪等鍵，請把 `Idempotency-Key` 傳給它，或在記錄這項變更的地方去除重複。
 - **請求簽章**：HTTP 方法、路徑、查詢參數（依名稱排序）、原始主體，以及 `signature_headers` 列出的標頭（預設：`('authorization', 'cookie')`）。其他標頭（`User-Agent`、追蹤 ID 等）在重試之間可能改變。設定 `validate_signature=False` 時不計算簽章，新的回應也不會帶有 `X-Idempotency-Signature`。
 - **使用者之間的隔離**：快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效：
   - `Cookie` 列在預設值中，讓基於 cookie 的工作階段（session）和 `Authorization` 一樣受到隔離：其他使用者重複使用該鍵時，會得到 `ConflictRequestException`（搭配 `install_exception_handlers` 時為 422），而不是第一個使用者的回應。

@@ -1,4 +1,4 @@
-.PHONY: install check-env test test-cov lint typecheck format check-translations build publish clean
+.PHONY: install check-env test test-cov lint typecheck format check-translations example build publish clean
 
 install:
 	poetry install
@@ -19,19 +19,29 @@ test-cov: check-env
 	poetry run pytest --cov=idemptx --cov-report=term-missing tests/
 
 lint: check-env
-	poetry run ruff check src tests scripts
+	poetry run ruff check src tests scripts examples
 
-# mypy --strict on the type checking cases in tests/typing (configured under [tool.mypy] in pyproject.toml).
+# mypy --strict on the type checking cases in tests/typing and on examples/ (configured under [tool.mypy] in
+# pyproject.toml).
 typecheck: check-env
 	poetry run mypy
 
 format: check-env
-	poetry run ruff format src tests scripts
+	poetry run ruff format src tests scripts examples
 
 # Fails when a README.<language>.md was not translated from the current README.md (see CONTRIBUTING.md).
 # Needs only Python's standard library, not `make install`.
 check-translations:
 	python3 scripts/check_readme_translations.py
+
+# Runs examples/payments with Docker Compose, checks every response of its demo (client.py --check), then removes its
+# containers, network and volumes, whether the check passed or not. Needs Docker with Compose v2 and Python 3.10+,
+# not `make install`. If port 8000 is taken: APP_PORT=8001 make example
+EXAMPLE_COMPOSE = docker compose -f examples/payments/compose.yaml
+example:
+	trap '$(EXAMPLE_COMPOSE) down -v' EXIT; trap 'exit 130' INT TERM; \
+	$(EXAMPLE_COMPOSE) up --detach --build --wait || { $(EXAMPLE_COMPOSE) logs; exit 1; }; \
+	python3 examples/payments/client.py --check || { $(EXAMPLE_COMPOSE) logs app; exit 1; }
 
 build:
 	poetry build
