@@ -23,6 +23,12 @@ with the same key.
 - Supported redis-py versions: the `redis` range in `pyproject.toml` (`>=4.5.5,<9`). Changing it also means
   changing the redis requirement the build job of `.github/workflows/ci.yml` expects in the wheel, and the README
   (Installation, Redis Compatibility); CONTRIBUTING.md lists the steps for a new redis-py major.
+- The Python badge at the top of `README.md` is static, not read from PyPI: it lists the Python versions the test
+  jobs of `ci.yml` run. When those change, change the badge too, as is in every `README.<language>.md` (badges are not
+  translated), and update their hashes.
+- Community files: `SECURITY.md` (supported versions, private vulnerability reporting, scope), the issue forms in
+  `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md`. The pull request checklist restates rules of
+  this file and CONTRIBUTING.md: a change to one of those rules updates it too.
 
 ## Commands
 

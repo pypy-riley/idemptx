@@ -9,6 +9,14 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Security
+
+- A security policy, [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md): report a
+  vulnerability privately, through GitHub's private vulnerability reporting, not in a public issue. Security fixes
+  are released for the newest 0.3 release line only, and until 0.3.0 is released, as a new pre-release of 0.3.0.
+  0.2.x is no longer maintained and gets no security fixes: to receive them, upgrade (see
+  [Upgrading from 0.2.x](#upgrading-from-02x)) (#17).
+
 ## [0.3.0rc2] - 2026-12-12
 
 Second release candidate of 0.3.0. Coming from 0.3.0rc1, two changes can affect you: `key_ttl` defaults to 3600
