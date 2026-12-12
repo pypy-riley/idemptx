@@ -89,19 +89,24 @@ A handler you register yourself for one of these exceptions takes precedence ove
 @idempotent(
     storage_backend=redis_backend,
     key_ttl=60,
+    required=True,
     wait_timeout=3.0,
     validate_signature=True,
     signature_headers=('authorization', 'cookie', 'x-api-key'),
     cache_status_codes=range(200, 500),
+    lock_ttl=30,
+    on_cache_error='hold_lock',
 )
 ```
 
-- `key_ttl` (default `300`): Seconds a completed response stays cached for replay. The same value is the lifetime of
-  the lock taken while the first request runs, so the lock expires on its own if that request never releases it.
-  Keep it longer than your slowest request: once the lock expires, a retry with the same key runs the endpoint again.
-- `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds for
-  its cached response to appear (checked every 0.1 s). `0` answers immediately with `RequestInProgressException`
-  (409), and so does a wait that ends without a cached response, for example because the first request failed.
+The example lists every option in the order of `idempotent()`'s parameters.
+
+- `key_ttl` (default `300`): Seconds a completed response stays cached for replay. Must be > 0.
+- `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds
+  (checked every 0.1 s): its cached response is replayed as soon as it appears, and if that request releases the key
+  without caching one (it failed, or its response is not cached), this request takes over the key and runs the
+  endpoint. `0` answers immediately with `RequestInProgressException` (409), and so does a wait that ends while the
+  other request still holds the lock.
 - `validate_signature` (default `True`): Compare a hash of the request with the one stored for the key, and raise
   `ConflictRequestException` (422) when they differ. The hash covers the method, the path, the query parameters sorted
   by name, the raw body bytes and the headers listed in `signature_headers`. With `False`, no hash is computed and any
@@ -113,18 +118,43 @@ A handler you register yourself for one of these exceptions takes precedence ove
 - `cache_status_codes` (default `range(100, 500)`, i.e. everything but 5xx): Status codes whose responses are cached
   and replayed. A response with another status is still returned, but not cached, so a retry with the same key runs
   the endpoint again. For example `range(200, 300)` caches only successes and `range(100, 600)` caches everything.
+- `lock_ttl` (default `30`): Lifetime of the lock a request holds on its key while the endpoint runs, in seconds
+  (> 0). The lock is refreshed every `lock_ttl / 3` seconds for as long as the request works on it, so the endpoint
+  may run longer than `lock_ttl`; `lock_ttl` only bounds how long a crashed or stalled process keeps the key blocked.
+  After that, a retry with the same key runs the endpoint again.
+- `on_cache_error` (default `'hold_lock'`): What happens to the lock when the endpoint succeeded but its response
+  could not be stored (see *Storage failures* below). `'hold_lock'` keeps the lock until `lock_ttl` expires, so
+  retries in that window get `RequestInProgressException` (409) instead of running the endpoint again.
+  `'release_lock'` releases it at once (fail-open: a retry runs the endpoint again).
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
 
+### Lock and concurrency
+
+- A request takes a lock on its key (the method, the path and the `Idempotency-Key`) before it runs the endpoint, and
+  checks the cache once more after taking it, so a response stored in the meantime is replayed instead.
+- The lock belongs to the request that took it: a request whose lock expired cannot release or refresh the lock of
+  the request that took over the key, and never overwrites the response that request stores.
+- If the lock turns out to have expired before the endpoint started, the endpoint does not run: the request replays
+  a stored response or claims the key again, and otherwise answers with `RequestInProgressException` (409).
+- If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error`
+  applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
+  released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
+  keeps the lock until the endpoint returns and stores its response, and only then lets the cancellation through.
+
 ### Storage failures
 
-This is what currently happens when the storage backend raises (e.g. Redis is unreachable):
+This is what happens when the storage backend raises (e.g. Redis is unreachable):
 
 - If reading the cache or taking the lock fails, the exception propagates (a `500`) and the endpoint does not run.
-- If storing the response fails, the error is logged and the client still gets the response with
-  `X-Idempotency-Status: new`, but nothing is cached: a retry with the same key runs the endpoint again.
-- If releasing the lock fails, the exception propagates (a `500`) even though the endpoint already ran, and the
-  lock stays until `key_ttl` expires.
+- If storing the response fails, the error is logged with its traceback and the client still gets the response with
+  `X-Idempotency-Status: new`, but nothing is cached. With `on_cache_error='hold_lock'` (the default), the lock is
+  kept until `lock_ttl` expires, so retries in that window get `RequestInProgressException` (409); after that, or
+  right away with `'release_lock'`, a retry with the same key runs the endpoint again.
+- A response that is not cached anyway (its status is not in `cache_status_codes`, or it is a streaming or file
+  response) is never written to the backend, and the lock is released normally.
+- If refreshing the lock fails, the error is logged and the refresh is retried. If releasing the lock fails, the
+  error is logged, the response is returned as usual, and the lock expires after `lock_ttl`.
 
 ---
 
@@ -174,7 +204,7 @@ async def create_something(request: Request):
 - **What is replayed**: the exact body bytes, status code and headers (repeated headers such as several `Set-Cookie` included). `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and `X-Idempotency-Signature` is not sent.
-- **Isolation between users**: the cache key is only the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is the signature check, which only works if the credentials are in `signature_headers`:
+- **Isolation between users**: the cache key is only the method, the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is the signature check, which only works if the credentials are in `signature_headers`:
   - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
   - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
   - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. An empty list or `validate_signature=False` gives no isolation at all.
