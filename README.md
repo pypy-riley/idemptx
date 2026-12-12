@@ -36,8 +36,9 @@ pip install idemptx
 Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
 supported Redis servers and the client settings that matter.
 
-pip installs a pre-release, such as the release candidate `0.3.0rc1`, only when asked to: `pip install --pre idemptx`
-for the newest one, or `pip install idemptx==0.3.0rc1`.
+pip installs a pre-release, such as a release candidate of 0.3.0, only when the requirement names one:
+`pip install "idemptx>=0.3.0rc2"`. Don't use `pip install --pre idemptx` for this: `--pre` also lets pip install
+pre-releases of the dependencies, such as a beta of redis-py.
 
 ---
 
@@ -88,8 +89,9 @@ is stored; if that response is not cached (see `cache_status_codes`), it runs as
 > this project's own tests mapped it to 409. To keep 409, register your own handler for `ConflictRequestException`.
 
 A handler you register yourself for one of these exceptions takes precedence over the one from
-`install_exception_handlers`. To change the `Retry-After` value, set `RequestInProgressException.default_retry_after`
-(in seconds).
+`install_exception_handlers`. A handler for their base class, `IdempotencyException`, does so only if you register it
+after calling `install_exception_handlers(app)`: registered before, it is replaced. To change the `Retry-After` value,
+set `RequestInProgressException.default_retry_after` (in seconds).
 
 ---
 
@@ -98,7 +100,7 @@ A handler you register yourself for one of these exceptions takes precedence ove
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -111,7 +113,8 @@ A handler you register yourself for one of these exceptions takes precedence ove
 
 The example lists every option in the order of `idempotent()`'s parameters.
 
-- `key_ttl` (default `300`): Seconds a completed response stays cached for replay. Must be > 0.
+- `key_ttl` (default `3600`, i.e. 1 hour): Seconds a completed response stays cached for replay. Must be > 0. See
+  [Choosing `key_ttl`](#choosing-key_ttl).
 - `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds
   (checked every 0.1 s): its cached response is replayed as soon as it appears, and if that request releases the key
   without caching one (it failed, or its response is not cached), this request takes over the key and runs the
@@ -140,6 +143,58 @@ The example lists every option in the order of `idempotent()`'s parameters.
   lock that this request still holds.
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
+
+### Choosing `key_ttl`
+
+A retry gets the stored response only while it is cached, for `key_ttl` seconds after the first request stored it.
+A request sent later with the same `Idempotency-Key` runs the endpoint again, as a new request. Choose a `key_ttl`
+longer than the time within which your clients may send a request again:
+
+- The default, 1 hour, covers a client's automatic retries, and a request sent again after a short outage, e.g. by a
+  client that lost its connection for a few minutes.
+- For operations that must not run twice, such as payments and orders, use 24 hours, and reserve Redis memory for it
+  as shown below. For comparison, Stripe's API v1 removes idempotency keys once they are at least 24 hours old
+  ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), and the idempotency utility of Powertools
+  for AWS Lambda keeps its records for 1 hour by default
+  ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+
+`key_ttl` is set per endpoint, so only the endpoints that need a longer one pay for it in memory:
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**Memory.** Redis holds every response cached in the last `key_ttl` seconds, so they take about:
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+Count only the requests that store a response: replays, and responses that are not cached (see `cache_status_codes`),
+take no memory. If traffic varies, count the responses cached in the busiest `key_ttl`-long period instead of
+multiplying a rate by `key_ttl`. A cached response takes more memory than its body: idemptx stores the body
+base64-encoded, which makes it 4/3 as large, in a JSON record with the status code, the headers and the request
+signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, this came to 4/3 of the body
+plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. To see what your responses take, run `MEMORY USAGE` on
+a few of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
+
+With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
+
+| Responses cached per second | `key_ttl=300` (5 min) | `key_ttl=3600` (1 h, default) | `key_ttl=86400` (24 h) |
+|-----------------------------|-----------------------|-------------------------------|------------------------|
+| 1                           | 1.2 MB                | 14 MB                         | 338 MB                 |
+| 10                          | 12 MB                 | 141 MB                        | 3.3 GB                 |
+| 100                         | 117 MB                | 1.4 GB                        | 33 GB                  |
+
+Locks add little: one small key for each request in progress. Give Redis room to spare above the estimate, and keep it
+from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compatibility](#-redis-compatibility).
+
+> ⚠️ Behavior change in 0.3.0: 0.2.x and 0.3.0rc1 kept responses for 300 seconds by default. With the new default,
+> Redis holds up to 12 times as many cached responses, within an hour of the upgrade. Make sure it has room for them,
+> or pass `key_ttl=300` to keep the old default.
 
 ### Lock and concurrency
 
@@ -181,6 +236,20 @@ the outcome of such a call as unknown, not as failed:
   error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
 - Settling the lock when a request ends (releasing or holding it) is given at most 5 seconds; after that the request
   goes on, and a lock that is still held expires after `lock_ttl`.
+
+### Logging
+
+idemptx reports what needs attention, such as `Lost idempotency lock ...` or a response it could not store, as
+warnings and errors of the `idemptx` logger and the loggers below it (`idemptx.decorator`, ...). If your application
+does not configure logging, Python prints them through its last-resort handler: the message alone, without time,
+level or logger name. uvicorn's default logging setup only covers uvicorn's own loggers. A minimal setup, run when your
+application starts:
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -235,6 +304,12 @@ follows is what those settings mean for it.
   which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
   `health_check_interval` needs `+select`, `+client|setname` or `+ping` as well. Anything else your application
   does with the same client needs its own permissions.
+
+  A missing permission does not always show as an error response. Without `EVALSHA` (or `SCRIPT LOAD`, once the
+  server has no scripts loaded, e.g. after a restart), a request takes the lock but can neither refresh nor release
+  it: it fails with a `500` before the endpoint runs, retries with the same key get `409` until `lock_ttl` expires,
+  and then `500` again. Without `DEL`, responses are stored and replayed as usual, but storing each one logs an error
+  (`Could not confirm storing the response ...`) and its lock stays until `lock_ttl` expires.
 - **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
   `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
   back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on
@@ -268,6 +343,83 @@ follows is what those settings mean for it.
   Retries also make a call to an unreachable Redis take longer before it fails, and `wait_timeout` does not cut a
   call short. Rather than rely on defaults that change between versions, set `retry` and `socket_timeout` on the
   client yourself.
+
+  Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
+  without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
+  failure (see *Storage failures*): the request gets a `500` before the endpoint runs, so nothing runs twice, but
+  every process answers a few requests with `500` until its connections are replaced. In a test, this happened with
+  the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with `Redis(...)`) and with
+  `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself. Retrying on
+  `ConnectionError` and `TimeoutError` avoided it with every redis-py version tested, e.g. twice, 20 to 100 ms apart:
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  The async client needs the `Retry` of `redis.asyncio.retry`, the sync client the one of `redis.retry`, and
+  `Redis.from_url(...)` takes the same arguments. Keep `retry_on_error`: with redis-py 4.x, `retry` alone did not
+  prevent the failure. Set `socket_connect_timeout` as well: redis-py 8 waits up to 5 s to connect otherwise.
+
+  Retries make a command that fails take longer, and the timeouts do not cap the total: each applies to one step. A
+  retry reconnects, which takes up to `socket_connect_timeout` to connect and up to `socket_timeout` for each command
+  redis-py sends to set up the connection (such as `HELLO`, `CLIENT SETINFO` or `SELECT`, depending on the redis-py
+  version and the client's settings), before the command itself waits up to `socket_timeout` again. In a test with
+  the settings above and a server that never answered the command, the command failed after 3.1 s with every
+  redis-py version tested when the server answered the setup commands at once. When it answered each of them after
+  0.9 s, the command failed after 3.1 s with redis-py 4.5.5 and 4.6, 8.5 s with 5.3 to 7.4, 11.3 s with 8.1 and 8.2,
+  and 14 s with 8.1 and `db=1`: longer than the 10 s between lock refreshes of the default `lock_ttl=30`. Measure
+  how long a failing command takes with your client, network and Redis, and choose the timeouts, the retries and
+  `lock_ttl` so that it ends well within `lock_ttl / 3`, as described above.
+- **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
+  a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
+  policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it
+  while the first request is still running it; the first request logs `Lost idempotency lock ...` if its endpoint is
+  still running at its next refresh. In a test with Redis 7.4 and 8.12 filled past `maxmemory`, every evicting policy
+  evicted stored responses, and all but `allkeys-lfu` and `volatile-lfu` also evicted the lock of a request whose
+  endpoint was running, so that a retry ran the endpoint a second time.
+
+  With `noeviction`, Redis keeps every key and refuses the commands that may use more memory instead. It answers
+  `OOM command not allowed when used memory > 'maxmemory'`, which redis-py raises as an `OutOfMemoryError`, a
+  `ResponseError` (redis-py 4.5.5 raises a plain `ResponseError`):
+
+  - A request that needs the lock fails with a `500` and does not run the endpoint. So does a retry of a request that
+    still holds its lock: Redis refuses its `SET NX` too, so it gets `500` instead of `409`.
+  - Stored responses are still replayed.
+  - A request whose endpoint is already running keeps its lock (refreshing it still works), but storing its response
+    fails. That is a storage failure (see *Storage failures* above): the client still gets the response, the error is
+    logged (`Could not confirm storing the response ...`) and `on_cache_error` applies, so a retry that comes once the
+    lock has expired and Redis has room again runs the endpoint again.
+
+  So use `maxmemory-policy noeviction` on the Redis that idemptx uses, ideally a Redis of its own: the policy applies
+  to the whole server, so it cannot be shared with a cache that relies on eviction. Set `maxmemory` with room to spare
+  above the estimate in [Choosing `key_ttl`](#choosing-key_ttl), and alert well before `used_memory` (in
+  `INFO memory`) reaches it; `evicted_keys` (in `INFO stats`) must stay at 0. Redis defaults to `noeviction`, but a
+  server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
+  ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
+  check `CONFIG GET maxmemory-policy`, or your service's settings.
 - **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and
   client-side caching. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback does not work, and the lock
   scripts need a request's cache entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag
@@ -308,7 +460,7 @@ before `validate_signature` was turned off.
 ## ❗️Limitations
 
 - **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
-- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. If the decorated function is called outside its own route, the value is rendered as plain JSON.
+- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. The decorated function is always a coroutine function, also when the endpoint is a plain `def`, so calling it directly returns a coroutine. Awaiting it gives the `Response`; if the function is called outside its own route, a value the endpoint returns other than a `Response` is rendered as plain JSON. The exception is `required=False` with a request that has no `Idempotency-Key`: the endpoint then runs with no lock and no caching (see `required`), and awaiting gives the endpoint's own return value as it is, e.g. a `dict`.
 - **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.
@@ -333,7 +485,8 @@ transaction, or with fencing tokens checked by that system.
   unreachable for longer than the lock has left to live, when something else deletes the lock, or when the process
   stalls (a long pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
   idemptx logs the lost lock (`Lost idempotency lock ...`), and the request that lost it does not store its response
-  while another request holds the lock or has stored one.
+  while another request holds the lock or has stored one. To keep Redis from evicting locks, see *Memory limit and
+  eviction* under [Redis Compatibility](#-redis-compatibility).
 - **The last check before the endpoint starts is local.** A request confirms its lock with the backend before it
   starts the endpoint. A plain `def` endpoint that then waits for a worker thread is checked again when it gets one,
   but only against what the request knows itself: when its last refresh succeeded, and whether a refresh found the
@@ -349,9 +502,10 @@ transaction, or with fencing tokens checked by that system.
   and the retry reaches Redis after the response that the first attempt stored has expired, it stores the response
   again for a full `key_ttl`, unless another request holds the key or has stored a response by then. That only takes
   a retry delayed by longer than what was left of `key_ttl`, by the client's retries and backoff or a stalled
-  process, so it can happen with any `key_ttl`, the default 300 s included: idemptx does not limit how long a cache
+  process, so it can happen with any `key_ttl`, the default 3600 s included: idemptx does not limit how long a cache
   write takes.
-- **Custom backends** must follow the lock contract in `src/idemptx/backend/base.py`: compare the owner token
+- **Custom backends** must follow the lock contract in `idemptx.backend.base`
+  ([source](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)): compare the owner token
   atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
   it. Otherwise a request whose `acquire_lock` command was retried after its reply was lost gets `409` for its own
   lock.

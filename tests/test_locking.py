@@ -2454,3 +2454,42 @@ def test_invalid_options_are_rejected_at_decoration_time(options):
 
 def test_boundary_options_are_accepted():
     idempotent(storage_backend=InMemoryBackend(), key_ttl=0.5, lock_ttl=0.1, wait_timeout=0)
+
+
+def test_key_ttl_defaults_to_one_hour():
+    assert inspect.signature(idempotent).parameters['key_ttl'].default == 3600
+
+
+@pytest.mark.asyncio
+async def test_response_is_replayed_for_one_hour_by_default():
+    clock = FakeClock()
+    handler = Handler()
+
+    async with client_for(build_app(ClockedMemoryBackend(clock), handler)) as client:
+        first = await send(client, 'one-hour')
+        clock.advance(3599)
+        replay = await send(client, 'one-hour')
+        clock.advance(1)
+        after_an_hour = await send(client, 'one-hour')
+
+    assert (status(first), status(replay), status(after_an_hour)) == ('new', 'hit', 'new')
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_default_key_ttl_is_what_the_backend_stores(backend):
+    hooked = HookedBackend(backend)
+    ttls = []
+
+    async def record_ttl(info):
+        ttls.append(info.kwargs['ttl'])
+
+    hooked.after['commit_result'] = record_ttl
+
+    async with client_for(build_app(hooked, Handler())) as client:
+        assert status(await send(client, 'stored-for-an-hour')) == 'new'
+
+    assert ttls == [3600]
+    if isinstance(backend, RedisBackend | AsyncRedisBackend):
+        cache_key = backend._key(decorator_module._storage_key('POST', '/pay', 'stored-for-an-hour'))
+        assert 3_590_000 < await resolve(backend.redis.pttl(cache_key)) <= 3_600_000

@@ -608,7 +608,9 @@ def idempotent(  # noqa: C901
     storage_backend: Annotated[
         StorageBackend | AsyncStorageBackend, 'Implements the idempotency storage logic (e.g., RedisBackend)'
     ],
-    key_ttl: Annotated[float, 'How long a response stays cached for replay, in seconds. Must be > 0.'] = 300,
+    key_ttl: Annotated[
+        float, 'How long a response stays cached for replay, in seconds (> 0). Default: 3600 (1 hour).'
+    ] = 3600,
     required: Annotated[bool, 'Whether Idempotency-Key header is required'] = True,
     wait_timeout: Annotated[
         float,

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:ae1f3f85d93fb195d4d16c2842f382bde16f2e37d8a6541ae1cd9538f66ce4db -->
+<!-- source: README.md sha256:4a4efc16f5d670bd6097ac43e35a112c8d429625c3899c5ce04f34b158596f5f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -37,7 +37,7 @@ pip install idemptx
 
 Python 3.10 이상이 필요하며, redis-py `>=4.5.5,<9`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
 
-pip은 명시적으로 요청한 경우에만 릴리스 후보 `0.3.0rc1`과 같은 사전 릴리스를 설치합니다. 최신 사전 릴리스는 `pip install --pre idemptx`로, 특정 버전은 `pip install idemptx==0.3.0rc1`로 설치합니다.
+pip은 요구 사항(requirement)에 사전 릴리스를 지정한 경우에만 0.3.0의 릴리스 후보와 같은 사전 릴리스를 설치합니다. 예: `pip install "idemptx>=0.3.0rc2"`. 이를 위해 `pip install --pre idemptx`를 사용하지 마십시오. `--pre`를 쓰면 pip이 redis-py의 베타 버전 같은 의존성 패키지의 사전 릴리스도 설치할 수 있게 됩니다.
 
 ---
 
@@ -80,7 +80,7 @@ async def create_order(request: Request):
 
 > ⚠️ 0.3.0의 동작 변경: 다른 요청에 재사용된 키는 **422**가 됩니다. 0.2.x에는 핸들러가 없었고, 이 프로젝트의 자체 테스트는 이를 409로 매핑했습니다. 409를 유지하려면 `ConflictRequestException`에 대한 핸들러를 직접 등록하십시오.
 
-이 예외들 중 하나에 대해 직접 등록한 핸들러는 `install_exception_handlers`가 등록한 핸들러보다 우선합니다. `Retry-After` 값을 바꾸려면 `RequestInProgressException.default_retry_after`(초 단위)를 설정하십시오.
+이 예외들 중 하나에 대해 직접 등록한 핸들러는 `install_exception_handlers`가 등록한 핸들러보다 우선합니다. 이 예외들의 기본 클래스인 `IdempotencyException`에 대한 핸들러는 `install_exception_handlers(app)` 함수를 호출한 뒤에 등록한 경우에만 우선합니다. 그 전에 등록하면 대체됩니다. `Retry-After` 값을 바꾸려면 `RequestInProgressException.default_retry_after`(초 단위)를 설정하십시오.
 
 ---
 
@@ -89,7 +89,7 @@ async def create_order(request: Request):
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -102,7 +102,7 @@ async def create_order(request: Request):
 
 이 예제는 모든 옵션을 `idempotent()`의 매개변수 순서대로 나열합니다.
 
-- `key_ttl`(기본값 `300`): 완료된 응답이 재생을 위해 캐시에 남아 있는 시간(초)입니다. 0보다 커야 합니다.
+- `key_ttl`(기본값 `3600`, 즉 1시간): 완료된 응답이 재생을 위해 캐시에 남아 있는 시간(초)입니다. 0보다 커야 합니다. [`key_ttl` 선택하기](#key_ttl-선택하기)를 참고하십시오.
 - `wait_timeout`(기본값 `0`): 다른 요청이 같은 키의 락을 보유하고 있을 때, 최대 이 시간(초)만큼 기다립니다(0.1초마다 확인). 그 요청의 캐시된 응답이 나타나는 즉시 재생하며, 그 요청이 응답을 캐시하지 않고 키를 해제하면(실패했거나 그 응답이 캐시되지 않는 경우) 이 요청이 키를 넘겨받아 엔드포인트를 실행합니다. `0`은 즉시 `RequestInProgressException`(409)으로 응답하며, 다른 요청이 여전히 락을 보유한 상태에서 대기가 끝난 경우에도 마찬가지입니다.
 - `validate_signature`(기본값 `True`): 요청의 해시를 그 키에 저장된 해시와 비교하고, 서로 다르면 `ConflictRequestException`(422)을 발생시킵니다. 해시는 메서드, 경로, 이름순으로 정렬된 쿼리 매개변수, 원시 본문 바이트, `signature_headers`에 나열된 헤더를 포함합니다. `False`이면 해시를 계산하지 않으며, 키를 재사용하는 모든 요청은 누가 보냈든 캐시된 응답을 받습니다.
 - `signature_headers`(기본값 `('authorization', 'cookie')`): 시그니처에 포함되는 요청 헤더입니다(대소문자 구분 없음). 기본값에서는 키를 재사용한 다른 사용자가 첫 번째 사용자의 응답 대신 422를 받습니다. 이 목록을 줄이기 전에 아래 ‘제한 사항’의 ‘사용자 간 격리’를 읽고, 클라이언트가 인증에 사용하는 다른 헤더가 있다면 추가하십시오. 단일 문자열이 아니라 이름의 시퀀스여야 합니다.
@@ -110,6 +110,42 @@ async def create_order(request: Request):
 - `lock_ttl`(기본값 `30`): 엔드포인트가 실행되는 동안 요청이 키에 대해 보유하는 락의 수명(초, 0보다 큼)입니다. 락은 요청이 작업하는 동안 `lock_ttl / 3`초마다 갱신되므로, 엔드포인트는 `lock_ttl`보다 오래 실행될 수 있습니다. `lock_ttl`은 비정상 종료되거나 멈춘 프로세스가 키를 막아 두는 시간의 상한일 뿐입니다. 그 시간이 지나면 같은 키로 재시도할 때 엔드포인트가 다시 실행됩니다.
 - `on_cache_error`(기본값 `'hold_lock'`): 엔드포인트가 캐시할 응답을 반환했지만 그 저장이 확인되지 않았을 때(백엔드가 예외를 발생시켰거나 그 사이에 요청이 취소된 경우, 아래 ‘스토리지 장애’ 참고) 락을 어떻게 처리할지 정합니다. `'hold_lock'`은 `lock_ttl`이 만료될 때까지 락을 유지하려고 시도하므로, 그 기간의 재시도는 엔드포인트를 다시 실행하는 대신 `RequestInProgressException`(409)을 받습니다. `'release_lock'`은 즉시 락을 해제하려고 시도합니다(fail-open: 응답이 실제로 저장된 경우가 아니면 재시도가 엔드포인트를 다시 실행합니다). 둘 다 이 요청이 아직 보유하고 있는 락에만 작용합니다.
 - `required`(기본값 `True`): `False`이면 `Idempotency-Key` 헤더가 없는 요청은 `MissingKeyException`(400)을 발생시키는 대신, 락도 캐시도 없이 평소대로 엔드포인트를 실행합니다.
+
+### `key_ttl` 선택하기
+
+재시도는 응답이 캐시되어 있는 동안, 즉 첫 번째 요청이 응답을 저장한 뒤 `key_ttl`초 동안만 저장된 응답을 받습니다. 그 뒤에 같은 `Idempotency-Key`로 보낸 요청은 새 요청으로서 엔드포인트를 다시 실행합니다. 클라이언트가 요청을 다시 보낼 수 있는 시간보다 긴 `key_ttl`을 고르십시오.
+
+- 기본값인 1시간은 클라이언트의 자동 재시도와, 짧은 장애 뒤에 다시 보낸 요청(예: 몇 분 동안 연결이 끊겼던 클라이언트가 보낸 요청)을 포괄합니다.
+- 결제와 주문처럼 두 번 실행되면 안 되는 작업에는 24시간을 사용하고, 아래와 같이 그만큼의 Redis 메모리를 확보하십시오. 비교하자면, Stripe의 API v1은 최소 24시간이 지난 멱등성 키를 삭제하며([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), Powertools for AWS Lambda의 멱등성 유틸리티는 기본적으로 레코드를 1시간 동안 보관합니다([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+
+`key_ttl`은 엔드포인트마다 설정하므로, 더 긴 `key_ttl`이 필요한 엔드포인트만 그만큼 메모리를 더 씁니다.
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**메모리**: Redis는 최근 `key_ttl`초 동안 캐시된 모든 응답을 보관하므로, 응답들이 차지하는 메모리는 대략 다음과 같습니다.
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+응답을 저장하는 요청만 세십시오. 재생과, 캐시되지 않는 응답(`cache_status_codes` 참고)은 메모리를 차지하지 않습니다. 트래픽이 변한다면, 비율에 `key_ttl`을 곱하는 대신 길이가 `key_ttl`인 가장 바쁜 구간에 캐시되는 응답 수를 세십시오. 캐시된 응답은 본문보다 많은 메모리를 차지합니다. idemptx는 본문을 base64로 인코딩해 저장하므로 크기가 4/3배가 되고, 이를 상태 코드, 헤더, 요청 시그니처와 함께 JSON 레코드에 담으며, Redis는 키마다 자체 오버헤드를 더합니다. Redis 7.4와 8.12에서 측정한 결과, 본문의 4/3에 최대 약 1 KB를 더한 값이었습니다. 예를 들어 2 KB JSON 본문은 3.6~3.8 KB를 차지합니다. 응답이 실제로 차지하는 양을 보려면, idemptx가 저장하는 키(기본 접두사에서는 `idempotency:cache:{...}`) 몇 개에 `MEMORY USAGE`를 실행하십시오.
+
+본문이 2 KB이고 응답 하나를 4 KB로 셀 때(1 KB = 1024바이트, 1 MB = 1024 KB, 1 GB = 1024 MB):
+
+| 초당 캐시되는 응답 수 | `key_ttl=300`(5분) | `key_ttl=3600`(1시간, 기본값) | `key_ttl=86400`(24시간) |
+|---|---|---|---|
+| 1 | 1.2 MB | 14 MB | 338 MB |
+| 10 | 12 MB | 141 MB | 3.3 GB |
+| 100 | 117 MB | 1.4 GB | 33 GB |
+
+락이 더하는 메모리는 적습니다. 처리 중인 요청마다 작은 키 하나입니다. 추정치보다 넉넉한 여유를 Redis에 두고, Redis가 idemptx의 키를 축출하지 않게 하십시오. [Redis 호환성](#-redis-호환성)의 ‘메모리 한도와 축출’을 참고하십시오.
+
+> ⚠️ 0.3.0의 동작 변경: 0.2.x와 0.3.0rc1은 기본적으로 응답을 300초 동안 보관했습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
 
 ### 락과 동시성
 
@@ -129,6 +165,16 @@ async def create_order(request: Request):
 - 애초에 캐시되지 않는 응답(상태가 `cache_status_codes`에 없거나, 스트리밍 응답 또는 파일 응답인 경우)은 백엔드에 절대 기록되지 않으며, 락은 평소대로 해제됩니다.
 - 락 갱신이 실패하면 오류가 로그에 기록되고 갱신을 재시도합니다. 락 해제가 실패하면 오류가 로그에 기록되고 응답은 평소대로 반환됩니다. 여전히 보유된 락은 `lock_ttl` 후에 만료됩니다.
 - 요청이 끝날 때 락을 정리하는 데(해제하거나 유지하는 데) 주어지는 시간은 최대 5초입니다. 그 뒤에는 요청이 계속 진행되며, 여전히 보유된 락은 `lock_ttl` 후에 만료됩니다.
+
+### 로깅
+
+idemptx는 `Lost idempotency lock ...`이나 저장하지 못한 응답처럼 주의가 필요한 일을 `idemptx` 로거와 그 하위 로거(`idemptx.decorator`, ...)의 경고와 오류로 알립니다. 애플리케이션이 로깅을 설정하지 않으면, Python은 이를 최후 수단 핸들러(last-resort handler)로 출력합니다. 메시지만 출력되고 시각, 레벨, 로거 이름은 없습니다. uvicorn의 기본 로깅 설정은 uvicorn 자신의 로거에만 적용됩니다. 애플리케이션이 시작될 때 실행하는 최소한의 설정은 다음과 같습니다.
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -164,6 +210,8 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   ```
 
   Lua 스크립트를 지원하지 않는 서버에서는 폴백이 스크립트 대신 `WATCH`, `MULTI`, `EXEC`, `UNWATCH`를 실행하므로, `+evalsha +script|load` 대신 `+watch +multi +exec +unwatch`가 필요합니다. 이것들이 idemptx 자체가 사용하는 명령입니다. 연결하는 데 redis-py는 추가 권한이 필요하지 않습니다(`AUTH`와 `HELLO`에는 권한이 필요 없습니다). redis-py 5 이상은 `CLIENT SETINFO`도 보내고, 거부되면 무시합니다. 이때 Redis는 그 거부를 `ACL LOG`에 기록하는데, `+client|setinfo`를 부여하면 이를 피할 수 있습니다. 0이 아닌 데이터베이스, `client_name` 또는 `health_check_interval`로 생성한 클라이언트에는 각각 `+select`, `+client|setname`, `+ping`도 필요합니다. 애플리케이션이 같은 클라이언트로 하는 그 밖의 작업에는 각각 필요한 권한이 따로 있어야 합니다.
+
+  권한이 없다고 해서 항상 오류 응답으로 드러나지는 않습니다. `EVALSHA`가 없으면(또는 재시작 후처럼 서버에 스크립트가 로드되어 있지 않을 때 `SCRIPT LOAD`가 없으면), 요청은 락을 획득하지만 갱신하지도 해제하지도 못합니다. 그 요청은 엔드포인트가 실행되기 전에 `500`으로 실패하고, 같은 키로 한 재시도는 `lock_ttl`이 만료될 때까지 `409`를 받으며, 그 뒤에는 다시 `500`을 받습니다. `DEL`이 없으면 응답은 평소처럼 저장되고 재생되지만, 저장할 때마다 오류가 로그에 기록되고(`Could not confirm storing the response ...`), 그 락은 `lock_ttl`이 만료될 때까지 남습니다.
 - **`HELLO`를 지원하지 않는 서버와 프록시**: redis-py 8은 기본적으로 RESP3을 사용하며, 모든 연결을 `HELLO`로 시작합니다. Redis 6 이전 버전과 일부 프록시 및 Redis 호환 서비스는 이를 지원하지 않습니다. 이 경우 redis-py 8.2는 경고와 함께 RESP2로 폴백하지만, 8.0과 8.1은 `unknown command 'HELLO'`로 실패하며, Python 3.10에서 pip이 설치하는 버전이 바로 8.1입니다(8.2는 Python 3.11이 필요합니다). 이런 서버에는 `protocol=2`로 클라이언트를 생성하십시오: `redis.Redis(host='localhost', port=6379, protocol=2)`(redis-py 5 이상).
 - **redis-py 8의 연결 수 제한**: redis-py 8 클라이언트는 최대 100개의 연결을 엽니다(`max_connections`, 이전 버전에는 제한이 없음). 연결이 하나 더 필요한 명령은 `MaxConnectionsError`로 즉시 실패하며, 이는 idemptx에게 스토리지 장애입니다(‘스토리지 장애’ 참고). `AsyncRedisBackend`는 동시에 클라이언트를 사용하는 요청의 수를 제한하지 않습니다(`RedisBackend`는 이벤트 루프당 최대 40개의 워커 스레드에서 호출을 실행합니다). 하나의 클라이언트에서 애플리케이션 자체의 명령을 포함해 100개가 넘는 명령이 동시에 진행될 수 있다면, `max_connections`를 늘리거나 `BlockingConnectionPool`을 사용해 추가 명령이 연결을 기다리게 하고, 무한정 기다리지 않도록 `timeout`을 지정하십시오:
 
@@ -181,6 +229,48 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   | 8.x | 10 | 없음 | 5초 |
 
   요청은 `lock_ttl / 3`초마다 락을 갱신합니다(기본값 `lock_ttl=30`에서는 10초). 하나의 명령이 모든 재시도를 포함해 그 시간 안에 충분히 여유 있게 끝나도록 `socket_timeout`을 정하십시오. 그렇지 않으면 멈춘 연결이 락이 만료될 때까지 갱신을 지연시킬 수 있고, 그러면 같은 키로 재시도할 때 엔드포인트가 두 번째로 실행됩니다. 재시도는 연결할 수 없는 Redis에 대한 호출이 실패하기까지의 시간도 늘리며, `wait_timeout`은 호출을 중간에 끊지 않습니다. 버전마다 바뀌는 기본값에 의존하기보다, 클라이언트에 `retry`와 `socket_timeout`을 직접 설정하십시오.
+
+  재시도는 Redis가 재시작되거나 페일오버될 때도 중요합니다. 이때 클라이언트의 연결 풀에 있는 연결이 닫히며, 재시도가 없으면 각 연결의 첫 번째 명령이 `ConnectionError`로 실패할 수 있습니다. idemptx에게 이는 스토리지 장애입니다(‘스토리지 장애’ 참고). 요청은 엔드포인트가 실행되기 전에 `500`을 받으므로 아무것도 두 번 실행되지 않지만, 각 프로세스는 연결이 교체될 때까지 몇몇 요청에 `500`으로 응답합니다. 테스트에서는 redis-py 4.5.5, 4.6, 5.3의 비동기 클라이언트(5.3은 `Redis(...)`로 생성한 경우에만)와 redis-py 8.1의 `redis.asyncio.Redis.from_url(...)`에서 이런 일이 일어났고, 동기 클라이언트는 스스로 다시 연결했습니다. `ConnectionError`와 `TimeoutError`에 대해 재시도하면, 테스트한 모든 redis-py 버전에서 이를 피할 수 있었습니다. 예를 들어 다음과 같이 20~100 ms 간격으로 두 번 재시도합니다.
+
+  ```python
+  import redis
+  import redis.asyncio as aioredis
+  from redis.asyncio.retry import Retry as AsyncRetry
+  from redis.backoff import ExponentialBackoff
+  from redis.retry import Retry
+
+  RETRY_ON = [redis.exceptions.ConnectionError, redis.exceptions.TimeoutError]
+
+  client = redis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  async_client = aioredis.Redis(
+      host='localhost',
+      port=6379,
+      socket_connect_timeout=1,
+      socket_timeout=1,
+      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
+      retry_on_error=RETRY_ON,
+  )
+  ```
+
+  비동기 클라이언트에는 `redis.asyncio.retry`의 `Retry`가, 동기 클라이언트에는 `redis.retry`의 `Retry`가 필요하며, `Redis.from_url(...)`도 같은 인수를 받습니다. `retry_on_error`를 빼지 마십시오. redis-py 4.x에서는 `retry`만으로는 실패를 막지 못했습니다. `socket_connect_timeout`도 설정하십시오. 그렇지 않으면 redis-py 8은 연결에 최대 5초를 기다립니다.
+
+  재시도는 실패하는 명령에 걸리는 시간을 늘리며, 타임아웃은 그 합계를 제한하지 않습니다. 각 타임아웃은 한 단계에만 적용됩니다. 재시도는 다시 연결하는데, 연결에 최대 `socket_connect_timeout`이 걸리고, redis-py가 연결을 준비하려고 보내는 각 명령(redis-py 버전과 클라이언트 설정에 따라 `HELLO`, `CLIENT SETINFO`, `SELECT` 등)마다 최대 `socket_timeout`이 걸리며, 그 뒤에 명령 자체가 다시 최대 `socket_timeout`을 기다립니다. 위 설정과, 그 명령에 전혀 회신하지 않는 서버로 한 테스트에서, 서버가 준비 명령에 바로 회신하면 테스트한 모든 redis-py 버전에서 명령이 3.1초 뒤에 실패했습니다. 서버가 각 준비 명령에 0.9초 뒤에 회신하면, 명령은 redis-py 4.5.5와 4.6에서 3.1초, 5.3~7.4에서 8.5초, 8.1과 8.2에서 11.3초, 8.1에서 `db=1`이면 14초 뒤에 실패했습니다. 뒤의 두 값은 기본값 `lock_ttl=30`에서 락 갱신 사이의 간격인 10초보다 깁니다. 실패하는 명령이 얼마나 걸리는지 사용하는 클라이언트, 네트워크, Redis로 측정하고, 위에서 설명한 대로 그 시간이 `lock_ttl / 3`보다 충분히 짧도록 타임아웃, 재시도 횟수, `lock_ttl`을 고르십시오.
+- **메모리 한도와 축출**: idemptx가 저장하는 모든 키에는 TTL이 있으므로(캐시된 응답에는 `key_ttl`, 락에는 `lock_ttl`), Redis가 `maxmemory`에 도달하면 `noeviction`을 제외한 모든 `maxmemory-policy`가 `volatile-*` 정책을 포함해 이 키들을 축출할 수 있습니다. 응답이 축출되면 재시도가 엔드포인트를 다시 실행합니다. 락이 축출되면 첫 번째 요청이 아직 엔드포인트를 실행하는 동안 재시도가 엔드포인트를 실행합니다. 첫 번째 요청은 다음 갱신 시점에 엔드포인트가 아직 실행 중이면 `Lost idempotency lock ...`을 로그에 기록합니다. Redis 7.4와 8.12를 `maxmemory` 이상으로 채운 테스트에서, 축출하는 모든 정책이 저장된 응답을 축출했고, `allkeys-lfu`와 `volatile-lfu`를 제외한 모든 정책이 엔드포인트가 실행 중인 요청의 락도 축출해, 재시도가 엔드포인트를 두 번째로 실행했습니다.
+
+  `noeviction`에서는 Redis가 모든 키를 유지하는 대신, 메모리를 더 쓸 수 있는 명령을 거부합니다. Redis는 `OOM command not allowed when used memory > 'maxmemory'`로 회신하며, redis-py는 이를 `ResponseError`의 일종인 `OutOfMemoryError`로 발생시킵니다(redis-py 4.5.5는 일반 `ResponseError`를 발생시킵니다).
+
+  - 락이 필요한 요청은 `500`으로 실패하고 엔드포인트를 실행하지 않습니다. 아직 락을 보유한 요청의 재시도도 마찬가지입니다. Redis가 그 `SET NX`도 거부하므로 `409` 대신 `500`을 받습니다.
+  - 저장된 응답은 계속 재생됩니다.
+  - 이미 엔드포인트를 실행 중인 요청은 락을 유지하지만(락 갱신은 계속 동작합니다), 응답 저장은 실패합니다. 이는 스토리지 장애입니다(위의 ‘스토리지 장애’ 참고). 클라이언트는 그래도 응답을 받고, 오류는 로그에 기록되며(`Could not confirm storing the response ...`), `on_cache_error`가 적용됩니다. 따라서 락이 만료되고 Redis에 다시 공간이 생긴 뒤에 오는 재시도는 엔드포인트를 다시 실행합니다.
+
+  따라서 idemptx가 사용하는 Redis에는 `maxmemory-policy noeviction`을 사용하고, 가능하면 idemptx 전용 Redis를 두십시오. 이 정책은 서버 전체에 적용되므로, 축출에 의존하는 캐시와 함께 쓸 수 없습니다. `maxmemory`는 [`key_ttl` 선택하기](#key_ttl-선택하기)의 추정치보다 넉넉한 여유를 두고 설정하고, `used_memory`(`INFO memory`의 항목)가 그 값에 이르기 훨씬 전에 경보가 울리게 하십시오. `evicted_keys`(`INFO stats`의 항목)는 0으로 유지되어야 합니다. Redis의 기본값은 `noeviction`이지만, 캐시로 구성된 서버는 그렇지 않을 수 있고, Amazon ElastiCache의 기본 파라미터 그룹은 `volatile-lru`를 사용합니다([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)). `CONFIG GET maxmemory-policy`나 사용하는 서비스의 설정을 확인하십시오.
 - **테스트하지 않았고 지원하지 않는 것**: Redis Cluster, Redis Sentinel, TLS(`rediss://`), hiredis 파서, 클라이언트 측 캐싱. 특히 Redis Cluster에서는 `WATCH`/`MULTI` 폴백이 동작하지 않으며, 락 스크립트는 한 요청의 캐시 항목과 락이 같은 슬롯(slot)에 있어야 합니다. 이를 위해 키는 멱등성 키를 `{...}` 해시 태그(hash tag)에 넣는데, `{`나 `}`가 들어간 `prefix`는 이를 깨뜨립니다. `prefix`에는 중괄호를 쓰지 마십시오.
 
 ---
@@ -217,7 +307,7 @@ async def create_something(request: Request):
 ## ❗️제한 사항
 
 - **Request 매개변수**: 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요하며, 이름은 상관없습니다. `async def`와 일반 `def` 엔드포인트를 모두 지원합니다(일반 함수는 FastAPI에서처럼 스레드 풀에서 실행됩니다).
-- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수를 자신의 라우트 밖에서 호출하면, 값은 일반 JSON으로 렌더링됩니다.
+- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수이므로, 직접 호출하면 코루틴이 반환됩니다. 이를 await하면 `Response`를 얻으며, 함수를 자신의 라우트 밖에서 호출하면 엔드포인트가 반환한 값 중 `Response`가 아닌 값은 일반 JSON으로 렌더링됩니다. 예외는 `required=False`이고 요청에 `Idempotency-Key`가 없는 경우입니다. 이때 엔드포인트는 락도 캐시도 없이 실행되며(`required` 참고), await하면 엔드포인트 자신의 반환값(예: `dict`)을 그대로 얻습니다.
 - **재생되는 내용**: 정확히 같은 본문 바이트, 상태 코드, 헤더가 원래 순서대로 재생됩니다(여러 개의 `Set-Cookie`처럼 반복되는 헤더도 포함). `Content-Length`만은 저장되지 않으며, 본문으로부터 다시 계산되어 저장된 헤더 뒤에 붙습니다. `StreamingResponse`와 `FileResponse`는 절대 캐시되지 않습니다. 그대로 통과시키고 엔드포인트마다 한 번 경고를 로그에 기록하므로, 재시도하면 엔드포인트가 다시 실행됩니다. 발생한 예외(예: `HTTPException`)도 캐시되지 않습니다.
 - **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다.
 - **요청 시그니처**: 메서드, 경로, 쿼리 매개변수(이름순 정렬), 원시 본문, `signature_headers`에 나열된 헤더(기본값: `('authorization', 'cookie')`)입니다. 그 밖의 헤더(`User-Agent`, 추적 ID 등)는 재시도 사이에 바뀔 수 있습니다. `validate_signature=False`이면 시그니처를 계산하지 않으며, 새 응답에는 `X-Idempotency-Signature`가 붙지 않습니다.
@@ -232,12 +322,12 @@ async def create_something(request: Request):
 
 락은 리스입니다. 락을 보유한 요청이 제때 갱신하지 않으면 `lock_ttl` 동안만 유지됩니다. idemptx는 요청의 리스가 유효한 동안에만 엔드포인트를 시작하지만, 리스가 엔드포인트의 부수 효과를 정확히 한 번만 일어나게 할 수는 없습니다. 절대 두 번 일어나서는 안 되는 일(카드 결제, 주문 발송)이라면, 그 부수 효과를 저장하는 시스템에서도 이를 강제하십시오. 예를 들어 같은 데이터베이스 트랜잭션 안에서 멱등성 키에 고유 제약 조건을 걸거나, 그 시스템이 검사하는 fencing token을 사용할 수 있습니다.
 
-- **락을 잃으면 두 번째 요청이 실행됩니다.** 엔드포인트가 실행되는 동안 락이 사라지면, 같은 키로 재시도할 때 엔드포인트가 동시에 다시 실행됩니다. 이런 일은 Redis가 락을 잃었을 때(영속성 없이 재시작, 락을 받지 못한 레플리카로의 페일오버, `maxmemory`에 따른 축출), 락의 남은 수명보다 오래 Redis에 연결할 수 없을 때, 다른 무언가가 락을 삭제했을 때, 또는 프로세스가 리스를 제때 갱신할 수 없을 만큼 오래 멈췄을 때(긴 일시 정지, 차단된 이벤트 루프, 멈춘 Redis 연결) 일어납니다. idemptx는 잃은 락을 로그에 기록하며(`Lost idempotency lock ...`), 락을 잃은 요청은 다른 요청이 락을 보유하고 있거나 응답을 저장한 경우 자신의 응답을 저장하지 않습니다.
+- **락을 잃으면 두 번째 요청이 실행됩니다.** 엔드포인트가 실행되는 동안 락이 사라지면, 같은 키로 재시도할 때 엔드포인트가 동시에 다시 실행됩니다. 이런 일은 Redis가 락을 잃었을 때(영속성 없이 재시작, 락을 받지 못한 레플리카로의 페일오버, `maxmemory`에 따른 축출), 락의 남은 수명보다 오래 Redis에 연결할 수 없을 때, 다른 무언가가 락을 삭제했을 때, 또는 프로세스가 리스를 제때 갱신할 수 없을 만큼 오래 멈췄을 때(긴 일시 정지, 차단된 이벤트 루프, 멈춘 Redis 연결) 일어납니다. idemptx는 잃은 락을 로그에 기록하며(`Lost idempotency lock ...`), 락을 잃은 요청은 다른 요청이 락을 보유하고 있거나 응답을 저장한 경우 자신의 응답을 저장하지 않습니다. Redis가 락을 축출하지 않게 하려면 [Redis 호환성](#-redis-호환성)의 ‘메모리 한도와 축출’을 참고하십시오.
 - **엔드포인트 시작 전의 마지막 확인은 로컬에서 이루어집니다.** 요청은 엔드포인트를 시작하기 전에 백엔드에서 락을 확인합니다. 그 뒤 워커 스레드를 기다리는 일반 `def` 엔드포인트는 스레드를 얻을 때 다시 확인되지만, 요청이 스스로 아는 정보만을 근거로 합니다. 즉 마지막 갱신이 언제 성공했는지와, 갱신 중에 락이 사라진 것을 발견한 적이 있는지입니다. 그 사이에 Redis에서 삭제된 락은 그 시점에 감지되지 않습니다.
 - **`wait_timeout=0`(기본값)은 키를 두 번 획득하지 않습니다.** 엔드포인트가 시작되기 전에 리스를 잃으면, 요청은 저장된 응답을 재생하거나 `409`로 응답합니다. `wait_timeout`은 한 요청이 다른 요청을 기다리는 시간의 상한일 뿐, 백엔드 호출을 중간에 끊지 않습니다([Redis 호환성](#-redis-호환성)의 ‘재시도와 타임아웃’ 참고).
 - **회신이 유실되면 결과를 알 수 없습니다.** 예외를 발생시키거나 아무것도 바꾸지 않았다고 보고한 캐시 쓰기나 해제도, 아무것도 바뀌지 않았다는 증거가 되지 않습니다. 회신이 유실된 명령이 응답을 저장했거나 락을 해제했을 수 있습니다. 요청이 끝날 때 락을 해제하거나 유지하는 것은 최선의 노력(best effort)이며 최대 5초가 걸립니다.
-- **`key_ttl`은 마지막으로 성공한 쓰기부터 계산됩니다.** Redis 클라이언트가 회신이 유실된 캐시 쓰기를 재시도하고, 그 재시도가 첫 번째 시도가 저장한 응답이 만료된 뒤에 Redis에 도달하면, 그때 다른 요청이 키를 보유하고 있거나 응답을 저장한 경우가 아닌 한, 응답을 다시 저장하여 `key_ttl` 전체 기간 동안 유지합니다. 클라이언트의 재시도와 백오프, 또는 멈춘 프로세스 때문에 `key_ttl`의 남은 시간보다 오래 지연된 재시도가 한 번만 있어도 이런 일이 일어나므로, 기본값 300초를 포함해 어떤 `key_ttl`에서도 일어날 수 있습니다. idemptx는 캐시 쓰기에 걸리는 시간을 제한하지 않습니다.
-- **사용자 정의 백엔드**는 `src/idemptx/backend/base.py`의 락 계약을 따라야 합니다. 즉 소유자 토큰을 원자적으로 비교해야 하고, 같은 토큰이 이미 락을 보유하고 있으면 `acquire_lock`이 락을 연장하지 않고 `True`를 반환해야 합니다. 그렇지 않으면 회신이 유실되어 `acquire_lock` 명령이 재시도된 요청이 자기 자신의 락 때문에 `409`를 받게 됩니다.
+- **`key_ttl`은 마지막으로 성공한 쓰기부터 계산됩니다.** Redis 클라이언트가 회신이 유실된 캐시 쓰기를 재시도하고, 그 재시도가 첫 번째 시도가 저장한 응답이 만료된 뒤에 Redis에 도달하면, 그때 다른 요청이 키를 보유하고 있거나 응답을 저장한 경우가 아닌 한, 응답을 다시 저장하여 `key_ttl` 전체 기간 동안 유지합니다. 클라이언트의 재시도와 백오프, 또는 멈춘 프로세스 때문에 `key_ttl`의 남은 시간보다 오래 지연된 재시도가 한 번만 있어도 이런 일이 일어나므로, 기본값 3600초를 포함해 어떤 `key_ttl`에서도 일어날 수 있습니다. idemptx는 캐시 쓰기에 걸리는 시간을 제한하지 않습니다.
+- **사용자 정의 백엔드**는 `idemptx.backend.base`([소스 코드](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py))의 락 계약을 따라야 합니다. 즉 소유자 토큰을 원자적으로 비교해야 하고, 같은 토큰이 이미 락을 보유하고 있으면 `acquire_lock`이 락을 연장하지 않고 `True`를 반환해야 합니다. 그렇지 않으면 회신이 유실되어 `acquire_lock` 명령이 재시도된 요청이 자기 자신의 락 때문에 `409`를 받게 됩니다.
 
 ---
 

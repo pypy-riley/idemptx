@@ -9,6 +9,26 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Upgrading from 0.2.x: additions to the notes of 0.3.0rc1
+
+These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the notes of 0.3.0 will include them.
+
+- **Code that calls a backend itself** (under *1. Changes your code may need*): code that reads an entry with
+  0.2.x's keys, e.g. `backend.get('idempotency:/orders:<key>')`, does not fail on 0.3.0: it gets `None`, because
+  0.3.0 stores its entries under other keys. 0.3.0 has no public API to look up or delete the entry of a given
+  `Idempotency-Key`. If you need one, please [open an issue](https://github.com/pypy-riley/idemptx/issues) (#15).
+- **Redis permissions** (under *3. Deploying*): without `EVALSHA`, or without `SCRIPT LOAD` while the server has not
+  loaded the scripts, a request that took the lock cannot release it either. After that request fails with a `500`,
+  retries with the same key get `409` until `lock_ttl` expires (30 s by default), and then `500` again. Without
+  `DEL`, responses are stored and replayed, but storing each one logs an error and leaves its lock in place until
+  `lock_ttl` expires (#15).
+
+### Breaking changes
+
+- `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as
+  much memory for cached responses as they take now (see [Choosing `key_ttl`](README.md#choosing-key_ttl)), or pass
+  `key_ttl=300` to keep the old default (#15).
+
 ### Added
 
 - `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
@@ -20,6 +40,16 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
   top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
   for the current `README.md`.
+- README sections *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that cached
+  responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses needs
+  `maxmemory-policy noeviction` and what idemptx does when that Redis is full (#15).
+- README: without retries on the Redis client, the first command on a pooled connection after Redis restarts or fails
+  over can fail, and that request gets a `500` (the endpoint does not run). *Retries and timeouts* under Redis
+  Compatibility now shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5
+  to 8.2 (#15).
+- README: a handler for `IdempotencyException` itself must be registered after `install_exception_handlers(app)`;
+  the decorated function is always a coroutine function, a plain `def` endpoint included; and *Logging*, on
+  configuring logging so that idemptx's warnings and errors show their time, level and logger (#15).
 
 ### Changed
 
@@ -36,12 +66,26 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
     `logger` are annotated, so that `pyright --verifytypes idemptx` finds the public API fully typed (100%, from
     59.6%).
+- **Behavior change:** `key_ttl` defaults to 3600 seconds (1 hour) instead of 300 (5 minutes), the default in
+  0.3.0rc1 and 0.2.x. Five minutes covered a client's automatic retries, but a request resent after a longer outage,
+  or submitted again by the user a few minutes later, ran the endpoint again. Responses now stay cached 12 times as
+  long, so Redis holds up to 12 times as many of them: within an hour of the upgrade, the memory they take grows to up
+  to 12 times what it was (it is about cached responses per second × memory per response × `key_ttl`). To keep the
+  old default, pass `key_ttl=300` (#15).
+
+### Fixed
+
+- Documentation: the README and the notes of 0.3.0rc1 referred to the backend interface as
+  `src/idemptx/backend/base.py`, a path that only the source tree has; they now name the module
+  `idemptx.backend.base` and link to its source. They also suggested `pip install --pre idemptx`, which lets pip
+  install pre-releases of the dependencies too (a beta of redis-py, for instance); the README now asks for the
+  release candidate by version (#15).
 
 ## [0.3.0rc1] - 2026-12-12
 
 First release candidate of 0.3.0. It changes how responses are cached and how the lock works, and it does not read
 the data that 0.2.x stored: read [Upgrading from 0.2.x](#upgrading-from-02x) before you deploy it. pip installs a
-release candidate only when asked to: `pip install --pre idemptx` or `pip install idemptx==0.3.0rc1`.
+release candidate only when asked to: `pip install idemptx==0.3.0rc1`.
 
 ### Upgrading from 0.2.x
 
@@ -51,8 +95,9 @@ one, and how to switch a running deployment.
 #### 1. Changes your code may need
 
 - **Custom storage backends.** A subclass of `StorageBackend` or `AsyncStorageBackend` must implement the new
-  interface; `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend` already do. `src/idemptx/backend/base.py` is
-  the reference. idemptx passes `ttl` and `token` as keyword arguments.
+  interface; `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend` already do. The module `idemptx.backend.base`
+  ([source](https://github.com/pypy-riley/idemptx/blob/main/src/idemptx/backend/base.py)) is the reference. idemptx
+  passes `ttl` and `token` as keyword arguments.
   - Locks have owners. `acquire_lock(key, ttl, token)` stores the caller's token with the lock and returns whether
     `token` holds it. `release_lock(key, token)` deletes the lock only while `token` holds it (an atomic
     compare-and-delete) and returns whether it did.
