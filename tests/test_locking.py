@@ -790,6 +790,213 @@ async def test_cache_write_failure_still_returns_response_when_holding_lock_fail
     assert logged(caplog, 'Failed to extend idempotency lock', with_traceback=True)
 
 
+# --------------------------------------------------------------------------- cancellation
+
+
+def running_heartbeats() -> list:
+    return [t for t in asyncio.all_tasks() if t.get_name().startswith('idemptx-heartbeat') and not t.done()]
+
+
+async def cancel_and_wait(task: asyncio.Task) -> None:
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _block_forever(info):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_result_commit_holds_lock_by_default():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    committing = asyncio.Event()
+
+    async def stall_commit(info):
+        committing.set()
+        await asyncio.Event().wait()
+
+    hooked.before['commit_result'] = stall_commit
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        task = asyncio.create_task(send(client, 'cancel-commit'))
+        await wait_for(committing)  # the handler has succeeded; its response is on its way to storage
+        await cancel_and_wait(task)
+
+        assert running_heartbeats() == []
+        assert len(inner._locks) == 1  # held until lock_ttl, like a failed write
+        assert inner._store == {}
+        retry = await send(client, 'cancel-commit')
+
+    assert is_in_progress(retry)
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_result_commit_with_release_lock_policy_releases_it():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    committing = asyncio.Event()
+
+    async def stall_commit(info):
+        if info.index == 1:
+            committing.set()
+            await asyncio.Event().wait()
+
+    hooked.before['commit_result'] = stall_commit
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, on_cache_error='release_lock')) as client:
+        task = asyncio.create_task(send(client, 'cancel-commit'))
+        await wait_for(committing)
+        await cancel_and_wait(task)
+
+        assert running_heartbeats() == []
+        assert inner._locks == {}
+        retry = await send(client, 'cancel-commit')
+
+    assert status(retry) == 'new'  # fail-open, as documented for release_lock
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cleanup_finishes_even_if_cancelled_while_releasing():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    releasing = asyncio.Event()
+    finish_release = asyncio.Event()
+
+    async def slow_release(info):
+        releasing.set()
+        await wait_for(finish_release)
+
+    hooked.before['release_lock'] = slow_release
+    handler = Handler()
+    handler.errors[1] = HTTPException(status_code=503)
+
+    async with client_for(build_app(hooked, handler)) as client:
+        task = asyncio.create_task(send(client, 'cancel-cleanup'))
+        await wait_for(releasing)  # the handler failed and the lock is being released
+        task.cancel()
+        await asyncio.sleep(0)  # deliver the cancellation while the release is still in flight
+        assert not task.done()
+        finish_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert running_heartbeats() == []
+        assert inner._locks == {}  # the release completed despite the cancellation
+        retry = await send(client, 'cancel-cleanup')
+
+    assert status(retry) == 'new'
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cleanup_finishes_even_if_cancelled_while_holding_lock():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    holding = asyncio.Event()
+    finish_hold = asyncio.Event()
+    hold_results = []
+
+    async def slow_hold(info):
+        if hooked.counts['commit_result']:  # the refresh that holds the lock after the failed write
+            holding.set()
+            await wait_for(finish_hold)
+
+    async def record_hold(info):
+        if hooked.counts['commit_result']:
+            hold_results.append(info.result)
+
+    hooked.before['commit_result'] = _storage_down
+    hooked.before['refresh_lock'] = slow_hold
+    hooked.after['refresh_lock'] = record_hold
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        task = asyncio.create_task(send(client, 'cancel-hold'))
+        await wait_for(holding)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        finish_hold.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert running_heartbeats() == []
+        assert hold_results == [True]
+        assert len(inner._locks) == 1
+        retry = await send(client, 'cancel-hold')
+
+    assert is_in_progress(retry)
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_cancel_mid_handler_stops_heartbeat_and_releases_lock():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    beat_in_flight = asyncio.Event()
+    beat_cancelled = asyncio.Event()
+    handler = Handler()
+    handler.block(1)
+
+    async def stall_heartbeat(info):
+        if handler.started[1].is_set() and not beat_in_flight.is_set():  # the first beat after the handler started
+            beat_in_flight.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                beat_cancelled.set()
+                raise
+
+    hooked.before['refresh_lock'] = stall_heartbeat
+
+    async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
+        task = asyncio.create_task(send(client, 'cancel-handler'))
+        await wait_for(beat_in_flight)  # the handler is running and a heartbeat refresh is in flight
+        await cancel_and_wait(task)
+
+        assert beat_cancelled.is_set()
+        assert running_heartbeats() == []
+        assert inner._locks == {}
+        assert inner._store == {}
+        retry = await send(client, 'cancel-handler')
+
+    # The endpoint's outcome is unknown when it is cancelled half-way, so its key is not protected afterwards.
+    assert status(retry) == 'new'
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_cancel_while_acquire_reply_is_in_flight_gives_lock_back():
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    granted = asyncio.Event()
+
+    async def stall_after_grant(info):
+        if info.result is True and info.index == 1:
+            granted.set()
+            await asyncio.Event().wait()
+
+    hooked.after['acquire_lock'] = stall_after_grant
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        task = asyncio.create_task(send(client, 'cancel-acquire'))
+        await wait_for(granted)
+        await cancel_and_wait(task)
+
+        assert inner._locks == {}
+        retry = await send(client, 'cancel-acquire')
+
+    assert status(retry) == 'new'
+    assert handler.calls == 1
+
+
 # --------------------------------------------------------------------------- 4. key namespaces and composition
 
 
