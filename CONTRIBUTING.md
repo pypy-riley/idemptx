@@ -36,8 +36,9 @@ docs: clarify limitation with response_model in README
 build!: fix package metadata, add HTTP error handlers, CI and PyPI release workflow
 ```
 
-Open pull requests against `main`. They are squash-merged, so the pull request title becomes the commit message on
-`main`: write it in the same Conventional Commits form. Delete the branch once it is merged.
+Open pull requests against `main`, with a title in the same Conventional Commits form. Merge them with
+**Squash and merge**, and before confirming make sure the squash commit title is the pull request title: for a pull
+request with a single commit, GitHub may fill in that commit's title instead. Delete the branch once it is merged.
 
 ## Releasing
 

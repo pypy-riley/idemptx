@@ -72,8 +72,9 @@ Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-reque
 - Branch names: `<type>/<kebab-case-description>`, e.g. `feat/in-memory-backend`.
 - Commit messages: English, [Conventional Commits](https://www.conventionalcommits.org/); mark breaking changes with
   `!` (`build!: ...`).
-- Pull request titles: Conventional Commits as well. Pull requests are squash-merged, so the title becomes the commit
-  message on `main`.
+- Pull request titles: Conventional Commits as well. Pull requests are squash-merged; when merging, make sure the
+  squash commit title is the pull request title, because for a single-commit pull request GitHub may fill in that
+  commit's title instead.
 
 ## Don'ts
 
