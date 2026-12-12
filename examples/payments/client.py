@@ -65,6 +65,15 @@ class Demo:
     def charges(self, order_id: str) -> int:
         return len(self.request('GET', f'/ledger?order_id={order_id}').json()['charges'])
 
+    def wait_for_charge_in_progress(self, order_id: str, timeout: float) -> bool:
+        """Whether the provider started charging the order within `timeout` seconds, as GET /ledger shows it."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.request('GET', f'/ledger?order_id={order_id}').json()['charges_in_progress']:
+                return True
+            time.sleep(0.01)
+        return False
+
     def request(
         self, method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None
     ) -> Reply:
@@ -133,23 +142,26 @@ def run(demo: Demo) -> None:
 
     print(f'4. Pay 5.00 usd for {order_b}, with Idempotency-Key {key_b}, and send it again while it runs')
     body_b = payment_body(order_b, 500)
-    in_progress: list[Reply] = []
-    sender = threading.Thread(target=lambda: in_progress.append(demo.post_payment(body_b, key_b)))
+    first_reply: list[Reply] = []
+    sender = threading.Thread(target=lambda: first_reply.append(demo.post_payment(body_b, key_b)))
     sender.start()
-    time.sleep(0.5)  # the payment takes 2 s: send the retry while it runs
+    # Send the retry once the first request holds the key and the provider is charging the card (it takes 2 s), rather
+    # than after a fixed delay: however the two threads are scheduled, the retry leaves with about 2 s of it to run.
+    charging = demo.wait_for_charge_in_progress(order_b, timeout=10)
+    demo.expect(charging, f'the provider to start charging {order_b} within 10 s')
     early = demo.post_payment(body_b, key_b)
-    print(f'   Retry 0.5 s later       -> {early.summary()}')
+    print(f'   Retry while it is charging -> {early.summary()}')
     demo.expect(early.status == 409, f'409 Conflict, got {early.status}')
-    demo.expect(early.header('Retry-After') is not None, 'a Retry-After header')
+    demo.expect(early.header('Retry-After') == '1', f'Retry-After: 1, got {early.header("Retry-After")}')
     sender.join()
-    if not in_progress:
+    if not first_reply:
         raise SystemExit('The first request of step 4 failed: see the error above.')
-    original = in_progress[0]
-    print(f'   First request           -> {original.summary()}')
+    original = first_reply[0]
+    print(f'   First request              -> {original.summary()}')
     demo.expect(original.status == 201, f'201 Created for the first request, got {original.status}')
     demo.expect(original.header('X-Idempotency-Status') == 'new', 'X-Idempotency-Status: new')
     late = demo.post_payment(body_b, key_b)
-    print(f'   Retry once it has ended -> {late.summary()}')
+    print(f'   Retry once it has ended    -> {late.summary()}')
     demo.expect(late.status == 201, f'201 Created, got {late.status}')
     demo.expect(late.header('X-Idempotency-Status') == 'hit', 'X-Idempotency-Status: hit')
     demo.expect(late.body == original.body, 'the same body as the first request')

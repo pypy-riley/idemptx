@@ -49,28 +49,28 @@ A run looks like this (keys, IDs and times change every run):
 ```text
 Payments example at http://localhost:8000: each payment takes the provider 2 s.
 
-1. Pay 19.99 usd for order-81201b55-a, with Idempotency-Key 16615d5e-8059-4e9d-aea8-277190b8134e
-   -> 201 Created in 2.01 s  X-Idempotency-Status: new  payment pay_bf87cf7f75394f2a8571f6f57c8aeba1
-   Charges for order-81201b55-a: 1
+1. Pay 19.99 usd for order-26a74523-a, with Idempotency-Key b19ea955-f886-43ed-a4a5-7ef894e78eaa
+   -> 201 Created in 2.01 s  X-Idempotency-Status: new  payment pay_66b4e25c3715413e9389b866d922221f
+   Charges for order-26a74523-a: 1
 
 2. Send it again with the same key and body, as a client does when its request timed out
-   -> 201 Created in 0.01 s  X-Idempotency-Status: hit  payment pay_bf87cf7f75394f2a8571f6f57c8aeba1
-   Charges for order-81201b55-a: 1 (idemptx replayed the response of step 1: the endpoint did not run)
+   -> 201 Created in 0.00 s  X-Idempotency-Status: hit  payment pay_66b4e25c3715413e9389b866d922221f
+   Charges for order-26a74523-a: 1 (idemptx replayed the response of step 1: the endpoint did not run)
 
 3. Reuse the key for a different payment: 29.99 usd instead of 19.99
    -> 422 Unprocessable Content in 0.00 s  {"detail":"Request payload does not match previous Idempotency-Key usage."}
 
-4. Pay 5.00 usd for order-81201b55-b, with Idempotency-Key cc0207e8-0ad1-4c19-99a9-6af5c6bc47b8, and send it again while it runs
-   Retry 0.5 s later       -> 409 Conflict in 0.01 s  Retry-After: 1  {"detail":"Request is being processed. Try again later."}
-   First request           -> 201 Created in 2.01 s  X-Idempotency-Status: new  payment pay_9b6401671173426b92da91c8dd00cdb2
-   Retry once it has ended -> 201 Created in 0.01 s  X-Idempotency-Status: hit  payment pay_9b6401671173426b92da91c8dd00cdb2
+4. Pay 5.00 usd for order-26a74523-b, with Idempotency-Key 3eb7d045-8aed-4a0d-ac69-d0501a10c1fe, and send it again while it runs
+   Retry while it is charging -> 409 Conflict in 0.00 s  Retry-After: 1  {"detail":"Request is being processed. Try again later."}
+   First request              -> 201 Created in 2.00 s  X-Idempotency-Status: new  payment pay_5f010e8e59f34e8f8e6b3f76c43c6aae
+   Retry once it has ended    -> 201 Created in 0.00 s  X-Idempotency-Status: hit  payment pay_5f010e8e59f34e8f8e6b3f76c43c6aae
 
 5. Pay 19.99 usd for the same order without an Idempotency-Key
    -> 400 Bad Request in 0.00 s  {"detail":"Missing Idempotency-Key"}
 
 Ledger: 7 payment requests, 2 charges
-   order-81201b55-a (steps 1, 2, 3 and 5): charged once
-   order-81201b55-b (step 4): charged once
+   order-26a74523-a (steps 1, 2, 3 and 5): charged once
+   order-26a74523-b (step 4): charged once
 ```
 
 1. **A new payment: `201`, `X-Idempotency-Status: new`.** idemptx takes a lock on the key in Redis, runs the
@@ -86,9 +86,10 @@ Ledger: 7 payment requests, 2 charges
    one stored for the key. A client that wants to make another payment uses a new key.
 4. **The same request while the first one runs: `409` with `Retry-After: 1`.** The first request holds the lock on
    the key while it charges, so idemptx answers the retry at once (`wait_timeout=0`) without running the endpoint.
-   The first request then finishes with `201`, and a retry after that gets its stored response. A real client waits
-   the `Retry-After` seconds and tries again, as often as it gets `409`; the demo waits for the first request to end
-   instead, so that its output is the same on every run.
+   The demo sends this retry as soon as `GET /ledger` shows the first request's charge in progress, while the
+   payment still has about 2 seconds to run. The first request then finishes with `201`, and a retry after that gets
+   its stored response. A real client waits the `Retry-After` seconds and tries again, as often as it gets `409`;
+   the demo waits for the first request to end instead, so that its output is the same on every run.
 5. **No `Idempotency-Key`: `400`.** A retry of a payment without a key could not be told apart from a new payment,
    so the endpoint refuses it (`required=True`).
 
@@ -125,7 +126,8 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
     way FastAPI does, and stores and replays exactly that response.
   - `logging.basicConfig` makes idemptx's warnings and errors show with their time, level and logger
     ([Logging](../../README.md#logging)).
-  - `FakePaymentProvider` stands in for the card processor, and `GET /ledger` lists the charges it made.
+  - `FakePaymentProvider` stands in for the card processor, and `GET /ledger` lists the charges it made and counts
+    the ones it is making.
 - [`compose.yaml`](compose.yaml): Redis 8 with `maxmemory-policy noeviction` (see *Memory limit and eviction* under
   [Redis Compatibility](../../README.md#-redis-compatibility)), and the app, which starts once Redis answers and is
   reachable from this machine only. Both have health checks, so `docker compose up --wait` returns once the app

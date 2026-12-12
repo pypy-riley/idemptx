@@ -28,8 +28,8 @@ from redis.backoff import ExponentialBackoff
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
 REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
-# How long the fake provider takes to charge a card: long enough to send a retry while a payment is in progress.
-# client.py sends its retry 0.5 s after the payment, so keep this well above that.
+# How long the fake provider takes to charge a card. In step 4, client.py sends a retry as soon as GET /ledger shows the
+# charge in progress, so the retry arrives while the charge runs, with seconds to spare.
 PAYMENT_DELAY_SECONDS = 2.0
 
 # The client settings shown under "Redis Compatibility" in idemptx's README. The timeouts bound each connection attempt
@@ -75,6 +75,8 @@ class Payment(BaseModel):
 
 class Ledger(BaseModel):
     charges: list[Charge]
+    # Charges the provider has started but not finished.
+    charges_in_progress: int
 
 
 class FakePaymentProvider:
@@ -87,9 +89,14 @@ class FakePaymentProvider:
     def __init__(self, delay: float) -> None:
         self.delay = delay
         self.ledger: list[Charge] = []
+        self.in_progress: list[str] = []  # the order IDs of the charges being made
 
     async def charge(self, order_id: str, amount: int, currency: str) -> Charge:
-        await asyncio.sleep(self.delay)  # the call to the card network
+        self.in_progress.append(order_id)
+        try:
+            await asyncio.sleep(self.delay)  # the call to the card network
+        finally:
+            self.in_progress.remove(order_id)
         charge = Charge(
             id=f'ch_{uuid.uuid4().hex}',
             order_id=order_id,
@@ -135,8 +142,11 @@ async def create_payment(request: Request, payment: PaymentRequest) -> Payment:
 
 @app.get('/ledger')
 async def ledger(order_id: str | None = None) -> Ledger:
-    """The charges the provider made, all of them or those of one order."""
-    return Ledger(charges=[charge for charge in provider.ledger if order_id is None or charge.order_id == order_id])
+    """The charges the provider made and how many it is making, for all orders or for one."""
+    return Ledger(
+        charges=[charge for charge in provider.ledger if order_id in (None, charge.order_id)],
+        charges_in_progress=sum(1 for charging in provider.in_progress if order_id in (None, charging)),
+    )
 
 
 @app.get('/healthz')
