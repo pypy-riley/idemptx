@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:03e956fd027107a2d7ed1aa283bf0930d813405fd76f9feda3b615eddb831c15 -->
+<!-- source: README.md sha256:8212db155ebb55a4a27847166b0fc73faecb79e2b6a13bc58b4f1e7533b9cffb -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -325,7 +325,7 @@ async def create_something(request: Request):
   - 代价是：`Cookie` 请求头发生变化的重试（例如第一个响应设置了新的 cookie，或者某个跟踪 cookie 变了）也会得到 `ConflictRequestException`（422）。你可以缩减这个列表，例如 `signature_headers=('authorization',)`，但这样你就必须确保 `Idempotency-Key` 绝不会在用户之间共用（例如由客户端生成随机的键，并且不复用）。
   - `Authorization` 也有同样的代价：如果客户端在同一个请求的两次尝试之间更新了访问令牌（access token），例如 OAuth 和 JWT 客户端在令牌过期时就会这样做，重试就会带着另一个 `Authorization` 请求头发送，这个重试同样会得到 `ConflictRequestException`（422），即使它来自同一个用户。要避免这种情况，请在令牌仍然有效时，用同一个令牌发送同一个请求的每一次尝试，例如在第一次尝试之前就更新即将过期的令牌，而不是在两次尝试之间更新。把 `authorization` 从 `signature_headers` 中去掉也能避免，但这样就和 `Cookie` 的情况一样，你必须确保 `Idempotency-Key` 绝不会在用户之间共用。
   - 如果客户端通过其他请求头进行身份验证（API 密钥、租户请求头等），请把它加入 `signature_headers`。空列表或 `validate_signature=False` 完全不提供任何隔离。
-  - 客户端应当为每个操作生成一个随机、不可预测的键，例如 UUID v4。可以预测的键（例如订单号）可能被另一个客户端以相同的 HTTP 方法和路径抢先使用：在为它存储的响应过期（`key_ttl`）之前，这个键原本所属的客户端在另一个客户端的请求执行期间会得到 `409`，在该响应存储之后则会得到 `422`，而它自己的请求不会执行。
+  - 客户端应当为每个操作生成一个随机、不可预测的键，例如 UUID v4。可以预测的键（例如订单号）也可能被另一个客户端以相同的 HTTP 方法和路径使用。使用默认的 `wait_timeout=0` 时，在两个使用相同键的请求中，第二个请求在第一个请求执行期间会得到 `409`。第一个请求的响应存储之后，在它过期（`key_ttl`）之前，如果两者的签名不同且启用了签名验证（`validate_signature`，默认启用），第二个请求就会得到 `422`；否则会向它重放第一个请求已存储的响应。无论哪种情况，第二个请求都不会执行。因此，抢先使用这个键的另一个客户端会让原本要使用这个键的请求无法执行，而较晚使用这个键的客户端，如果签名相同，则可能收到该请求的响应，就和键在用户之间共用时一样。
   - 不依赖签名的完全隔离，需要让缓存键按用户或租户划分范围，这已计划作为一项单独的功能实现。
 - **从 0.2.x 升级**：0.3.0 不会读取 0.2.x 存储的响应和锁，因此两者绝不能同时处理相同的请求。请按照[更新日志中的升级步骤](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)操作。
 

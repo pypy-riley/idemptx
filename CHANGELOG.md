@@ -239,9 +239,13 @@ one, and how to switch a running deployment.
   not run). It shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5 to
   8.2, and how long a failing command can take with it (#15).
 - README, *Isolation between users* under Limitations: a retry sent after the client renewed its access token gets
-  `422`, like a retry whose `Cookie` changed, and clients should use random, unpredictable keys, such as a UUID v4: a
-  key another client can guess, such as an order number, can be used first by that client, and the request it was
-  meant for then gets `409` or `422`. The Quick Start says how clients send the key.
+  `422`, like a retry whose `Cookie` changed, and clients should use random, unpredictable keys, such as a UUID v4.
+  Another client can use a key it can guess, such as an order number, with the same method and path, and of two
+  requests with the same key, the second does not run: it gets `409` while the first runs (with the default
+  `wait_timeout=0`), and once the first one's response is stored, `422` if their signatures differ and
+  `validate_signature` is on, or else that response, replayed. So a client that uses the key first keeps the request
+  it was meant for from running, and one that uses it later can receive that request's response. The Quick Start
+  says how clients send the key.
 - README, *Status codes* under Limitations: a retry after a response that was not cached (a `5xx` by default) or
   after the endpoint raised runs it again, and so repeats what the first attempt did before it failed, such as a
   charge whose confirmation was lost; pass the `Idempotency-Key` on to the service that makes such a change, or
