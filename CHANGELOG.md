@@ -191,7 +191,8 @@ one, and how to switch a running deployment.
 - The endpoint's `Request` parameter can have any name (#7).
 - `py.typed` marker and trove classifiers (#6).
 - README sections on error responses (#6), the lock and storage failures (#9), Redis compatibility (#10) and the
-  lock's known limitations; `CONTRIBUTING.md` (#6) and `AGENTS.md` (#8) for contributors, and this changelog.
+  lock's known limitations; `CONTRIBUTING.md` (#6) and `AGENTS.md` (#8) for contributors; and this changelog, which
+  the sdist includes.
 
 ### Changed
 

@@ -19,6 +19,10 @@ classifiers = [
 packages = [
   { include = "idemptx", from = "src" }
 ]
+# The upgrade notes travel with the source distribution; the wheel holds only the package.
+include = [
+  { path = "CHANGELOG.md", format = "sdist" }
+]
 
 [tool.poetry.dependencies]
 python = "^3.10"
