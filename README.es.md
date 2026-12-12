@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:4a4efc16f5d670bd6097ac43e35a112c8d429625c3899c5ce04f34b158596f5f -->
+<!-- source: README.md sha256:8304474eef43e4fd2eb860c5ce22eddeb10d3faaec417d64891b0936796ba09c -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -6,7 +6,10 @@
 
 # 🧹 idemptx
 
+[![CI](https://img.shields.io/github/actions/workflow/status/pypy-riley/idemptx/ci.yml?branch=main&event=push&label=CI)](https://github.com/pypy-riley/idemptx/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
+[![Python versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
+[![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 > Un decorador de idempotencia para FastAPI, mínimo y con backends intercambiables, diseñado para pagos y para APIs que deben poder reintentarse de forma segura.

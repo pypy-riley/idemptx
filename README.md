@@ -2,7 +2,10 @@
 
 # 🧹 idemptx
 
+[![CI](https://img.shields.io/github/actions/workflow/status/pypy-riley/idemptx/ci.yml?branch=main&event=push&label=CI)](https://github.com/pypy-riley/idemptx/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
+[![Python versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
+[![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 > A minimal, pluggable idempotency decorator for FastAPI, designed for payment and retry-safe APIs.

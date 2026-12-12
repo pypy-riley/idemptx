@@ -80,6 +80,11 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
+The Python badge at the top of `README.md` lists the Python versions of the test jobs. It is a static badge: PyPI's
+metadata describes the newest stable release, not `main`. When the test jobs' Python versions change, change the
+badge in the same pull request, in `README.md` and, unchanged, in every translation (see
+[README translations](#readme-translations)).
+
 ### redis-py canary
 
 `.github/workflows/redis-canary.yml` runs every Monday, and on demand (**Actions → redis-py canary → Run workflow**).
