@@ -773,7 +773,7 @@ async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(ca
     assert hooked.counts['refresh_lock'] == 2  # the pre-handler check, then one beat: it stops once the lock is lost
     assert logged(caplog, 'Lost idempotency lock')
     assert logged(caplog, 'was lost while the handler ran')
-    assert logged(caplog, 'Discarded the response')
+    assert logged(caplog, 'Could not confirm that the response')
     assert storage._store == {}  # the request that now owns the key decides what gets stored
     assert [entry[1] for entry in storage._locks.values()] == ['someone-else']
 
@@ -894,6 +894,56 @@ async def test_response_is_stored_when_lease_lapsed_without_contender():
     assert status(replay) == 'hit'
     assert replay.json() == {'call': 1}
     assert handler.calls == 1
+
+
+def retry_after_lost_reply(hooked: HookedBackend, name: str) -> None:
+    """
+    Every call of backend method `name` runs twice, like a command whose reply was lost and that the client sent
+    again: the first attempt takes effect, and the caller gets the result of the retry.
+    """
+
+    async def first_attempt(info):
+        await resolve(getattr(hooked.inner, name)(*info.args, **info.kwargs))
+
+    hooked.before[name] = first_attempt
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_commit_is_logged_without_claiming_another_request_owns_the_key(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    retry_after_lost_reply(hooked, 'commit_result')  # the retry finds the response stored and returns False
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        first = await send(client, 'commit-retried')
+        replay = await send(client, 'commit-retried')
+
+    assert status(first) == 'new'
+    assert status(replay) == 'hit'  # it was stored by the first attempt, and nobody else claimed the key
+    assert replay.json() == {'call': 1}
+    assert handler.calls == 1
+    assert logged(caplog, 'Could not confirm that the response')
+    assert not logged(caplog, 'another request has claimed')
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_release_is_logged_without_claiming_another_request_took_the_lock(backend, caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    retry_after_lost_reply(hooked, 'release_lock')  # the retry finds the lock gone and returns False
+    handler = Handler()
+    handler.errors[1] = HTTPException(status_code=503)
+
+    async with client_for(build_app(hooked, handler)) as client:
+        first = await send(client, 'release-retried')
+        retry = await send(client, 'release-retried')
+
+    assert first.status_code == 503
+    assert status(retry) == 'new'  # the first attempt released the lock
+    assert handler.calls == 2
+    assert logged(caplog, 'Could not confirm the release')
+    assert not logged(caplog, 'taken over')
 
 
 # --------------------------------------------------------------------------- 3. cache write failure

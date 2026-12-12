@@ -78,7 +78,9 @@ class StorageBackend(ABC):
 
         :param key: The key to release the lock on
         :param token: The token passed to ``acquire_lock``
-        :return: True if the lock was held by ``token`` and has been released, False otherwise
+        :return: True if this call found the lock held by ``token`` and released it, False otherwise. False does
+            not mean that another caller holds the lock: it may have expired, or an earlier attempt of the same
+            release (a command retried after its reply was lost) may have released it already.
         """
         pass
 
@@ -113,13 +115,15 @@ class StorageBackend(ABC):
         Stores ``value`` and returns True when the lock on ``key`` is held by ``token`` (the lock is
         released in the same step), or when nobody holds the lock and no response is stored for ``key``
         (this request's lock expired but no other request claimed the key since). Otherwise another
-        request holds the lock, or has already stored its response: nothing changes and it returns False.
+        request holds the lock, or a response is already stored: nothing changes and it returns False.
 
         :param key: The cache key to store the data under
         :param value: Dictionary with response data, status code, headers, etc.
         :param ttl: Time in seconds the value should remain in the cache
         :param token: The token passed to ``acquire_lock``
-        :return: True if ``value`` was stored, False if it was discarded
+        :return: True if this call stored ``value``, False if it changed nothing. False does not mean that
+            another caller owns the key: an earlier attempt of the same commit (a command retried after its reply
+            was lost) may have stored ``value`` and released the lock already.
         """
         pass
 
@@ -178,7 +182,9 @@ class AsyncStorageBackend(ABC):
 
         :param key: The key to release the lock on
         :param token: The token passed to ``acquire_lock``
-        :return: True if the lock was held by ``token`` and has been released, False otherwise
+        :return: True if this call found the lock held by ``token`` and released it, False otherwise. False does
+            not mean that another caller holds the lock: it may have expired, or an earlier attempt of the same
+            release (a command retried after its reply was lost) may have released it already.
         """
         pass
 
@@ -205,6 +211,8 @@ class AsyncStorageBackend(ABC):
         :param value: Dictionary with response data, status code, headers, etc.
         :param ttl: Time in seconds the value should remain in the cache
         :param token: The token passed to ``acquire_lock``
-        :return: True if ``value`` was stored, False if it was discarded
+        :return: True if this call stored ``value``, False if it changed nothing. False does not mean that
+            another caller owns the key: an earlier attempt of the same commit (a command retried after its reply
+            was lost) may have stored ``value`` and released the lock already.
         """
         pass

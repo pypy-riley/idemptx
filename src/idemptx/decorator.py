@@ -398,7 +398,9 @@ class _Lease:
         """Releases the lock without letting a backend failure replace the handler's result or exception."""
         if await _release_lock(self.storage_backend, self.key, self.token) is False:
             logger.warning(
-                'Idempotency lock %s was no longer held by this request on release (it expired or was taken over).',
+                'Could not confirm the release of idempotency lock %s: the backend found no lock held by this '
+                'request. It may have been released already (e.g. by a command retried after its reply was lost), '
+                'have expired, or be held by another request.',
                 self.key,
             )
 
@@ -542,8 +544,10 @@ async def _run_under_lease(
                 lock_action = 'none'
                 if not stored:
                     logger.warning(
-                        'Discarded the response for %s: its lock expired and another request has claimed the key '
-                        'since, so that request owns the stored result.',
+                        'Could not confirm that the response for %s was stored: the backend found a response already '
+                        'stored or the key locked by another request, and changed nothing. The stored response may '
+                        'be this one (e.g. if the command was retried after its reply was lost), or another request '
+                        'may own the key.',
                         cache_key,
                     )
         except Exception:
