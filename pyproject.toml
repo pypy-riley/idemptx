@@ -9,19 +9,23 @@ homepage = "https://github.com/pypy-riley/idemptx"
 repository = "https://github.com/pypy-riley/idemptx"
 documentation = "https://github.com/pypy-riley/idemptx#readme"
 keywords = ["fastapi", "idempotency", "decorator", "redis", "cache"]
+classifiers = [
+  "Framework :: FastAPI",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 
 packages = [
   { include = "idemptx", from = "src" }
 ]
 
 [tool.poetry.dependencies]
-python = "^3.9"
-fastapi = "*"
-redis = "^4.2 || ^5.0"
-pydantic = "^2.0"
+python = "^3.10"
+fastapi = ">=0.110.1"
+redis = ">=4.2,<6.0"
 
 [tool.poetry.group.dev.dependencies]
-black = "^24.4.2"
 ruff = "^0.3.4"
 pre-commit = "^3.7.0"
 pytest = "^8.3.5"
@@ -30,16 +34,20 @@ httpx = "^0.28.1"
 fakeredis = "^2.28.1"
 pytest-cov = "^6.1.1"
 
-[tool.black]
-line-length = 120
-skip-string-normalization = true
-
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py310"
 lint.select = ["E", "F", "I", "W", "YTT", "RUF", "UP", "C90"]
 lint.ignore = ["E501"]
 format.quote-style = "single"
 
+[tool.ruff.lint.per-file-ignores]
+# py310 target flags `from typing import Callable`; drop this once decorator.py imports it from collections.abc.
+"src/idemptx/decorator.py" = ["UP035"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+
+[build-system]
+requires = ["poetry-core>=1.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"

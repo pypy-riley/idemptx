@@ -1,27 +1,39 @@
-.PHONY: install test test-cov lint format build publish clean
+.PHONY: install check-env test test-cov lint format build publish clean
 
 install:
 	poetry install
 
-test:
+# Fail fast with a clear message instead of "Command not found: pytest" (and without
+# letting `poetry run` create an empty virtualenv) when `make install` has not been run.
+check-env:
+	@command -v poetry >/dev/null 2>&1 || { echo "error: poetry is not installed, see https://python-poetry.org/docs/#installation" >&2; exit 1; }
+	@if [ -z "$$(poetry env info --path 2>/dev/null)" ] || ! poetry run python -c 'import pytest, pytest_asyncio, pytest_cov, ruff' >/dev/null 2>&1; then \
+		echo "error: dev dependencies are not installed. Run 'make install' first." >&2; \
+		exit 1; \
+	fi
+
+test: check-env
 	poetry run pytest tests/
 
-test-cov:
-	poetry run pytest --cov=idemptx tests/
+test-cov: check-env
+	poetry run pytest --cov=idemptx --cov-report=term-missing tests/
 
-lint:
+lint: check-env
 	poetry run ruff check src tests
 
-format:
+format: check-env
 	poetry run ruff format src tests
 
 build:
 	poetry build
 
+# Manual fallback only. Releases normally go through .github/workflows/release.yml: pushing a vX.Y.Z tag
+# publishes to PyPI with Trusted Publishing (see CONTRIBUTING.md). This target needs a PyPI token configured
+# for Poetry: poetry config pypi-token.pypi <token>
 publish: build
 	poetry publish
 
 clean:
-	rm -rf dist .pytest_cache .coverage
+	rm -rf dist .pytest_cache .ruff_cache .coverage htmlcov
 	find . -name '*.pyc' -exec rm -f {} +
 	find . -name '__pycache__' -exec rm -rf {} +

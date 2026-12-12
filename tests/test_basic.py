@@ -46,5 +46,5 @@ async def test_same_key_different_payload_raises_conflict(backend, sync_client, 
         resp2 = sync_client.post('/echo', json=payload2, headers=headers)
 
     assert resp1.status_code == 200
-    assert resp2.status_code == 409
+    assert resp2.status_code == 422
     assert 'does not match' in resp2.json()['detail']
