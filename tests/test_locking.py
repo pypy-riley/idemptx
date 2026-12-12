@@ -40,6 +40,8 @@ from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
 from idemptx.responses import dump_response, load_response
 
+from tests.redis_compat import aclose_client, close_client
+
 # Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
 STEP_TIMEOUT = 5
 
@@ -249,7 +251,7 @@ def redis_server_url():
                 time.sleep(0.05)
         yield f'redis://127.0.0.1:{port}/0'
     finally:
-        client.close()
+        close_client(client)
         process.terminate()
         process.wait(STEP_TIMEOUT)
 
@@ -277,18 +279,21 @@ async def backend_of_kind(request, kind: str):
                 try:
                     yield RedisBackend(client, prefix=prefix)
                 finally:
-                    client.close()
+                    close_client(client)
             else:
                 client = aioredis.Redis.from_url(url, decode_responses=decode_responses)
                 try:
                     yield AsyncRedisBackend(client, prefix=prefix)
                 finally:
-                    await client.aclose()
+                    await aclose_client(client)
         finally:
             # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
-            with redis.Redis.from_url(url) as cleanup_client:
+            cleanup_client = redis.Redis.from_url(url)
+            try:
                 for key in cleanup_client.scan_iter(match=f'{prefix}*'):
                     cleanup_client.delete(key)
+            finally:
+                close_client(cleanup_client)
 
 
 @pytest_asyncio.fixture(params=['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'])
@@ -1919,7 +1924,7 @@ async def test_real_redis_runs_lua_scripts(redis_server_url):
         assert await storage.release_lock('k', token='a') is True
         assert storage._scripting_supported is True
     finally:
-        await client.aclose()
+        await aclose_client(client)
 
 
 UNKNOWN_EVALSHA = "unknown command 'evalsha', with args beginning with: "
