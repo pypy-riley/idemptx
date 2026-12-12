@@ -109,6 +109,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | 盡力而為 |
 | stall, stalled | 停滯 |
 | OpenAPI schema | OpenAPI schema |
+| parameter (of a function) | 參數 |
 | cookie | cookie |
 
 ### 简体中文 (`README.zh-CN.md`)
@@ -178,6 +179,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | 尽力而为 |
 | stall, stalled | 卡住 |
 | OpenAPI schema | OpenAPI schema |
+| parameter (of a function) | 参数 |
 | cookie | cookie |
 
 ### Español (`README.es.md`)
@@ -248,6 +250,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 | best effort | en la medida de lo posible (best effort) |
 | stall, stalled | atascarse, atascado |
 | OpenAPI schema | esquema de OpenAPI |
+| parameter (of a function) | parámetro |
 | cookie | cookie |
 
 ### 日本語 (`README.ja.md`)
