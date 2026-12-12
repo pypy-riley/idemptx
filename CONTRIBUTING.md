@@ -84,7 +84,7 @@ For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
    - update the redis requirement that the build job of `ci.yml` expects in the wheel's metadata;
    - update README.md: the range under Installation and Redis Compatibility, and the notes there on what changed
      (defaults for retries, timeouts, connections and protocol).
-3. Release it, with the change in the release notes.
+3. Release it, with the change in `CHANGELOG.md`.
 
 ## Branches, commits and pull requests
 
@@ -106,6 +106,12 @@ Open pull requests against `main`, with a title in the same Conventional Commits
 **Squash and merge**, and before confirming make sure the squash commit title is the pull request title: for a pull
 request with a single commit, GitHub may fill in that commit's title instead. Delete the branch once it is merged.
 
+A pull request with a user-visible change (behavior, public API, options, dependencies, supported versions) adds an
+entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the same pull request. Use the
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) category that fits (Added, Changed, Deprecated, Removed,
+Fixed, Security), and list a breaking change under "Breaking changes" as well, with the steps users must take.
+Changes that only concern contributors (CI, tests, these documents) need not have one.
+
 ## Releasing
 
 Releases are published by `.github/workflows/release.yml` when a `v*` tag is pushed. It uses
@@ -113,11 +119,16 @@ Releases are published by `.github/workflows/release.yml` when a `v*` tag is pus
 
 ### Steps
 
-1. Set the new version and merge it to `main` through a pull request:
+1. In a pull request, set the new version and turn the changelog's `[Unreleased]` section into the release, then
+   merge it to `main`:
 
    ```bash
    poetry version 0.3.0       # or: poetry version minor / patch / 0.3.0rc1
    ```
+
+   In `CHANGELOG.md`, rename `## [Unreleased]` to `## [0.3.0] - YYYY-MM-DD` (the release date), add a new, empty
+   `## [Unreleased]` above it, and update the links at the bottom: `[Unreleased]` compares the new tag with `HEAD`,
+   and `[0.3.0]` compares the previous tag with the new one.
 
 2. Tag the merged commit on `main` with `v` followed by exactly the version in `pyproject.toml`, and push the tag:
 
