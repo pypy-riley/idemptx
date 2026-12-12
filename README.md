@@ -14,9 +14,13 @@ Supports Redis as backend for deduplication, distributed locking, and response c
 - ✅ Supports `Idempotency-Key` header out of the box
 - 🔒 Redis-backed lock to prevent double execution
 - ⚡️ Sync & Async backends with auto-detection
-- 🧠 Request signature validation (method + URL + headers + body)
+- 🧠 Request signature validation (method + path + sorted query + body, plus the `Authorization` and `Cookie` headers
+  by default)
 - ⏳ Configurable `wait_timeout` behavior
-- 🔁 Response replay from cache (with headers)
+- 🔁 Exact response replay from cache (body bytes, status code and headers) for dicts, lists, Pydantic models,
+  `response_model` routes and any non-streaming `Response`
+- 🚫 5xx responses are not cached by default, so a retry can succeed after a transient error
+- 🧵 Works with `async def` and plain `def` endpoints
 - 🔢 In-memory backend for testing/local use
 
 ---
@@ -50,7 +54,7 @@ async def create_order(request: Request):
     return {'status': 'created'}
 ```
 
-> ⚠️ You must include `request: Request` in your endpoint parameters!
+> ⚠️ Your endpoint needs a parameter annotated as `Request`. Any name works (e.g. `req: Request`).
 
 ---
 
@@ -87,6 +91,8 @@ A handler you register yourself for one of these exceptions takes precedence ove
     key_ttl=60,
     wait_timeout=3.0,
     validate_signature=True,
+    signature_headers=('authorization', 'cookie', 'x-api-key'),
+    cache_status_codes=range(200, 500),
 )
 ```
 
@@ -96,9 +102,17 @@ A handler you register yourself for one of these exceptions takes precedence ove
 - `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds for
   its cached response to appear (checked every 0.1 s). `0` answers immediately with `RequestInProgressException`
   (409), and so does a wait that ends without a cached response, for example because the first request failed.
-- `validate_signature` (default `True`): Compare a hash of the request (method + URL + headers + body) with the one
-  stored for the key, and raise `ConflictRequestException` (422) when they differ. With `False`, any request that
-  reuses a key gets the cached response.
+- `validate_signature` (default `True`): Compare a hash of the request with the one stored for the key, and raise
+  `ConflictRequestException` (422) when they differ. The hash covers the method, the path, the query parameters sorted
+  by name, the raw body bytes and the headers listed in `signature_headers`. With `False`, no hash is computed and any
+  request that reuses a key gets the cached response, whoever sends it.
+- `signature_headers` (default `('authorization', 'cookie')`): Request headers (case-insensitive) included in the
+  signature. With the default, another user who reuses a key gets a 422 instead of the first user's response. Read
+  *Isolation between users* under Limitations below before narrowing it, and add any other header your clients
+  authenticate with. It must be a sequence of names, not a single string.
+- `cache_status_codes` (default `range(100, 500)`, i.e. everything but 5xx): Status codes whose responses are cached
+  and replayed. A response with another status is still returned, but not cached, so a retry with the same key runs
+  the endpoint again. For example `range(200, 300)` caches only successes and `range(100, 600)` caches everything.
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
 
@@ -145,11 +159,11 @@ async def create_something(request: Request):
 
 ## 🔐 Response Headers
 
-| Header                    | Description                            |
-|---------------------------|----------------------------------------|
-| `Idempotency-Key`         | Echoed back to client                  |
-| `X-Idempotency-Signature` | Hash of request for conflict detection |
-| `X-Idempotency-Status`    | `"hit"` or `"new"`                     |
+| Header                    | Description                                                                       |
+|---------------------------|-----------------------------------------------------------------------------------|
+| `Idempotency-Key`         | Echoed back to client                                                             |
+| `X-Idempotency-Signature` | Hash of request for conflict detection (not sent when `validate_signature=False`) |
+| `X-Idempotency-Status`    | `"hit"` (replayed from cache) or `"new"`                                          |
 
 ---
 
@@ -161,11 +175,11 @@ async def create_something(request: Request):
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and `X-Idempotency-Signature` is not sent.
 - **Isolation between users**: the cache key is only the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is the signature check, which only works if the credentials are in `signature_headers`:
-  - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` instead of the first user's response.
-  - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException`. You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
+  - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
+  - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
   - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. An empty list or `validate_signature=False` gives no isolation at all.
   - Complete isolation, independent of the signature, needs the cache key to be scoped per user or tenant, which is planned as a separate feature.
-- **Upgrading from 0.2.x**: cache entries written by older versions are still replayed when `validate_signature=False`; with signature validation they no longer match and raise `ConflictRequestException` until they expire (`key_ttl`).
+- **Upgrading from 0.2.x**: cache entries written by older versions are still replayed when `validate_signature=False`; with signature validation they no longer match and raise `ConflictRequestException` (422) until they expire (`key_ttl`).
 
 ---
 
