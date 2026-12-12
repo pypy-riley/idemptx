@@ -1,0 +1,209 @@
+# Changelog
+
+All notable changes to idemptx are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
+[PEP 440](https://peps.python.org/pep-0440/).
+
+For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/idemptx/tags) and the
+[release history on PyPI](https://pypi.org/project/idemptx/#history).
+
+## [Unreleased]
+
+## [0.3.0rc1] - 2026-12-12
+
+First release candidate of 0.3.0. It changes how responses are cached and how the lock works, and it does not read
+the data that 0.2.x stored: read [Upgrading from 0.2.x](#upgrading-from-02x) before you deploy it. pip installs a
+release candidate only when asked to: `pip install --pre idemptx` or `pip install idemptx==0.3.0rc1`.
+
+### Upgrading from 0.2.x
+
+Go through the three lists below in order: what may need a change in your code, what behaves differently without
+one, and how to switch a running deployment.
+
+#### 1. Changes your code may need
+
+- **Custom storage backends.** A subclass of `StorageBackend` or `AsyncStorageBackend` must implement the new
+  interface; `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend` already do. `src/idemptx/backend/base.py` is
+  the reference. idemptx passes `ttl` and `token` as keyword arguments.
+  - Locks have owners. `acquire_lock(key, ttl, token)` stores the caller's token with the lock and returns whether
+    `token` holds it. `release_lock(key, token)` deletes the lock only while `token` holds it (an atomic
+    compare-and-delete) and returns whether it did.
+  - When `token` already holds the lock, `acquire_lock` must return `True` and leave the lock's expiry unchanged: a
+    client that retried the command after its reply was lost then finds the lock that its first attempt took.
+    Returning `False` there makes the request answer `409` for its own lock.
+  - idemptx makes a new token each time a request claims a key (one per lease), so the same token always means the
+    same request.
+  - New abstract method `refresh_lock(key, ttl, token)`: reset the lock's expiry to `ttl` seconds from now, only
+    while `token` holds it, and return whether it did.
+  - New abstract method `commit_result(key, value, ttl, token)`, which idemptx now uses to store responses, in one
+    atomic step: store `value` and release the lock if `token` holds it, or store `value` if nobody holds the lock
+    and no response is stored for `key`; otherwise change nothing. Return whether `value` was stored.
+  - `set` is still part of the interface, but idemptx no longer calls it.
+  - Locks and cached responses must live in separate namespaces: `get(key)` never returns a lock.
+  - TTLs are in seconds and may be fractions (`float`, where 0.2.x annotated them `int`).
+  - The stored `value` has a new format (a JSON-serializable dict holding the response's bytes, base64-encoded, and
+    its raw headers): store it and return it as it is.
+  - The methods of a sync backend now run in worker threads, up to 40 at a time per event loop, instead of on the
+    event loop: they must be thread-safe.
+- **redis-py 4.5.5 or newer** (`>=4.5.5,<9`; 0.2.x allowed `>=4.2,<6`). idemptx cancels Redis commands in flight in
+  normal operation, e.g. a lock refresh that is still waiting for its reply when the request ends. With redis-py
+  4.2.0–4.4.3 and 4.5.0–4.5.3, cancelling an async command can let a later command on the same connection read its
+  reply, so that a request gets another request's cached response
+  ([CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h),
+  [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)); 4.4.4 and 4.5.4 can leave the connection
+  unusable on the `WATCH`/`MULTI` fallback that idemptx uses when the server does not support Lua scripting.
+  redis-py 6, 7 and 8 are now supported: their defaults for retries, timeouts, connections and protocol differ, see
+  [Redis Compatibility](README.md#-redis-compatibility).
+- **FastAPI 0.110.1 or newer** (0.2.x accepted any version) and **Python 3.10 or newer** (0.2.x declared 3.9, but
+  could not be imported on it). `pydantic` is no longer a direct dependency: it comes with FastAPI, and Pydantic 2 is
+  what CI tests. `anyio` (`>=3.4.0,<5`) is a new direct dependency; FastAPI already installs it.
+- **Invalid options raise when the decorator is applied**: `ValueError` if `key_ttl` or `lock_ttl` is not a finite
+  number > 0, `wait_timeout` is not a finite number >= 0, or `on_cache_error` is not `'hold_lock'` or
+  `'release_lock'`; `TypeError` if `signature_headers` is a string. 0.2.x accepted e.g. `key_ttl=0`.
+- **`hash_request`** (in `idemptx.decorator`, not part of the public API) takes the signature headers as a third
+  argument and returns different hashes.
+
+#### 2. Behavior that changes without a code change
+
+- **Request signature.** It now covers the method, the path, the query parameters sorted by name, the raw body bytes
+  and only the headers in `signature_headers` (default `('authorization', 'cookie')`). 0.2.x hashed the full URL,
+  host included, and every header, so a retry with another `User-Agent` or tracing header conflicted. A retry whose
+  `Authorization` or `Cookie` header changed still conflicts: see *Isolation between users* in the README before
+  narrowing `signature_headers`. A body that is not UTF-8 no longer raises.
+- **422 for a reused key with a different request.** The new `install_exception_handlers(app)` answers
+  `ConflictRequestException` with `422`, `RequestInProgressException` with `409` and `Retry-After: 1`, and
+  `MissingKeyException` with `400`. 0.2.x had no handler (these errors were `500`s unless you added one), and this
+  project's own tests mapped a conflict to `409`. To keep `409`, register your own handler for
+  `ConflictRequestException`. Without `install_exception_handlers`, the exceptions stay unhandled, as before.
+- **5xx responses are not cached** by default (`cache_status_codes=range(100, 500)`), so a retry after a server error
+  runs the endpoint again. 0.2.x cached a `JSONResponse` whatever its status; `cache_status_codes=range(100, 600)`
+  caches 5xx again.
+- **`lock_ttl` and `key_ttl` are separate.** 0.2.x held the lock for `key_ttl` (300 s by default). The lock now lives
+  for `lock_ttl` (30 s by default) and is refreshed every `lock_ttl / 3` seconds while the endpoint runs, so the
+  endpoint can run longer; `key_ttl` only sets how long a response stays cached. A crashed process blocks its key for
+  at most `lock_ttl`, after which a retry runs the endpoint again.
+- **A cache write that raises holds the lock** (`on_cache_error`, default `'hold_lock'`). When the endpoint returned a
+  response to cache and storing it raises, or the request is cancelled before it is stored, the request tries to keep
+  its lock until `lock_ttl` expires, so retries in that window get `409` instead of running the endpoint again. 0.2.x
+  logged the error and released the lock, so a retry ran the endpoint again: `on_cache_error='release_lock'` does
+  that. The error is now logged with its traceback, as unconfirmed, since the write may have gone through.
+- **Every response is cached and replayed exactly.** Endpoints that return a dict, a list or a Pydantic model, or
+  that use `response_model`, work (0.2.x failed with a `500`, its own Quick Start included); the value is rendered
+  the way FastAPI does it. Any `Response` other than `StreamingResponse` and `FileResponse` is cached (0.2.x cached
+  only `JSONResponse`). A replay has the original body bytes, status code and headers, several `Set-Cookie` headers
+  included. Streaming and file responses are passed through without caching, with a warning logged once per
+  endpoint.
+- **Plain `def` endpoints** run in the threadpool, as in FastAPI (0.2.x failed with a `500`).
+- **`wait_timeout`.** 0.2.x slept in steps of 0.1 s up to `wait_timeout`, returned the cached response if one
+  appeared and otherwise raised `RequestInProgressException`; it never ran the endpoint. Now a waiting request checks
+  every 0.1 s and replays the response as soon as it is stored; if the other request releases the key without storing
+  one (it failed, or its response is not cached), the waiting request takes the key over and runs the endpoint. The
+  deadline is measured on a monotonic clock and includes the time spent in backend calls. `0`, the default, still
+  answers `409` at once.
+- **The HTTP method is part of the key**: the same `Idempotency-Key` on the same path with another method is a
+  separate entry. 0.2.x shared one: it answered with a signature conflict, or, with `validate_signature=False`,
+  replayed the other method's response.
+- **`X-Idempotency-Signature`** is not added to new responses with `validate_signature=False`.
+- **`InMemoryBackend`** measures TTLs on a monotonic clock and drops expired entries; 0.2.x kept them forever.
+
+#### 3. Deploying
+
+- **New key format.** 0.3.0 stores cached responses and locks under `<prefix>cache:{<hash>}` and
+  `<prefix>lock:{<hash>}` (the braces are part of the key), where the hash covers the method, the path and the
+  `Idempotency-Key`. It does not read anything 0.2.x stored (with the default prefix,
+  `idempotency:idempotency:<path>:<key>`, and the same with `:lock` appended for locks); those entries expire after
+  their `key_ttl`.
+- **No rolling deploy.** 0.2.x and 0.3.0 do not see each other's locks or responses: while both serve requests, the
+  same key can run the endpoint once on each.
+- **Requests that 0.2.x handled run again.** After the switch, a retry of a request that 0.2.x handled within its
+  `key_ttl` runs the endpoint again on 0.3.0, and a request still running on 0.2.x does not block a retry on 0.3.0.
+- **Switch all instances at once**, at a time of low traffic. For endpoints that must not run twice, either stop
+  serving them on 0.2.x and start them on 0.3.0 only when `key_ttl` (300 s by default) has passed since the last
+  request 0.2.x handled, or accept that a retry during the switch runs them again.
+- **Redis permissions.** Lock operations now run as Lua scripts. A Redis user without scripting permissions needs at
+  least `+evalsha +script|load` (0.2.x only used `GET`, `SET` and `DEL`).
+
+### Breaking changes
+
+- Custom backends must implement the owned-lock interface: `token` arguments, `refresh_lock` and `commit_result`
+  (#9).
+- Cached responses and locks use a new key format; 0.2.x data is not read, and old and new versions must not serve
+  the same requests at the same time (#9).
+- Requires Python 3.10+, FastAPI 0.110.1+ and redis-py `>=4.5.5,<9` (#6, #10).
+- With `install_exception_handlers`, a reused key with a different request is a `422` (#6).
+- The request signature covers fewer headers, 5xx responses are not cached by default, and the cache record format
+  changed (#7).
+- The lock lives `lock_ttl` instead of `key_ttl`, a failed cache write holds the lock by default, and `wait_timeout`
+  can take over a released key (#9).
+
+### Added
+
+- `install_exception_handlers(app)` and `idempotency_exception_handler`, which answer idempotency errors with the
+  status codes of the IETF draft *The Idempotency-Key HTTP Header Field*. Every exception carries `status_code`,
+  `detail` and `headers`; `RequestInProgressException` sends `Retry-After` (`default_retry_after`, 1 s) (#6).
+- `signature_headers` and `cache_status_codes` options (#7).
+- `lock_ttl` and `on_cache_error` options; locks are refreshed while the endpoint runs (#9).
+- `refresh_lock` and `commit_result` in the backend interface (#9).
+- `sweep_interval` option of `InMemoryBackend` (default 60 s) (#9).
+- Support for redis-py 6, 7 and 8 (#10).
+- The endpoint's `Request` parameter can have any name (#7).
+- `py.typed` marker and trove classifiers (#6).
+- README sections on error responses (#6), the lock and storage failures (#9), Redis compatibility (#10) and the
+  lock's known limitations; `CONTRIBUTING.md` (#6) and `AGENTS.md` (#8) for contributors, and this changelog.
+
+### Changed
+
+- The request signature covers the method, the path, the sorted query parameters, the raw body and the headers in
+  `signature_headers`, instead of the full URL and every header (#7).
+- 5xx responses are not cached by default (#7).
+- Responses are rendered as FastAPI would (`response_model`, `response_class`, `status_code`, and the status code,
+  headers and cookies set on FastAPI's temporary `Response`) and cached as exact bytes in a versioned record (#7).
+- `StreamingResponse` and `FileResponse` are passed through without caching, with a warning (#7).
+- `X-Idempotency-Signature` is not added with `validate_signature=False` (#7).
+- Keys include the HTTP method and are hashed; locks and cached responses are stored under separate keys (#9).
+- Locks are owned by the request that took them, live `lock_ttl` and are refreshed every `lock_ttl / 3` seconds (#9).
+- `wait_timeout` replays as soon as a response is stored and takes over a key released without one (#9).
+- Calls to sync backends run in worker threads, at most 40 at a time per event loop (#9).
+- Options are validated when the decorator is applied (#9).
+- `InMemoryBackend` uses a monotonic clock and sweeps expired entries (#9).
+- Dependencies: Python `>=3.10`, FastAPI `>=0.110.1`, redis-py `>=4.5.5,<9`, `anyio` `>=3.4.0,<5`; `pydantic` is no
+  longer a direct dependency (#6, #10).
+- Releases are built and published to PyPI by GitHub Actions with Trusted Publishing (#6).
+
+### Fixed
+
+- Installing from the sdist or from git produced `idemptx` version 0.0.0 without any dependencies, because no
+  build backend was declared (#6).
+- Endpoints that returned anything but a `Response`, such as a dict, failed with a `500` (#7).
+- Plain `def` endpoints failed with a `500` (#7).
+- A request body that was not UTF-8 raised `UnicodeDecodeError` (#7).
+- A replay kept only one of several `Set-Cookie` headers, and could send a wrong `Content-Length` for
+  `JSONResponse` subclasses (#7).
+- The endpoint could run twice for one key (#9):
+  - a request that took the lock just after another one stored its response did not check the cache again;
+  - a request whose lock had expired deleted the lock of the request that took the key over, or overwrote its
+    response;
+  - a cache write that failed, or a request cancelled after the endpoint returned, released the lock, so a retry ran
+    the endpoint again (the lock is now held by default, see `on_cache_error`).
+- A request whose Redis client retried the lock command after its reply was lost found the lock taken, by itself,
+  and raised `RequestInProgressException` (#9).
+- Sync backends ran their calls on the event loop, so a slow Redis call stalled every request on that loop (#9).
+- `InMemoryBackend` never dropped expired entries, and wall-clock changes moved its TTLs (#9).
+
+### Security
+
+- redis-py versions affected by CVE-2023-28858 and CVE-2023-28859, which could make a request receive another
+  request's cached response, are no longer allowed (#10).
+
+### Known limitations
+
+The lock is a lease with a finite lifetime: it keeps a second request from running the endpoint while it is held,
+but it does not make the endpoint's side effects happen exactly once. If the lock is lost while the endpoint runs
+(Redis restarts without persistence, fails over or evicts it, is unreachable for longer than the lock has left to
+live, or the process stalls longer than it can refresh the lock), a retry runs the endpoint again. Where a side effect
+must never happen twice, deduplicate it in the system that stores it as well. When a reply from Redis is lost, the
+outcome of a cache write or a release is unknown. See
+[Known limitations of the lock](README.md#known-limitations-of-the-lock) in the README for the full list.
+
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc1...HEAD
+[0.3.0rc1]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0rc1

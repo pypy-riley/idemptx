@@ -296,7 +296,7 @@ before `validate_signature` was turned off.
   - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
   - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. An empty list or `validate_signature=False` gives no isolation at all.
   - Complete isolation, independent of the signature, needs the cache key to be scoped per user or tenant, which is planned as a separate feature.
-- **Upgrading from 0.2.x**: cached responses and locks are stored under a new key format, so this version never reads what 0.2.x wrote (old entries are left to expire after their `key_ttl`). After the switch, a retry of a request that 0.2.x already handled runs the handler again, and a request still running on 0.2.x does not stop a retry on the new version. Old and new versions must not serve the same requests at the same time; see the release notes for the full upgrade steps.
+- **Upgrading from 0.2.x**: 0.3.0 does not read the responses and locks that 0.2.x stored, so the two must not serve the same requests at the same time. Follow the [upgrade steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
 
 ### Known limitations of the lock
 
