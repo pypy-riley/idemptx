@@ -38,7 +38,7 @@ from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
-from idemptx.responses import load_response
+from idemptx.responses import dump_response, load_response
 
 # Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
 STEP_TIMEOUT = 5
@@ -470,12 +470,45 @@ async def test_request_gives_up_when_every_claimed_lease_is_lost_before_starting
     hooked = HookedBackend(LeaseLosingBackend())
     handler = Handler()
 
-    async with client_for(build_app(hooked, handler)) as client:
+    # A wait_timeout that does not run out during the test, so every claim is allowed and only the cap stops it.
+    async with client_for(build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)) as client:
         resp = await send(client, 'flapping')
 
     assert is_in_progress(resp)
     assert handler.calls == 0
     assert hooked.counts['acquire_lock'] == decorator_module._MAX_CLAIM_ATTEMPTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('wait_timeout', 'claims_again'), [(0.1, False), (60, True)])
+async def test_key_is_claimed_again_only_before_the_wait_deadline(monkeypatch, wait_timeout, claims_again):
+    clock = FakeClock(start=0.0)
+    run_decorator_on_clock(monkeypatch, clock)
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+    claim_times = []
+
+    async def note_claim(info):
+        claim_times.append(clock())
+
+    async def slow_first_confirm(info):
+        if info.index == 1:
+            clock.advance(31)  # the check before the handler runs after the lock expired: the lease is lost
+
+    hooked.before['acquire_lock'] = note_claim
+    hooked.before['refresh_lock'] = slow_first_confirm
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler, wait_timeout=wait_timeout, lock_ttl=30)) as client:
+        resp = await send(client, 'reclaim')
+
+    if claims_again:  # t=31 is still within wait_timeout=60
+        assert claim_times == [0, 31]
+        assert status(resp) == 'new'
+        assert handler.calls == 1
+    else:  # wait_timeout=0.1 ended long before t=31: the request no longer takes the lock
+        assert claim_times == [0]
+        assert is_in_progress(resp)
+        assert handler.calls == 0
 
 
 # --------------------------------------------------------------------------- 2. lock ownership, lock_ttl, heartbeat
@@ -1597,6 +1630,26 @@ async def test_zero_wait_timeout_still_tries_the_lock_once():
 
     assert result is None
     assert hooked.counts['acquire_lock'] == 1
+
+
+@pytest.mark.asyncio
+async def test_claiming_again_after_the_deadline_replays_but_never_takes_the_lock():
+    clock = FakeClock(start=0.0)
+    hooked = HookedBackend(ClockedMemoryBackend(clock))
+
+    with pytest.raises(RequestInProgressException):  # nobody holds the key, but the wait is over
+        await decorator_module._replay_or_acquire_lock(
+            hooked, 'k', 'me', 30, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
+        )
+    assert hooked.counts['acquire_lock'] == 0
+
+    hooked.inner.set('k', dump_response(JSONResponse({'call': 1}), None), ttl=60)
+    replay = await decorator_module._replay_or_acquire_lock(
+        hooked, 'k', 'me', 30, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
+    )
+    assert status(replay) == 'hit'
+    assert json.loads(replay.body) == {'call': 1}
+    assert hooked.counts['acquire_lock'] == 0
 
 
 # --------------------------------------------------------------------------- 6. release failures

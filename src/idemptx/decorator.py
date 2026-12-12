@@ -288,6 +288,7 @@ async def _replay_or_acquire_lock(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = asyncio.sleep,
     on_acquired: Callable[[float], None] | None = None,
+    reclaim: bool = False,
 ) -> Response | None:
     """
     Returns the cached response for cache_key, or acquires its lock with `lock_token`.
@@ -304,6 +305,10 @@ async def _replay_or_acquire_lock(
     passed, the round can still replay a cached response but never claims the lock. An acquire sent
     before the deadline is honoured even if its reply arrives after it, since the lock is then ours.
 
+    `reclaim=True` is for a request that already claimed the key once and lost its lease before its endpoint
+    started: its first round gets no exemption from the deadline either, so a request never takes the lock
+    after its wait deadline, however often it has to claim the key again.
+
     Returns:
         The cached response if one exists (or appears while waiting), else None once the lock is held.
 
@@ -312,7 +317,7 @@ async def _replay_or_acquire_lock(
         ConflictRequestException: if a cached response exists for a different request signature.
     """
     deadline = clock() + timeout
-    first_round = True
+    first_round = not reclaim
     while True:
         cached_response = await _get_cached_response(storage_backend, cache_key, req_signature, validate=validate)
         if cached_response:
@@ -500,7 +505,9 @@ async def _run_under_lease(
         # The lock may have expired while we were acquiring it or checking the cache, and another request
         # may have taken it over: only start the endpoint while the lease is confirmed.
         if not await lease.confirm():
-            logger.warning('Idempotency lock %s expired before the handler started; claiming the key again.', cache_key)
+            logger.warning(
+                'Idempotency lock %s expired before the handler started; the handler did not run.', cache_key
+            )
             return None
 
         try:
@@ -633,8 +640,9 @@ def idempotent(  # noqa: C901
                 response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
                 return response, cancelled
 
+            # One deadline for the whole request, however often it has to claim the key again.
             deadline = time.monotonic() + wait_timeout
-            for _ in range(_MAX_CLAIM_ATTEMPTS):
+            for attempt in range(_MAX_CLAIM_ATTEMPTS):
                 lease = _Lease(storage_backend, cache_key, lock_ttl)
                 cached_response = await _replay_or_acquire_lock(
                     storage_backend,
@@ -645,6 +653,7 @@ def idempotent(  # noqa: C901
                     validate=validate_signature,
                     timeout=max(0.0, deadline - time.monotonic()),
                     on_acquired=lease.renewed,
+                    reclaim=attempt > 0,
                 )
                 if cached_response:
                     return cached_response

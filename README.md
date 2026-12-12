@@ -136,8 +136,9 @@ The example lists every option in the order of `idempotent()`'s parameters.
 - The lock belongs to the request that took it: a request whose lock expired cannot release or refresh the lock of
   the request that took over the key, and never overwrites the response that request stores.
 - If the lock turns out to have expired before the endpoint started, the endpoint does not run: the request replays
-  a stored response or claims the key again, and otherwise answers with `RequestInProgressException` (409). This is
-  checked again when a plain `def` endpoint gets its worker thread, since it may have waited for one.
+  a stored response or, until its `wait_timeout` has passed, claims the key again, and otherwise answers with
+  `RequestInProgressException` (409). This is checked again when a plain `def` endpoint gets its worker thread,
+  since it may have waited for one.
 - If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error`
   applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
   released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
