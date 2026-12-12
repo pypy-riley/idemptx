@@ -4,11 +4,13 @@ Guidance for AI coding agents working in this repository. Human contributors: se
 
 ## Project
 
-idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per `Idempotency-Key` and route
-path, stores the response in a pluggable storage backend (Redis or in-memory), and replays it for retries with the
-same key.
+idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per HTTP method, route path and
+`Idempotency-Key`, stores the response in a pluggable storage backend (Redis or in-memory), and replays it for retries
+with the same key.
 
 - `src/idemptx/decorator.py`: the `@idempotent` decorator (key and request signature, lock, cache, waiting).
+- `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
+  as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
   (`StorageBackend`, `RedisBackend`, `InMemoryBackend`) and async (`AsyncStorageBackend`, `AsyncRedisBackend`).
   Keep them symmetric: a change to an interface or behavior on one side needs the matching change on the other.
@@ -39,7 +41,7 @@ make build      # poetry build
 Tests use `InMemoryBackend` and fakeredis by default. Set `IDEMPTX_TEST_REDIS_URL` to also run every backend test
 against a real Redis server, as CI does (`.github/workflows/ci.yml`); each test uses its own key prefix and deletes
 its keys afterwards. Point it only at a Redis meant for testing, never a shared one: some tests change the whole
-server (`SCRIPT FLUSH`, a temporary ACL user), which no key prefix keeps from other users (see CONTRIBUTING.md).
+server (`SCRIPT FLUSH`, temporary ACL users), which no key prefix keeps from other users (see CONTRIBUTING.md).
 `IDEMPTX_REQUIRE_REAL_REDIS=1`, which CI also sets, makes the run fail at the start when that server does not
 answer, instead of testing less:
 
@@ -90,6 +92,10 @@ Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-reque
 - Pull request titles: Conventional Commits as well. Pull requests are squash-merged; when merging, make sure the
   squash commit title is the pull request title, because for a single-commit pull request GitHub may fill in that
   commit's title instead.
+- Changelog: a pull request with a user-visible change (behavior, public API, options, dependencies, supported
+  versions) adds an entry under `## [Unreleased]` in `CHANGELOG.md` in the same pull request. A breaking change also
+  goes under "Breaking changes", with the steps users must take. Changes that only concern contributors (CI, tests,
+  AGENTS.md, CONTRIBUTING.md) need not have an entry.
 
 ## Don'ts
 

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "idemptx"
-version = "0.2.2"
+version = "0.3.0rc1"
 description = "Idempotency decorator for FastAPI"
 authors = ["pypy-riley <pypy.riley@gmail.com>"]
 license = "MIT"
@@ -18,6 +18,10 @@ classifiers = [
 
 packages = [
   { include = "idemptx", from = "src" }
+]
+# The upgrade notes travel with the source distribution; the wheel holds only the package.
+include = [
+  { path = "CHANGELOG.md", format = "sdist" }
 ]
 
 [tool.poetry.dependencies]

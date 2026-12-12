@@ -537,7 +537,7 @@ async def _run_under_lease(
                 if not lease.valid:
                     logger.warning(
                         'Idempotency lock %s was lost while the handler ran; its response is stored only if no '
-                        'other request has claimed the key since.',
+                        'other request holds the lock and no response is stored for the key.',
                         cache_key,
                     )
                 stored = await _call_backend(
@@ -553,10 +553,15 @@ async def _run_under_lease(
                         cache_key,
                     )
         except Exception:
+            # The write may have gone through although it raised (e.g. the connection broke before the reply
+            # arrived), so this is logged as unconfirmed, and the lock is settled only if it is still ours.
             logger.exception(
-                'Failed to cache idempotent response for %s; %s.',
+                'Could not confirm storing the response for %s: the backend raised, so it may or may not be '
+                'stored; %s.',
                 cache_key,
-                'holding the lock until lock_ttl expires' if lock_action == 'hold' else 'releasing the lock',
+                'attempting to hold the lock until lock_ttl expires, if this request still holds it'
+                if lock_action == 'hold'
+                else 'attempting to release the lock, if this request still holds it',
             )
 
         response.headers['X-Idempotency-Status'] = 'new'
