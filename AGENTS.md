@@ -87,7 +87,10 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it, and the request may never reach
   one. A wait with a time limit waits for a task of its own with `asyncio.wait(..., timeout=...)`, not
   `asyncio.wait_for`, which waits for the cancelled work to finish: `ignoring_cancellation` in `tests/test_locking.py`
-  makes a backend call that does not give in to being cancelled.
+  makes a backend call that does not give in to being cancelled. A task that nothing waits for any more stays
+  referenced until it ends (`_keep_until_done`). Call backends through `_call_backend`: a sync call keeps its worker
+  thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
+  that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 ## Code style

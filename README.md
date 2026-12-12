@@ -257,15 +257,19 @@ the outcome of such a call as unknown, not as failed:
   away with `'release_lock'`, which tries to release the lock instead, a retry with the same key runs the endpoint
   again. Holding or releasing only acts on a lock that this request still holds.
 - A response that is not cached anyway (its status is not in `cache_status_codes`, or it is a streaming or file
-  response) is never written to the backend, and the lock is released normally.
+  response) is never written to the backend, and the lock is released normally. The same goes for a return value that
+  cannot be serialized (e.g. it fails `response_model` validation), whose error propagates as the endpoint's would.
 - If refreshing the lock fails, the error is logged and the refresh is retried. If releasing the lock fails, the
   error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
-- A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). If it was
-  cancelled while its endpoint ran, it first waits at most 5 seconds for storing the endpoint's response, so at most
-  10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the request
-  stops waiting, even if the backend does not give in to being cancelled, and goes on as if storing or settling had
-  failed; a lock that is still held expires after `lock_ttl`. Giving up does not take back a write already sent: it
-  may still complete later, but never overwrites a response that another request stored.
+- A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). If it was cancelled
+  while its endpoint ran, it first waits at most 5 seconds for serializing and storing the endpoint's response, so at
+  most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the
+  request stops waiting, even if the backend does not give in to being cancelled, and goes on as if storing or settling
+  had failed; a lock that is still held expires after `lock_ttl`. Giving up does not take back a write already sent: it
+  may still complete later, but never overwrites a response that another request stored. A call of a sync backend such
+  as `RedisBackend` that has not started by then never does, and one that has keeps its worker thread until it returns:
+  it still counts toward the 40 threads per event loop, so while that many are stuck, other backend calls, lock
+  refreshes included, wait for a thread.
 
 ### Logging
 
