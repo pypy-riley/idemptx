@@ -9,6 +9,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
 ### Fixed
 
 - The response of a plain `def` endpoint was not stored when an anyio cancel scope cancelled its request while the
@@ -57,6 +59,13 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   could take a thread just handed to another, so that more than 40 ran at once. Sync backend calls now get their
   threads first come, first served, with every supported anyio version, and one whose request is cancelled as it is
   handed a thread passes the thread on instead of starting (#20).
+
+### Upgrading from 0.3.0
+
+No change to your code or configuration is needed: the public API, the options and their defaults, the backend
+interface and the dependencies are those of 0.3.0. 0.3.1 uses the same keys, cache records and lock scripts, so it
+reads what 0.3.0 stored, and instances that run 0.3.0 and 0.3.1 can serve the same requests at the same time, as
+during a rolling deploy.
 
 ## [0.3.0] - 2026-12-12
 
@@ -420,5 +429,6 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0
