@@ -15,6 +15,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   README recommends for payments. Its demo client shows a retry replayed without a second charge, `422` for a key
   reused with a different body, `409` with `Retry-After` for a retry while the payment runs, and `400` without a key.
   The README links to it under *Examples*.
+- README: *Status codes* under Limitations now says that a retry after a response that was not cached (a `5xx` by
+  default) or after the endpoint raised runs it again, and so repeats what the first attempt did before it failed,
+  such as a charge whose confirmation was lost; and that the `Idempotency-Key` should be passed on to the service that
+  makes such a change, or the change deduplicated where it is recorded.
 
 ### Security
 
