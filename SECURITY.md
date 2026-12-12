@@ -4,11 +4,11 @@
 
 Security fixes are released as a new version of the newest release line only:
 
-| Version                                   | Gets security fixes                                  |
-|-------------------------------------------|------------------------------------------------------|
-| 0.3.x                                     | Yes, in a new 0.3.x release, once 0.3.0 is released  |
-| Pre-releases of 0.3.0 (`0.3.0rc1`, ...)   | Yes, in a new pre-release, until 0.3.0 is released   |
-| 0.2.x and earlier                         | No                                                   |
+| Version                                        | Gets security fixes                  |
+|------------------------------------------------|--------------------------------------|
+| 0.3.x                                          | Yes, in a new 0.3.x release          |
+| Release candidates of 0.3.0 (`0.3.0rc1`, ...)  | No: upgrade to the newest 0.3.x      |
+| 0.2.x and earlier                              | No                                   |
 
 To get a fix, upgrade to the newest release. 0.2.x is no longer maintained: to move to 0.3, follow
 [Upgrading from 0.2.x](CHANGELOG.md#upgrading-from-02x) in the changelog.
@@ -61,7 +61,7 @@ example:
   `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the Redis keys it writes, where
   idemptx only puts hashes of them.
 - **A dependency range allows a vulnerable version**: the requirements of idemptx allow a version of a dependency with
-  a known vulnerability that affects idemptx, as redis-py's CVE-2023-28858 and CVE-2023-28859 did before 0.3.0rc1.
+  a known vulnerability that affects idemptx, as redis-py's CVE-2023-28858 and CVE-2023-28859 did in 0.2.x.
 
 Not vulnerabilities, so please open a normal issue if you think something should change:
 

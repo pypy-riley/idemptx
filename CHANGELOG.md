@@ -9,110 +9,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
-### Added
+## [0.3.0] - 2026-12-12
 
-- [`examples/payments`](examples/payments), a payment API to run with Redis in Docker Compose, with the settings the
-  README recommends for payments. Its demo client shows a retry replayed without a second charge, `422` for a key
-  reused with a different body, `409` with `Retry-After` for a retry while the payment runs, and `400` without a key.
-  The README links to it under *Examples* (#18).
-- README: *Status codes* under Limitations now says that a retry after a response that was not cached (a `5xx` by
-  default) or after the endpoint raised runs it again, and so repeats what the first attempt did before it failed,
-  such as a charge whose confirmation was lost; and that the `Idempotency-Key` should be passed on to the service that
-  makes such a change, or the change deduplicated where it is recorded (#18).
-
-### Security
-
-- A security policy, [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md): report a
-  vulnerability privately, through GitHub's private vulnerability reporting, not in a public issue. Security fixes
-  are released for the newest 0.3 release line only, and until 0.3.0 is released, as a new pre-release of 0.3.0.
-  0.2.x is no longer maintained and gets no security fixes: to receive them, upgrade (see
-  [Upgrading from 0.2.x](#upgrading-from-02x)) (#17).
-
-## [0.3.0rc2] - 2026-12-12
-
-Second release candidate of 0.3.0. Coming from 0.3.0rc1, two changes can affect you: `key_ttl` defaults to 3600
-seconds instead of 300 (see *Breaking changes*), and more precise type annotations can make a type checker report new
-errors in your code (see *Changed*). Coming from 0.2.x, read [Upgrading from 0.2.x](#upgrading-from-02x) under
-0.3.0rc1 together with this section: the additions below complete those notes, and the changes listed here apply on
-top of them, such as a default `key_ttl` of 3600 seconds instead of 0.2.x's 300.
-
-### Upgrading from 0.2.x: additions to the notes of 0.3.0rc1
-
-These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the notes of 0.3.0 will include them.
-
-- **Code that calls a backend itself** (under *1. Changes your code may need*): code that reads an entry with
-  0.2.x's keys, e.g. `backend.get('idempotency:/orders:<key>')`, does not fail on 0.3.0: it gets `None`, because
-  0.3.0 stores its entries under other keys. 0.3.0 has no public API to look up or delete the entry of a given
-  `Idempotency-Key`. If you need one, please [open an issue](https://github.com/pypy-riley/idemptx/issues) (#15).
-- **Redis permissions** (under *3. Deploying*): without `EVALSHA`, or without `SCRIPT LOAD` while the server has not
-  loaded the scripts, a request that took the lock cannot release it either. After that request fails with a `500`,
-  retries with the same key get `409` until `lock_ttl` expires (30 s by default), and then `500` again. Without
-  `DEL`, responses are stored and replayed, but storing each one logs an error and leaves its lock in place until
-  `lock_ttl` expires (#15).
-
-### Breaking changes
-
-- `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as
-  much memory for cached responses as they take now (see [Choosing `key_ttl`](README.md#choosing-key_ttl)), or pass
-  `key_ttl=300` to keep the old default (#15).
-
-### Added
-
-- `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
-  imported without its metadata, e.g. from a source tree). It is not in `__all__`, so `from idemptx import *` does
-  not import it (#14).
-- CI tests Python 3.14 and 3.15, which the package's classifiers already listed, with the lowest and the newest
-  supported redis-py and FastAPI (#12).
-- The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
-  (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
-  top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
-  for the current `README.md` (#13).
-- README sections *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that cached
-  responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses needs
-  `maxmemory-policy noeviction` and what idemptx does when that Redis is full (#15).
-- README: without retries on the Redis client, the first command on a pooled connection after Redis restarts or fails
-  over can fail, and that request gets a `500` (the endpoint does not run). *Retries and timeouts* under Redis
-  Compatibility now shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5
-  to 8.2 (#15).
-- README: a handler for `IdempotencyException` itself must be registered after `install_exception_handlers(app)`;
-  the decorated function is always a coroutine function, a plain `def` endpoint included; and *Logging*, on
-  configuring logging so that idemptx's warnings and errors show their time, level and logger (#15).
-
-### Changed
-
-- More precise type annotations. Nothing changes at runtime, but a type checker may report errors in your code that
-  it did not report with 0.3.0rc1 (#14):
-  - `@idempotent(...)` gives the decorated function the type it has at runtime: a coroutine function with the
-    endpoint's parameters, for a plain `def` endpoint too, that returns a `Response`. With `required=False`, its
-    result is typed `Any`, since a request without an `Idempotency-Key` gets the endpoint's own return value. Until
-    now the decorated function kept the endpoint's type. Code that calls it directly, e.g. in a test, and uses the
-    result as the endpoint's return value, or calls a decorated plain `def` endpoint without `await`, now gets an
-    error: at runtime it gets a `Response`, or a coroutine.
-  - The backend interface (`StorageBackend`, `AsyncStorageBackend`) and the bundled backends take and return the
-    cached record as `dict[str, Any]` instead of a bare `dict`.
-  - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
-    `logger` are annotated, so that `pyright --verifytypes idemptx` finds the public API fully typed (100%, from
-    59.6%).
-- **Behavior change:** `key_ttl` defaults to 3600 seconds (1 hour) instead of 300 (5 minutes), the default in
-  0.3.0rc1 and 0.2.x. Five minutes covered a client's automatic retries, but a request resent after a longer outage,
-  or submitted again by the user a few minutes later, ran the endpoint again. Responses now stay cached 12 times as
-  long, so Redis holds up to 12 times as many of them: within an hour of the upgrade, the memory they take grows to up
-  to 12 times what it was (it is about cached responses per second × memory per response × `key_ttl`). To keep the
-  old default, pass `key_ttl=300` (#15).
-
-### Fixed
-
-- Documentation: the README and the notes of 0.3.0rc1 referred to the backend interface as
-  `src/idemptx/backend/base.py`, a path that only the source tree has; they now name the module
-  `idemptx.backend.base` and link to its source. They also suggested `pip install --pre idemptx`, which lets pip
-  install pre-releases of the dependencies too (a beta of redis-py, for instance); the README now asks for the
-  release candidate by version (#15).
-
-## [0.3.0rc1] - 2026-12-12
-
-First release candidate of 0.3.0. It changes how responses are cached and how the lock works, and it does not read
-the data that 0.2.x stored: read [Upgrading from 0.2.x](#upgrading-from-02x) before you deploy it. pip installs a
-release candidate only when asked to: `pip install idemptx==0.3.0rc1`.
+0.3.0 changes how responses are cached and how the lock works, and it does not read the data that 0.2.x stored: read
+[Upgrading from 0.2.x](#upgrading-from-02x) before you deploy it. These notes cover every change since 0.2.2. If you
+tried a release candidate, [Changes since the release candidates](#changes-since-the-release-candidates) lists what
+changed since 0.3.0rc1 and 0.3.0rc2.
 
 ### Upgrading from 0.2.x
 
@@ -142,7 +44,7 @@ one, and how to switch a running deployment.
   - Locks and cached responses must live in separate namespaces: `get(key)` never returns a lock.
   - TTLs are in seconds and may be fractions (`float`, where 0.2.x annotated them `int`).
   - The stored `value` has a new format (a JSON-serializable dict holding the response's bytes, base64-encoded, and
-    its raw headers): store it and return it as it is.
+    its raw headers): store it and return it as it is. The interface types it as `dict[str, Any]`.
   - The methods of a sync backend now run in worker threads, up to 40 at a time per event loop, instead of on the
     event loop: they must be thread-safe.
 - **Exception constructors.** `IdempotencyException`, `MissingKeyException`, `IdempotencyConflictException` and
@@ -175,7 +77,15 @@ one, and how to switch a running deployment.
   `InMemoryBackend` require a `token`, and `release_lock` deletes the lock only for the token that holds it and
   returns a `bool`. The key that idemptx passes to a backend is no longer `idempotency:<path>:<key>` but a hash of the
   method, the path and the `Idempotency-Key`, and cached values have a new format, so code that read, stored or
-  released entries through a backend with 0.2.x's keys or values must change.
+  released entries through a backend with 0.2.x's keys or values must change. Code that reads an entry with 0.2.x's
+  keys, e.g. `backend.get('idempotency:/orders:<key>')`, does not fail on 0.3.0: it gets `None`, because 0.3.0 stores
+  its entries under other keys. 0.3.0 has no public API to look up or delete the entry of a given `Idempotency-Key`.
+  If you need one, please [open an issue](https://github.com/pypy-riley/idemptx/issues).
+- **Type checking.** 0.3.0 ships a `py.typed` marker, so mypy checks your code against idemptx's annotations instead
+  of treating idemptx as untyped, and type checkers may report errors that they did not report with 0.2.x.
+  `@idempotent(...)` gives the decorated function the type it has at runtime: a coroutine function with the
+  endpoint's parameters, for a plain `def` endpoint too, that returns a `Response`; with `required=False`, its result
+  is typed `Any`, since a request without an `Idempotency-Key` gets the endpoint's own return value.
 - **redis-py 4.5.5 or newer** (`>=4.5.5,<9`; 0.2.x allowed `>=4.2,<6`). idemptx cancels Redis commands in flight in
   normal operation, e.g. a lock refresh that is still waiting for its reply when the request ends. With redis-py
   4.2.0–4.4.3 and 4.5.0–4.5.3, cancelling an async command can let a later command on the same connection read its
@@ -196,11 +106,18 @@ one, and how to switch a running deployment.
 
 #### 2. Behavior that changes without a code change
 
+- **`key_ttl` defaults to 3600 seconds (1 hour)** instead of 300 (5 minutes). Five minutes covered a client's
+  automatic retries, but a request resent after a longer outage, or submitted again by the user a few minutes later,
+  ran the endpoint again. Responses now stay cached 12 times as long, so Redis holds up to 12 times as many of them:
+  within an hour of the upgrade, the memory they take grows to up to 12 times what it was (it is about cached
+  responses per second × memory per response × `key_ttl`, see [Choosing `key_ttl`](README.md#choosing-key_ttl)).
+  Make sure Redis has room for them before you upgrade, or pass `key_ttl=300` to keep the old default.
 - **Request signature.** It now covers the method, the path, the query parameters sorted by name, the raw body bytes
   and only the headers in `signature_headers` (default `('authorization', 'cookie')`). 0.2.x hashed the full URL,
   host included, and every header, so a retry with another `User-Agent` or tracing header conflicted. A retry whose
-  `Authorization` or `Cookie` header changed still conflicts: see *Isolation between users* in the README before
-  narrowing `signature_headers`. A body that is not UTF-8 no longer raises.
+  `Authorization` or `Cookie` header changed still conflicts, e.g. after the client renewed its access token: see
+  *Isolation between users* in the README before narrowing `signature_headers`. A body that is not UTF-8 no longer
+  raises.
 - **422 for a reused key with a different request.** The new `install_exception_handlers(app)` answers
   `ConflictRequestException` with `422`, `RequestInProgressException` with `409` and `Retry-After: 1`, and
   `MissingKeyException` with `400`. 0.2.x had no handler (these errors were `500`s unless you added one), and this
@@ -249,18 +166,29 @@ one, and how to switch a running deployment.
 - **Requests that 0.2.x handled run again.** After the switch, a retry of a request that 0.2.x handled within its
   `key_ttl` runs the endpoint again on 0.3.0, and a request still running on 0.2.x does not block a retry on 0.3.0.
 - **Switch all instances at once**, at a time of low traffic. For endpoints that must not run twice, either stop
-  serving them on 0.2.x and start them on 0.3.0 only when `key_ttl` (300 s by default) has passed since the last
-  request 0.2.x handled, or accept that a retry during the switch runs them again.
+  serving them on 0.2.x and start them on 0.3.0 only when 0.2.x's `key_ttl` (300 s by default) has passed since the
+  last request 0.2.x handled, or accept that a retry during the switch runs them again.
+- **Redis memory.** With the new default `key_ttl`, plan Redis's memory as described above, and use
+  `maxmemory-policy noeviction` on the Redis that idemptx uses: an evicted response or lock lets a retry run the
+  endpoint again. *Memory limit and eviction* under [Redis Compatibility](README.md#-redis-compatibility) explains
+  why, and what idemptx does when that Redis is full.
 - **Redis permissions.** 0.2.x only ran `GET`, `SET` and `DEL`. 0.3.0 also runs `PEXPIRE` and `EXISTS`, inside Lua
   scripts that it runs with `EVALSHA` and `SCRIPT LOAD`, and Redis checks the commands a script runs against the
   user's permissions too. A Redis user restricted by an ACL needs `+pexpire +exists +evalsha +script|load` in
   addition, for the same keys; with the default prefix, all it needs is
-  `~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load`. Without `PEXPIRE` or `EVALSHA`, a request
-  that is to run the endpoint fails with a `500` before the endpoint runs, and so it does without `SCRIPT LOAD`
-  whenever the server does not have the scripts loaded (e.g. after a restart); without `EXISTS`, a response is not
-  stored when the request's lock expired while the endpoint ran. *ACL permissions* under
-  [Redis Compatibility](README.md#-redis-compatibility) covers servers without Lua scripting and what redis-py needs
-  to connect.
+  `~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load`.
+  - Without `PEXPIRE` or `EVALSHA`, a request that is to run the endpoint fails with a `500` before the endpoint
+    runs, and so it does without `SCRIPT LOAD` whenever the server does not have the scripts loaded (e.g. after a
+    restart).
+  - Without `EVALSHA`, or without `SCRIPT LOAD` while the server has not loaded the scripts, such a request cannot
+    release the lock it took either: retries with the same key get `409` until `lock_ttl` expires (30 s by default),
+    and then `500` again.
+  - Without `DEL`, responses are stored and replayed, but storing each one logs an error and leaves its lock in place
+    until `lock_ttl` expires.
+  - Without `EXISTS`, a response is not stored when the request's lock expired while the endpoint ran.
+
+  *ACL permissions* under [Redis Compatibility](README.md#-redis-compatibility) covers servers without Lua scripting
+  and what redis-py needs to connect.
 
 ### Breaking changes
 
@@ -277,6 +205,9 @@ one, and how to switch a running deployment.
   changed (#7).
 - The lock lives `lock_ttl` instead of `key_ttl`, a failed cache write holds the lock by default, and `wait_timeout`
   can take over a released key (#9).
+- `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as
+  much memory for cached responses as they take now (see [Choosing `key_ttl`](README.md#choosing-key_ttl)), or pass
+  `key_ttl=300` to keep the old default (#15).
 
 ### Added
 
@@ -289,10 +220,39 @@ one, and how to switch a running deployment.
 - `sweep_interval` option of `InMemoryBackend` (default 60 s) (#9).
 - Support for redis-py 6, 7 and 8 (#10).
 - The endpoint's `Request` parameter can have any name (#7).
-- `py.typed` marker and trove classifiers (#6).
+- `idemptx.__version__`, the installed version, read from the package metadata (`'0+unknown'` if the package is
+  imported without its metadata, e.g. from a source tree). It is not in `__all__`, so `from idemptx import *` does
+  not import it (#14).
+- `py.typed` marker and trove classifiers (#6). The public API is fully annotated:
+  `pyright --verifytypes idemptx --ignoreexternal` finds it 100% typed (#14).
+- [`examples/payments`](examples/payments), a payment API to run with Redis in Docker Compose, with the settings the
+  README recommends for payments. Its demo client shows a retry replayed without a second charge, `422` for a key
+  reused with a different body, `409` with `Retry-After` for a retry while the payment runs, and `400` without a key.
+  The README links to it under *Examples* (#18).
 - README sections on error responses (#6), the lock and storage failures (#9), Redis compatibility (#10) and the
-  lock's known limitations; `CONTRIBUTING.md` (#6) and `AGENTS.md` (#8) for contributors; and this changelog, which
-  the sdist includes.
+  lock's known limitations; *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that
+  cached responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses
+  needs `maxmemory-policy noeviction` and what idemptx does when that Redis is full (#15); and *Logging*, on
+  configuring logging so that idemptx's warnings and errors show their time, level and logger (#15).
+- README, *Retries and timeouts* under Redis Compatibility: without retries on the Redis client, the first command on
+  a pooled connection after Redis restarts or fails over can fail, and that request gets a `500` (the endpoint does
+  not run). It shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5 to
+  8.2, and how long a failing command can take with it (#15).
+- README, *Isolation between users* under Limitations: a retry sent after the client renewed its access token gets
+  `422`, like a retry whose `Cookie` changed, and clients should use random, unpredictable keys, such as a UUID v4: a
+  key another client can guess, such as an order number, can be used first by that client, and the request it was
+  meant for then gets `409` or `422`. The Quick Start says how clients send the key.
+- README, *Status codes* under Limitations: a retry after a response that was not cached (a `5xx` by default) or
+  after the endpoint raised runs it again, and so repeats what the first attempt did before it failed, such as a
+  charge whose confirmation was lost; pass the `Idempotency-Key` on to the service that makes such a change, or
+  deduplicate the change where it is recorded (#18).
+- The README in Traditional Chinese (`README.zh-TW.md`), Simplified Chinese (`README.zh-CN.md`), Spanish
+  (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
+  top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
+  for the current `README.md` (#13).
+- `CONTRIBUTING.md` (#6) and `AGENTS.md` (#8) for contributors, and this changelog, which the sdist includes.
+- CI tests Python 3.10 to 3.15; redis-py 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range
+  allows; FastAPI 0.110.1 and the newest; and Redis 7 and 8 (#6, #10, #12).
 
 ### Changed
 
@@ -309,6 +269,8 @@ one, and how to switch a running deployment.
 - Calls to sync backends run in worker threads, at most 40 at a time per event loop (#9).
 - Options are validated when the decorator is applied (#9).
 - `InMemoryBackend` uses a monotonic clock and sweeps expired entries (#9).
+- **Behavior change:** `key_ttl` defaults to 3600 seconds (1 hour) instead of 300 (5 minutes); see
+  [Upgrading from 0.2.x](#upgrading-from-02x) (#15).
 - Dependencies: Python `>=3.10`, FastAPI `>=0.110.1`, redis-py `>=4.5.5,<9`, `anyio` `>=3.4.0,<5`; `pydantic` is no
   longer a direct dependency (#6, #10).
 - Releases are built and published to PyPI by GitHub Actions with Trusted Publishing (#6).
@@ -337,6 +299,10 @@ one, and how to switch a running deployment.
 
 - redis-py versions affected by CVE-2023-28858 and CVE-2023-28859, which could make a request receive another
   request's cached response, are no longer allowed (#10).
+- A security policy, [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md): report a
+  vulnerability privately, through GitHub's private vulnerability reporting, not in a public issue. Security fixes
+  are released for the newest release line only, 0.3.x as of this release. 0.2.x is no longer maintained and gets no
+  security fixes: to receive them, upgrade (see [Upgrading from 0.2.x](#upgrading-from-02x)) (#17).
 
 ### Known limitations
 
@@ -348,6 +314,50 @@ must never happen twice, deduplicate it in the system that stores it as well. Wh
 outcome of a cache write or a release is unknown. See
 [Known limitations of the lock](README.md#known-limitations-of-the-lock) in the README for the full list.
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc2...HEAD
-[0.3.0rc2]: https://github.com/pypy-riley/idemptx/compare/v0.3.0rc1...v0.3.0rc2
-[0.3.0rc1]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0rc1
+### Changes since the release candidates
+
+0.3.0 reads what 0.3.0rc1 and 0.3.0rc2 stored, and instances that run a release candidate can serve the same
+requests as instances that run 0.3.0, at the same time: the keys, the cache record and the lock scripts are the same.
+
+#### Since 0.3.0rc2
+
+The package's code is the same as in 0.3.0rc2, apart from its version number; the documentation and the examples
+changed:
+
+- README, *Retries and timeouts*: the client example types `RETRY_ON` as `list[type[Exception]]` and uses
+  `redis.ConnectionError` and `redis.TimeoutError`, so that mypy and pyright accept it with redis-py 8.2; how long a
+  failing command took is corrected for redis-py 8.1 and 8.2, which also send `CLIENT MAINT_NOTIFICATIONS ON` when
+  they connect (14 s instead of 11.3 s in that test), with the test's conditions.
+- README, *Choosing `key_ttl`*: 4/3 of the body plus up to about 1 KB only holds for bodies of up to 4 KB; larger
+  responses take more.
+- README: the notes on access tokens and random keys under *Isolation between users*, and on sending the key in the
+  Quick Start; the note on installing a release candidate is gone.
+- [`examples/payments`](examples/payments), the README's *Status codes* note and [SECURITY.md](SECURITY.md) (#17,
+  #18), listed above.
+- These notes: the command that finds the public API 100% typed is `pyright --verifytypes idemptx --ignoreexternal`
+  (0.3.0rc2's notes left out `--ignoreexternal`; 0.3.0rc1 scored 59.6% with it).
+
+#### Since 0.3.0rc1
+
+Besides the changes since 0.3.0rc2:
+
+- `key_ttl` defaults to 3600 seconds instead of 300 (#15). Responses that 0.3.0rc1 stored keep their TTL; the
+  responses that 0.3.0 stores stay cached 12 times as long, so make sure Redis has room for them, or pass
+  `key_ttl=300` to keep the old default.
+- More precise type annotations (#14). Nothing changes at runtime, but a type checker may report errors in your code
+  that it did not report with 0.3.0rc1:
+  - The decorated function is typed as it is at runtime, a coroutine function that returns a `Response` (`Any` with
+    `required=False`), instead of keeping the endpoint's type. Code that calls it directly and uses the result as the
+    endpoint's return value, or calls a decorated plain `def` endpoint without `await`, now gets an error.
+  - The backend interface and the bundled backends take and return the cached record as `dict[str, Any]` instead of
+    a bare `dict`.
+  - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
+    `logger` are annotated.
+- `idemptx.__version__` (#14).
+- README: *Choosing `key_ttl`*, *Memory limit and eviction*, *Logging*, the retry setting for the Redis client, and
+  what happens with missing Redis permissions (#15); the translations (#13). The README and the notes no longer refer
+  to the backend interface as `src/idemptx/backend/base.py`, a path that only the source tree has (#15).
+- CI tests Python 3.14 and 3.15 (#12).
+
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0
