@@ -32,15 +32,16 @@ REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
 # client.py sends its retry 0.5 s after the payment, so keep this well above that.
 PAYMENT_DELAY_SECONDS = 2.0
 
-# The client settings recommended under "Redis Compatibility" in idemptx's README.
+# The client settings shown under "Redis Compatibility" in idemptx's README. The timeouts bound each connection attempt
+# and each reply, not a whole command: see "The code" in README.md before relying on them.
 redis_client = aioredis.Redis.from_url(
     REDIS_URL,
-    # Fail a connection attempt after 1 s instead of waiting forever (redis-py < 8) or 5 s (redis-py 8).
+    # Wait at most 1 s for each connection attempt, instead of forever (redis-py < 8) or 5 s (redis-py 8).
     socket_connect_timeout=1,
-    # Fail a command after 1 s without a reply, so a stalled connection cannot hold up the lock refreshes (every 10 s).
+    # Wait at most 1 s for each reply from Redis, instead of forever (redis-py < 8) or 5 s (redis-py 8).
     socket_timeout=1,
     # Retry twice, 20 to 100 ms apart: after a Redis restart or failover, the first command on each pooled connection
-    # fails, and without retries that request gets a 500.
+    # fails, and without retries that request gets a 500. Each retry reconnects, which adds to the time a command takes.
     retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
     # The errors to retry on; with redis-py 4.x, `retry` alone did not prevent those 500s.
     retry_on_error=[redis.exceptions.ConnectionError, redis.exceptions.TimeoutError],
@@ -116,14 +117,18 @@ provider = FakePaymentProvider(delay=PAYMENT_DELAY_SECONDS)
     validate_signature=True,
     # Include the credentials in that check: a client that reuses another client's key gets 422, not their payment.
     signature_headers=('authorization', 'cookie'),
-    # Replay 2xx and 4xx responses, but not 5xx: a retry after a server error charges once the server works again.
+    # Replay 2xx and 4xx; a 5xx is not stored, so a retry runs the endpoint again and may repeat what it already did.
     cache_status_codes=range(100, 500),
     # Keep a crashed process from blocking a key for more than 30 s; a running request refreshes its lock every 10 s.
     lock_ttl=30,
-    # If storing the response fails after charging, retries get 409 until lock_ttl ends instead of charging again.
+    # When the endpoint returned a response to store but storing it is not confirmed, keep the lock if this request
+    # still holds it (best effort), so that retries until lock_ttl ends get 409 instead of running the endpoint again.
     on_cache_error='hold_lock',
 )
 async def create_payment(request: Request, payment: PaymentRequest) -> Payment:
+    # If this call raises after the provider charged the card (e.g. its reply was lost), the client gets a 500, which
+    # idemptx does not store, and a retry calls the provider again. With a real provider, pass it the Idempotency-Key
+    # too, if it accepts one: see "What this example does not show" in README.md.
     charge = await provider.charge(payment.order_id, payment.amount, payment.currency)
     return Payment(id=f'pay_{uuid.uuid4().hex}', status='succeeded', charge=charge)
 
