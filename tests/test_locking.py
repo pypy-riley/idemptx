@@ -26,8 +26,8 @@ import pytest
 import pytest_asyncio
 import redis
 import redis.asyncio as aioredis
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 from idemptx import decorator as decorator_module
 from idemptx.backend.base import AsyncStorageBackend
@@ -1035,6 +1035,109 @@ async def test_cancel_while_acquire_reply_is_in_flight_gives_lock_back():
     assert handler.calls == 1
 
 
+# --------------------------------------------------------------------------- uncached responses vs failed cache writes
+
+# Responses the decorator does not cache at all (ResponseCapture returns no record): nothing is stored, so the lock is
+# released normally and a retry runs the endpoint again, whatever on_cache_error says. (response, decorator options)
+UNCACHED_RESPONSES = {
+    'server-error': (lambda: JSONResponse({'error': 'try again'}, status_code=503), {}),
+    'status-not-in-cache_status_codes': (
+        lambda: JSONResponse({'error': 'not found'}, status_code=404),
+        {'cache_status_codes': range(200, 300)},
+    ),
+    'streaming': (lambda: StreamingResponse(iter([b'chunk']), media_type='text/plain'), {}),
+}
+
+# Responses that are cached, whatever their type: when storing them fails, on_cache_error decides about the lock.
+CACHED_RESPONSES = {
+    'json': lambda: JSONResponse({'paid': True}),
+    'plain-text': lambda: PlainTextResponse('paid'),
+    'bytes': lambda: Response(b'\x00\x01', media_type='application/octet-stream'),
+    'dict': lambda: {'paid': True},  # rendered by the decorator the way FastAPI would
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', UNCACHED_RESPONSES)
+async def test_uncached_response_releases_lock_even_with_hold_lock(backend, caplog, kind):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    make_response, options = UNCACHED_RESPONSES[kind]
+    hooked = HookedBackend(backend)
+    hooked.before['commit_result'] = _storage_down  # would fail if anything tried to store these responses
+    handler = Handler()
+    handler.responses[1] = make_response()
+    handler.responses[2] = make_response()
+
+    async with client_for(build_app(hooked, handler, on_cache_error='hold_lock', **options)) as client:
+        first = await send(client, 'uncached')
+        retry = await send(client, 'uncached')
+
+    assert status(first) == status(retry) == 'new'  # not cached, and the lock was released rather than held
+    assert handler.calls == 2
+    assert hooked.counts['commit_result'] == 0
+    assert not logged(caplog, 'Failed to cache')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('on_cache_error', ['hold_lock', 'release_lock'])
+@pytest.mark.parametrize('kind', CACHED_RESPONSES)
+async def test_failed_write_of_any_cached_response_follows_on_cache_error(backend, caplog, kind, on_cache_error):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(backend)
+    hooked.before['commit_result'] = _storage_down
+    handler = Handler()
+    handler.responses[1] = CACHED_RESPONSES[kind]()
+
+    async with client_for(build_app(hooked, handler, on_cache_error=on_cache_error)) as client:
+        first = await send(client, 'write-fails')
+        retry = await send(client, 'write-fails')
+
+    assert first.status_code == 200
+    assert status(first) == 'new'  # the client still gets the endpoint's response
+    assert hooked.counts['commit_result'] >= 1
+    assert logged(caplog, 'Failed to cache idempotent response', with_traceback=True)
+    if on_cache_error == 'hold_lock':
+        assert is_in_progress(retry)
+        assert handler.calls == 1
+    else:
+        assert status(retry) == 'new'
+        assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('on_cache_error', ['hold_lock', 'release_lock'])
+async def test_cancel_while_storing_non_json_response_follows_on_cache_error(on_cache_error):
+    inner = InMemoryBackend()
+    hooked = HookedBackend(inner)
+    committing = asyncio.Event()
+
+    async def stall_commit(info):
+        if info.index == 1:
+            committing.set()
+            await asyncio.Event().wait()
+
+    hooked.before['commit_result'] = stall_commit
+    handler = Handler()
+    handler.responses[1] = PlainTextResponse('paid')
+
+    async with client_for(build_app(hooked, handler, on_cache_error=on_cache_error)) as client:
+        task = asyncio.create_task(send(client, 'cancel-plain'))
+        await wait_for(committing)
+        await cancel_and_wait(task)
+
+        assert running_heartbeats() == []
+        assert inner._store == {}
+        assert len(inner._locks) == (1 if on_cache_error == 'hold_lock' else 0)
+        retry = await send(client, 'cancel-plain')
+
+    if on_cache_error == 'hold_lock':
+        assert is_in_progress(retry)
+        assert handler.calls == 1
+    else:
+        assert status(retry) == 'new'
+        assert handler.calls == 2
+
+
 # --------------------------------------------------------------------------- 4. key namespaces and composition
 
 
@@ -1609,6 +1712,21 @@ def test_memory_backend_rejects_non_positive_sweep_interval(sweep_interval):
 
 
 # --------------------------------------------------------------------------- 9. option validation
+
+
+def test_idempotent_parameter_order_is_fixed():
+    # Positional callers depend on this order: new options are only ever appended.
+    assert list(inspect.signature(idempotent).parameters) == [
+        'storage_backend',
+        'key_ttl',
+        'required',
+        'wait_timeout',
+        'validate_signature',
+        'signature_headers',
+        'cache_status_codes',
+        'lock_ttl',
+        'on_cache_error',
+    ]
 
 
 @pytest.mark.parametrize(
