@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e47e32f19639cf7528ff3808e115fd78d021f2e5820a188cd746ccf1488d0ef5 -->
+<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -89,7 +89,7 @@ Ein Handler, den Sie selbst für eine dieser Exceptions registrieren, hat Vorran
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -102,7 +102,7 @@ Ein Handler, den Sie selbst für eine dieser Exceptions registrieren, hat Vorran
 
 Das Beispiel führt alle Optionen in der Reihenfolge der Parameter von `idempotent()` auf.
 
-- `key_ttl` (Standard `3600`, also 1 Stunde): Sekunden, die eine fertige Response im Cache bleibt, um erneut ausgeliefert zu werden. Muss > 0 sein.
+- `key_ttl` (Standard `3600`, also 1 Stunde): Sekunden, die eine fertige Response im Cache bleibt, um erneut ausgeliefert zu werden. Muss > 0 sein. Siehe [`key_ttl` wählen](#key_ttl-wählen).
 - `wait_timeout` (Standard `0`): Hält ein anderer Request den Lock für denselben Schlüssel, wird bis zu so viele Sekunden gewartet (geprüft alle 0,1 s): Dessen gecachte Response wird ausgeliefert, sobald sie vorliegt, und gibt jener Request den Schlüssel frei, ohne eine zu cachen (er ist fehlgeschlagen, oder seine Response wird nicht gecacht), übernimmt dieser Request den Schlüssel und führt den Endpoint aus. `0` antwortet sofort mit `RequestInProgressException` (409), und ebenso ein Warten, das endet, während der andere Request den Lock noch hält.
 - `validate_signature` (Standard `True`): Vergleicht einen Hash des Requests mit dem für den Schlüssel gespeicherten und löst `ConflictRequestException` (422) aus, wenn sie sich unterscheiden. Der Hash umfasst die Methode, den Pfad, die nach Namen sortierten Query-Parameter, die rohen Bytes des Bodys und die in `signature_headers` aufgeführten Header. Mit `False` wird kein Hash berechnet, und jeder Request, der einen Schlüssel wiederverwendet, erhält die gecachte Response, egal wer ihn sendet.
 - `signature_headers` (Standard `('authorization', 'cookie')`): Request-Header (ohne Unterscheidung von Groß- und Kleinschreibung), die in die Signatur eingehen. Mit dem Standardwert erhält ein anderer Benutzer, der einen Schlüssel wiederverwendet, eine 422 statt der Response des ersten Benutzers. Lesen Sie *Isolation zwischen Benutzern* unter Einschränkungen weiter unten, bevor Sie die Liste verkleinern, und ergänzen Sie jeden weiteren Header, mit dem sich Ihre Clients authentifizieren. Es muss eine Sequenz von Namen sein, kein einzelner String.
@@ -110,6 +110,42 @@ Das Beispiel führt alle Optionen in der Reihenfolge der Parameter von `idempote
 - `lock_ttl` (Standard `30`): Lebensdauer des Locks, den ein Request auf seinen Schlüssel hält, während der Endpoint läuft, in Sekunden (> 0). Der Lock wird alle `lock_ttl / 3` Sekunden erneuert, solange der Request daran arbeitet, sodass der Endpoint länger als `lock_ttl` laufen darf; `lock_ttl` begrenzt nur, wie lange ein abgestürzter oder hängender Prozess den Schlüssel blockiert. Danach führt ein Retry mit demselben Schlüssel den Endpoint erneut aus.
 - `on_cache_error` (Standard `'hold_lock'`): Was mit dem Lock geschieht, wenn der Endpoint eine zu cachende Response zurückgegeben hat, deren Speicherung aber nicht bestätigt wurde, weil das Backend eine Exception ausgelöst hat oder der Request inzwischen abgebrochen wurde (siehe *Storage-Ausfälle* weiter unten). `'hold_lock'` versucht, den Lock bis zum Ablauf von `lock_ttl` zu halten, sodass Retries in diesem Zeitraum `RequestInProgressException` (409) erhalten, statt den Endpoint erneut auszuführen. `'release_lock'` versucht, ihn sofort freizugeben (fail-open: Sofern die Response nicht doch gespeichert wurde, führt ein Retry den Endpoint erneut aus). Beide wirken nur auf einen Lock, den dieser Request noch hält.
 - `required` (Standard `True`): Mit `False` führt ein Request ohne `Idempotency-Key`-Header den Endpoint ganz normal aus, ohne Lock und ohne Caching, statt `MissingKeyException` (400) auszulösen.
+
+### `key_ttl` wählen
+
+Ein Retry erhält die gespeicherte Response nur, solange sie im Cache liegt, also `key_ttl` Sekunden lang, nachdem der erste Request sie gespeichert hat. Ein später mit demselben `Idempotency-Key` gesendeter Request führt den Endpoint erneut aus, als neuer Request. Wählen Sie ein `key_ttl`, das länger ist als die Zeit, innerhalb derer Ihre Clients einen Request erneut senden können:
+
+- Der Standard, 1 Stunde, deckt die automatischen Retries eines Clients ab und einen Request, der nach einem kurzen Ausfall erneut gesendet wird, z. B. von einem Client, der seine Verbindung für einige Minuten verloren hat.
+- Für Operationen, die nicht zweimal laufen dürfen, wie Zahlungen und Bestellungen, verwenden Sie 24 Stunden und reservieren dafür Redis-Speicher, wie unten gezeigt. Zum Vergleich: Die API von Stripe entfernt Idempotenzschlüssel, sobald sie mindestens 24 Stunden alt sind ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), und das Idempotenz-Utility von Powertools for AWS Lambda bewahrt seine Datensätze standardmäßig 1 Stunde lang auf ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+
+`key_ttl` wird pro Endpoint gesetzt, sodass nur die Endpoints, die ein längeres brauchen, dafür mit Speicher bezahlen:
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**Speicher.** Redis hält jede in den letzten `key_ttl` Sekunden gecachte Response, sodass sie ungefähr Folgendes belegen:
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+Zählen Sie nur die Requests, die eine Response speichern: Aus dem Cache ausgelieferte Responses und Responses, die nicht gecacht werden (siehe `cache_status_codes`), belegen keinen Speicher. Wenn der Traffic schwankt, zählen Sie die Responses, die im geschäftigsten Zeitraum der Länge `key_ttl` gecacht werden, statt eine Rate mit `key_ttl` zu multiplizieren. Eine gecachte Response belegt mehr Speicher als ihr Body: idemptx speichert den Body Base64-kodiert, was ihn auf das 4/3-Fache vergrößert, in einem JSON-Datensatz mit dem Statuscode, den Headern und der Request-Signatur, und Redis fügt jedem Schlüssel seinen eigenen Overhead hinzu. Gemessen mit Redis 7.4 und 8.12 ergab das 4/3 des Bodys plus bis zu etwa 1 KB, z. B. 3,6 bis 3,8 KB für einen JSON-Body von 2 KB. Um zu sehen, was Ihre Responses belegen, führen Sie `MEMORY USAGE` für einige der Schlüssel aus, die idemptx speichert (`idempotency:cache:{...}` mit dem Standardpräfix).
+
+Mit Bodys von 2 KB, gezählt als je 4 KB (1 KB = 1024 Byte, 1 MB = 1024 KB, 1 GB = 1024 MB):
+
+| Gecachte Responses pro Sekunde | `key_ttl=300` (5 min) | `key_ttl=3600` (1 h, Standard) | `key_ttl=86400` (24 h) |
+|---|---|---|---|
+| 1 | 1,2 MB | 14 MB | 338 MB |
+| 10 | 12 MB | 141 MB | 3,3 GB |
+| 100 | 117 MB | 1,4 GB | 33 GB |
+
+Locks fügen wenig hinzu: einen kleinen Schlüssel für jeden laufenden Request. Geben Sie Redis reichlich Spielraum über der Schätzung und verhindern Sie, dass es die Schlüssel von idemptx verdrängt: siehe *Speicherlimit und Verdrängung* unter [Redis-Kompatibilität](#-redis-kompatibilität).
+
+> ⚠️ Verhaltensänderung in 0.3.0: 0.2.x und 0.3.0rc1 haben Responses standardmäßig 300 Sekunden lang aufbewahrt. Mit dem neuen Standard hält Redis innerhalb einer Stunde nach dem Upgrade bis zu 12-mal so viele gecachte Responses. Stellen Sie sicher, dass Redis Platz dafür hat, oder übergeben Sie `key_ttl=300`, um den alten Standard beizubehalten.
 
 ### Lock und Nebenläufigkeit
 
@@ -181,6 +217,15 @@ idemptx verwendet den Client, den Sie übergeben, so wie er ist: Es ändert nie 
   | 8.x | 10 | keine | 5 s |
 
   Ein Request erneuert seinen Lock alle `lock_ttl / 3` Sekunden (10 s mit dem Standard `lock_ttl=30`). Wählen Sie `socket_timeout` so, dass ein Befehl samt aller Retries deutlich innerhalb dieser Zeit endet: Sonst kann eine hängende Verbindung die Erneuerungen aufhalten, bis der Lock abläuft, und ein Retry mit demselben Schlüssel führt den Endpoint dann ein zweites Mal aus. Retries verlängern auch die Zeit, bis ein Aufruf an ein nicht erreichbares Redis fehlschlägt, und `wait_timeout` bricht keinen Aufruf ab. Statt sich auf Standardwerte zu verlassen, die sich zwischen Versionen ändern, setzen Sie `retry` und `socket_timeout` selbst am Client.
+- **Speicherlimit und Verdrängung**: Jeder Schlüssel, den idemptx speichert, hat eine TTL (`key_ttl` für eine gecachte Response, `lock_ttl` für einen Lock). Sobald Redis `maxmemory` erreicht, kann daher jede `maxmemory-policy` außer `noeviction` sie verdrängen, die `volatile-*`-Policies eingeschlossen. Eine verdrängte Response lässt einen Retry den Endpoint erneut ausführen. Ein verdrängter Lock lässt einen Retry den Endpoint ausführen, während der erste Request ihn noch ausführt; der erste Request protokolliert `Lost idempotency lock ...`, wenn sein Endpoint bei der nächsten Erneuerung noch läuft. In einem Test mit Redis 7.4 und 8.12, die über `maxmemory` hinaus gefüllt wurden, verdrängte jede verdrängende Policy gespeicherte Responses, und alle außer `allkeys-lfu` und `volatile-lfu` verdrängten auch den Lock eines Requests, dessen Endpoint lief, sodass ein Retry den Endpoint ein zweites Mal ausführte.
+
+  Mit `noeviction` behält Redis jeden Schlüssel und lehnt stattdessen die Befehle ab, die mehr Speicher belegen können. Es antwortet `OOM command not allowed when used memory > 'maxmemory'`, was redis-py als `OutOfMemoryError` auslöst, eine Unterklasse von `ResponseError` (redis-py 4.5.5 löst direkt `ResponseError` aus):
+
+  - Ein Request, der den Lock braucht, schlägt mit `500` fehl und führt den Endpoint nicht aus. Ebenso ein Retry eines Requests, der seinen Lock noch hält: Redis lehnt auch dessen `SET NX` ab, sodass er `500` statt `409` erhält.
+  - Gespeicherte Responses werden weiterhin aus dem Cache ausgeliefert.
+  - Ein Request, dessen Endpoint bereits läuft, behält seinen Lock (die Lock-Erneuerung funktioniert weiterhin), aber das Speichern seiner Response schlägt fehl. Das ist ein Storage-Ausfall (siehe *Storage-Ausfälle* oben): Der Client erhält die Response trotzdem, der Fehler wird protokolliert (`Could not confirm storing the response ...`) und `on_cache_error` greift, sodass ein Retry, der kommt, nachdem der Lock abgelaufen ist und Redis wieder Platz hat, den Endpoint erneut ausführt.
+
+  Verwenden Sie daher `maxmemory-policy noeviction` für das Redis, das idemptx nutzt, idealerweise ein Redis nur für idemptx: Die Policy gilt für den ganzen Server und lässt sich daher nicht mit einem Cache teilen, der auf Verdrängung angewiesen ist. Setzen Sie `maxmemory` mit reichlich Spielraum über der Schätzung in [`key_ttl` wählen](#key_ttl-wählen) und lassen Sie lange bevor `used_memory` (in `INFO memory`) den Wert erreicht einen Alarm auslösen; `evicted_keys` (in `INFO stats`) muss bei 0 bleiben. Redis verwendet standardmäßig `noeviction`, ein als Cache eingerichteter Server aber womöglich nicht, und die Standard-Parametergruppe von Amazon ElastiCache verwendet `volatile-lru` ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)): Prüfen Sie `CONFIG GET maxmemory-policy` oder die Einstellungen Ihres Dienstes.
 - **Nicht getestet und nicht unterstützt**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), der hiredis-Parser und clientseitiges Caching. Insbesondere funktioniert auf Redis Cluster der `WATCH`/`MULTI`-Fallback nicht, und die Lock-Skripte brauchen den Cache-Eintrag und den Lock eines Requests im selben Slot: Dafür setzen die Schlüssel den Idempotenzschlüssel in einen `{...}`-Hash-Tag, was ein `prefix` mit `{` oder `}` zunichtemacht. Verwenden Sie keine geschweiften Klammern in `prefix`.
 
 ---
@@ -232,7 +277,7 @@ Eine aus dem Cache ausgelieferte Response hat die Header, mit denen sie gespeich
 
 Der Lock ist eine Lease: Er lebt `lock_ttl` lang, sofern der Request, der ihn hält, ihn nicht rechtzeitig erneuert. idemptx startet den Endpoint nur, solange die Lease seines Requests gültig ist, aber eine Lease kann nicht dafür sorgen, dass die Seiteneffekte des Endpoints genau einmal eintreten. Wenn etwas auf keinen Fall zweimal passieren darf (eine Karte belasten, eine Bestellung versenden), erzwingen Sie das zusätzlich in dem System, das diesen Seiteneffekt speichert, zum Beispiel mit einem Unique-Constraint auf den Idempotenzschlüssel in derselben Datenbanktransaktion oder mit Fencing Tokens, die dieses System prüft.
 
-- **Ein verlorener Lock lässt einen zweiten Request laufen.** Verschwindet der Lock, während der Endpoint läuft, führt ein Retry mit demselben Schlüssel den Endpoint erneut aus, und zwar gleichzeitig. Das passiert, wenn Redis den Lock verliert (ein Neustart ohne Persistenz, ein Failover auf ein Replica, das ihn noch nicht erhalten hatte, Verdrängung unter `maxmemory`), wenn Redis länger nicht erreichbar ist, als der Lock noch zu leben hat, wenn etwas anderes den Lock löscht oder wenn der Prozess so lange hängt (eine lange Pause, ein blockierter Event-Loop, eine hängende Redis-Verbindung), dass er die Lease nicht mehr rechtzeitig erneuern kann. idemptx protokolliert den verlorenen Lock (`Lost idempotency lock ...`), und der Request, der ihn verloren hat, speichert seine Response nicht, solange ein anderer Request den Lock hält oder eine Response gespeichert hat.
+- **Ein verlorener Lock lässt einen zweiten Request laufen.** Verschwindet der Lock, während der Endpoint läuft, führt ein Retry mit demselben Schlüssel den Endpoint erneut aus, und zwar gleichzeitig. Das passiert, wenn Redis den Lock verliert (ein Neustart ohne Persistenz, ein Failover auf ein Replica, das ihn noch nicht erhalten hatte, Verdrängung unter `maxmemory`), wenn Redis länger nicht erreichbar ist, als der Lock noch zu leben hat, wenn etwas anderes den Lock löscht oder wenn der Prozess so lange hängt (eine lange Pause, ein blockierter Event-Loop, eine hängende Redis-Verbindung), dass er die Lease nicht mehr rechtzeitig erneuern kann. idemptx protokolliert den verlorenen Lock (`Lost idempotency lock ...`), und der Request, der ihn verloren hat, speichert seine Response nicht, solange ein anderer Request den Lock hält oder eine Response gespeichert hat. Damit Redis keine Locks verdrängt, siehe *Speicherlimit und Verdrängung* unter [Redis-Kompatibilität](#-redis-kompatibilität).
 - **Die letzte Prüfung vor dem Start des Endpoints ist lokal.** Ein Request bestätigt seinen Lock beim Backend, bevor er den Endpoint startet. Ein einfacher `def`-Endpoint, der danach auf einen Worker-Thread wartet, wird erneut geprüft, wenn er einen bekommt, aber nur anhand dessen, was der Request selbst weiß: wann seine letzte Erneuerung erfolgreich war und ob eine Erneuerung festgestellt hat, dass der Lock weg ist. Ein zwischenzeitlich aus Redis gelöschter Lock fällt dort nicht auf.
 - **`wait_timeout=0` (der Standard) beansprucht einen Schlüssel nie ein zweites Mal.** Geht die Lease vor dem Start des Endpoints verloren, liefert der Request eine gespeicherte Response aus oder antwortet mit `409`. `wait_timeout` begrenzt nur, wie lange ein Request auf einen anderen wartet; es bricht keinen Backend-Aufruf ab (siehe *Retries und Timeouts* unter [Redis-Kompatibilität](#-redis-kompatibilität)).
 - **Eine verlorene Antwort lässt das Ergebnis offen.** Ein Cache-Schreibvorgang oder eine Freigabe, die eine Exception auslöst oder meldet, nichts geändert zu haben, beweist nicht, dass nichts geändert wurde: Die Response kann gespeichert oder der Lock freigegeben worden sein, durch den Befehl, dessen Antwort verloren ging. Das Freigeben oder Halten des Locks am Ende eines Requests geschieht nach bestem Bemühen (Best Effort) und dauert höchstens 5 Sekunden.

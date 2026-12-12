@@ -12,7 +12,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 ### Breaking changes
 
 - `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as
-  much memory for cached responses as they take now, or pass `key_ttl=300` to keep the old default.
+  much memory for cached responses as they take now (see [Choosing `key_ttl`](README.md#choosing-key_ttl)), or pass
+  `key_ttl=300` to keep the old default.
 
 ### Added
 
@@ -25,6 +26,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   (`README.es.md`), Japanese (`README.ja.md`), Korean (`README.ko.md`) and German (`README.de.md`), linked from the
   top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
   for the current `README.md`.
+- README sections *Choosing `key_ttl`*, with recommended values and an estimate of the Redis memory that cached
+  responses take, and *Memory limit and eviction* under Redis Compatibility, on why the Redis that idemptx uses needs
+  `maxmemory-policy noeviction` and what idemptx does when that Redis is full.
 
 ### Changed
 

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e47e32f19639cf7528ff3808e115fd78d021f2e5820a188cd746ccf1488d0ef5 -->
+<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -89,7 +89,7 @@ async def create_order(request: Request):
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -102,7 +102,7 @@ async def create_order(request: Request):
 
 這個範例依照 `idempotent()` 參數的順序列出所有選項。
 
-- `key_ttl`（預設 `3600`，即 1 小時）：已完成的回應保留在快取中供重播的秒數。必須大於 0。
+- `key_ttl`（預設 `3600`，即 1 小時）：已完成的回應保留在快取中供重播的秒數。必須大於 0。請參閱[如何選擇 `key_ttl`](#如何選擇-key_ttl)。
 - `wait_timeout`（預設 `0`）：當另一個請求持有同一個鍵的鎖時，最多等待這麼多秒（每 0.1 秒檢查一次）：該請求的快取回應一出現就立即重播；如果那個請求釋放了鍵卻沒有快取任何回應（它失敗了，或它的回應不會被快取），這個請求會接手這個鍵並執行端點。`0` 會立即以 `RequestInProgressException`（409）回應；等待結束時另一個請求仍持有鎖的話，也是如此。
 - `validate_signature`（預設 `True`）：將請求的雜湊與該鍵所儲存的雜湊比對，兩者不同時拋出 `ConflictRequestException`（422）。雜湊涵蓋 HTTP 方法、路徑、依名稱排序的查詢參數、原始主體位元組，以及 `signature_headers` 列出的標頭。設為 `False` 時不計算雜湊，任何重複使用某個鍵的請求都會拿到快取的回應，不論是誰送出的。
 - `signature_headers`（預設 `('authorization', 'cookie')`）：納入簽章的請求標頭（不分大小寫）。使用預設值時，其他使用者重複使用某個鍵，會得到 422，而不是第一個使用者的回應。縮減這個清單之前，請先閱讀下方「限制」中的「使用者之間的隔離」，並加入你的用戶端用來驗證身分的其他任何標頭。它必須是由名稱組成的序列，不能是單一字串。
@@ -110,6 +110,42 @@ async def create_order(request: Request):
 - `lock_ttl`（預設 `30`）：端點執行期間，請求對其鍵所持有的鎖的存活時間，單位為秒（須大於 0）。只要請求仍在處理，鎖就會每 `lock_ttl / 3` 秒續期一次，所以端點的執行時間可以超過 `lock_ttl`；`lock_ttl` 只限制當掉或停滯的行程最多會讓這個鍵被封鎖多久。在那之後，以同一個鍵重試會再次執行端點。
 - `on_cache_error`（預設 `'hold_lock'`）：端點回傳了要快取的回應，但無法確認回應已經儲存時（因為後端拋出例外，或請求在此期間被取消，請參閱下方「儲存失敗」），鎖要如何處理。`'hold_lock'` 會嘗試保留鎖直到 `lock_ttl` 到期，因此在這段期間內的重試會得到 `RequestInProgressException`（409），而不是再次執行端點。`'release_lock'` 會嘗試立即釋放鎖（fail-open：除非回應其實已經儲存，否則重試會再次執行端點）。兩者都只作用於這個請求仍持有的鎖。
 - `required`（預設 `True`）：設為 `False` 時，沒有 `Idempotency-Key` 標頭的請求會照常執行端點，不加鎖也不快取，而不是拋出 `MissingKeyException`（400）。
+
+### 如何選擇 `key_ttl`
+
+重試只有在回應仍在快取中時，也就是第一個請求儲存回應後的 `key_ttl` 秒內，才會拿到已儲存的回應。之後才以同一個 `Idempotency-Key` 送出的請求，會被當成新請求，再次執行端點。請選擇比用戶端可能再次送出請求的時間更長的 `key_ttl`：
+
+- 預設的 1 小時涵蓋用戶端的自動重試，以及短暫中斷後再次送出的請求，例如連線中斷了幾分鐘的用戶端所送出的請求。
+- 對於絕不能執行兩次的操作，例如付款與訂單，請使用 24 小時，並依下方所示為它預留 Redis 記憶體。作為比較，Stripe 的 API 會在冪等鍵存在至少 24 小時後將其移除（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)），而 Powertools for AWS Lambda 的冪等性工具預設將記錄保留 1 小時（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
+
+`key_ttl` 是針對每個端點設定的，因此只有需要較長 `key_ttl` 的端點，才會為此多佔用記憶體：
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**記憶體用量**：Redis 會保存最近 `key_ttl` 秒內快取的每個回應，因此它們大約佔用：
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+只計算會儲存回應的請求：重播，以及不會被快取的回應（請參閱 `cache_status_codes`），都不佔用記憶體。如果流量有起伏，請計算最繁忙的一段長度為 `key_ttl` 的期間內快取的回應數，而不是把速率乘以 `key_ttl`。快取的回應所佔用的記憶體比它的主體多：idemptx 以 base64 編碼儲存主體，使主體變成原本的 4/3 倍大，並將它放在一筆包含狀態碼、標頭與請求簽章的 JSON 記錄中，而 Redis 還會為每個鍵加上自己的額外開銷。以 Redis 7.4 與 8.12 實測，結果是主體的 4/3 再加上最多約 1 KB，例如 2 KB 的 JSON 主體佔用 3.6 到 3.8 KB。要查看你的回應佔用多少記憶體，請對 idemptx 儲存的幾個鍵（使用預設前綴時為 `idempotency:cache:{...}`）執行 `MEMORY USAGE`。
+
+主體為 2 KB、每筆以 4 KB 計算時（1 KB = 1024 位元組，1 MB = 1024 KB，1 GB = 1024 MB）：
+
+| 每秒快取的回應數 | `key_ttl=300`（5 分鐘） | `key_ttl=3600`（1 小時，預設） | `key_ttl=86400`（24 小時） |
+|---|---|---|---|
+| 1 | 1.2 MB | 14 MB | 338 MB |
+| 10 | 12 MB | 141 MB | 3.3 GB |
+| 100 | 117 MB | 1.4 GB | 33 GB |
+
+鎖佔用的記憶體很少：每個處理中的請求一個小鍵。請在估算值之上為 Redis 保留充裕的空間，並避免它逐出 idemptx 的鍵：請參閱 [Redis 相容性](#-redis-相容性)中的「記憶體上限與逐出」。
+
+> ⚠️ 0.3.0 的行為變更：0.2.x 與 0.3.0rc1 預設將回應保留 300 秒。採用新的預設值後，在升級後一小時內，Redis 保存的快取回應最多會變成原本的 12 倍。請確保它有足夠的空間，或傳入 `key_ttl=300` 以維持舊的預設值。
 
 ### 鎖與並行
 
@@ -181,6 +217,15 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
   | 8.x | 10 | 無 | 5 秒 |
 
   請求每 `lock_ttl / 3` 秒續期一次鎖（預設 `lock_ttl=30` 時為 10 秒）。請選擇適當的 `socket_timeout`，讓一個指令連同所有重試都能遠在這段時間內結束：否則停滯的連線可能拖住續期，直到鎖過期，之後以同一個鍵重試就會第二次執行端點。重試也會讓對無法連線的 Redis 的呼叫拖得更久才失敗，而 `wait_timeout` 不會提前中止呼叫。與其依賴在不同版本間會改變的預設值，不如自行在用戶端上設定 `retry` 與 `socket_timeout`。
+- **記憶體上限與逐出**：idemptx 儲存的每個鍵都有 TTL（快取的回應是 `key_ttl`，鎖是 `lock_ttl`），因此一旦 Redis 達到 `maxmemory`，除了 `noeviction` 以外的任何 `maxmemory-policy` 都可能逐出它們，`volatile-*` 策略也不例外。回應被逐出後，重試會再次執行端點。鎖被逐出後，重試會在第一個請求仍在執行端點時執行端點；如果第一個請求的端點在下一次續期時仍在執行，第一個請求會記錄 `Lost idempotency lock ...`。在將 Redis 7.4 與 8.12 填滿超過 `maxmemory` 的測試中，每一種會逐出鍵的策略都逐出了已儲存的回應，而除了 `allkeys-lfu` 與 `volatile-lfu` 之外，也都逐出了端點正在執行的請求的鎖，使得重試第二次執行了端點。
+
+  使用 `noeviction` 時，Redis 會保留每個鍵，改為拒絕可能使用更多記憶體的指令。它會回覆 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 會將其拋出為 `OutOfMemoryError`，也就是一種 `ResponseError`（redis-py 4.5.5 拋出的是一般的 `ResponseError`）：
+
+  - 需要取得鎖的請求會以 `500` 失敗，不會執行端點。對仍持有鎖的請求所做的重試也是如此：Redis 同樣會拒絕它的 `SET NX`，因此它得到的是 `500` 而不是 `409`。
+  - 已儲存的回應仍會重播。
+  - 端點已在執行的請求會保有它的鎖（續期仍然有效），但儲存它的回應會失敗。這屬於儲存失敗（請參閱上方「儲存失敗」）：用戶端仍會收到回應，錯誤會被記錄到日誌（`Could not confirm storing the response ...`），並套用 `on_cache_error`，因此在鎖過期、且 Redis 再次有空間之後才到達的重試，會再次執行端點。
+
+  因此，請在 idemptx 使用的 Redis 上使用 `maxmemory-policy noeviction`，最好是 idemptx 專用的 Redis：這個策略套用於整個伺服器，因此無法與依賴逐出的快取共用同一個伺服器。設定 `maxmemory` 時，請在[如何選擇 `key_ttl`](#如何選擇-key_ttl) 的估算值之上保留充裕的空間，並在 `used_memory`（見 `INFO memory`）達到它之前及早發出警示；`evicted_keys`（見 `INFO stats`）必須維持為 0。Redis 預設使用 `noeviction`，但設定為快取用途的伺服器可能不是，而 Amazon ElastiCache 的預設參數群組使用 `volatile-lru`（[Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)）：請檢查 `CONFIG GET maxmemory-policy`，或你所用服務的設定。
 - **未經測試、不支援**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis 剖析器以及用戶端快取。特別是在 Redis Cluster 上，`WATCH`/`MULTI` 備援方案無法運作，而且鎖的腳本需要一個請求的快取項目與鎖位於同一個雜湊槽（slot）：為此，鍵會把冪等鍵放在 `{...}` 雜湊標籤（hash tag）中，而包含 `{` 或 `}` 的 `prefix` 會破壞這一點。`prefix` 中請勿使用大括號。
 
 ---
@@ -232,7 +277,7 @@ async def create_something(request: Request):
 
 鎖是一種租約：除非持有它的請求及時續期，否則它只存活 `lock_ttl`。idemptx 只在請求的租約有效時才啟動端點，但租約無法讓端點的副作用恰好只發生一次。如果某件事絕不能發生兩次（向信用卡請款、出貨），請同時在儲存該副作用的系統中強制保證，例如在同一個資料庫交易中對冪等鍵設定唯一約束，或使用由該系統檢查的 fencing token。
 
-- **鎖遺失時，第二個請求就能執行**。如果鎖在端點執行期間消失，以同一個鍵重試會在同一時間再次執行端點。以下情況會發生這種事：Redis 遺失了鎖（未啟用持久化而重新啟動、容錯移轉到尚未收到該鎖的副本、在 `maxmemory` 下被逐出）、Redis 無法連線的時間超過鎖的剩餘存活時間、有其他東西刪除了鎖，或行程停滯（長時間暫停、事件迴圈被阻塞、Redis 連線停滯）過久而來不及續期租約。idemptx 會記錄遺失的鎖（`Lost idempotency lock ...`），而遺失鎖的請求，在另一個請求持有鎖或已儲存回應時，不會儲存自己的回應。
+- **鎖遺失時，第二個請求就能執行**。如果鎖在端點執行期間消失，以同一個鍵重試會在同一時間再次執行端點。以下情況會發生這種事：Redis 遺失了鎖（未啟用持久化而重新啟動、容錯移轉到尚未收到該鎖的副本、在 `maxmemory` 下被逐出）、Redis 無法連線的時間超過鎖的剩餘存活時間、有其他東西刪除了鎖，或行程停滯（長時間暫停、事件迴圈被阻塞、Redis 連線停滯）過久而來不及續期租約。idemptx 會記錄遺失的鎖（`Lost idempotency lock ...`），而遺失鎖的請求，在另一個請求持有鎖或已儲存回應時，不會儲存自己的回應。若要避免 Redis 逐出鎖，請參閱 [Redis 相容性](#-redis-相容性)中的「記憶體上限與逐出」。
 - **端點開始前的最後一次檢查只在本地進行**。請求在啟動端點之前，會向後端確認它的鎖。一般 `def` 端點若之後還要等待工作執行緒，在取得執行緒時會再檢查一次，但只依據請求自己所知道的資訊：它最後一次續期成功的時間，以及是否有某次續期發現鎖已不存在。在這之間從 Redis 刪除的鎖，在那裡不會被察覺。
 - **`wait_timeout=0`（預設）絕不會第二次取得同一個鍵**。如果租約在端點開始前就遺失，請求會重播已儲存的回應，或回應 `409`。`wait_timeout` 只限制一個請求等待另一個請求的時間上限；它不會提前中止後端呼叫（請參閱 [Redis 相容性](#-redis-相容性)中的「重試與逾時」）。
 - **回覆遺失時，結果無法得知**。拋出例外、或回報沒有做任何變更的快取寫入或釋放，並不能證明什麼都沒有改變：回覆遺失的那個指令，可能已經儲存了回應，或釋放了鎖。請求結束時釋放或保留鎖是盡力而為，最多花 5 秒。

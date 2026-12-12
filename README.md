@@ -98,7 +98,7 @@ A handler you register yourself for one of these exceptions takes precedence ove
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -111,7 +111,8 @@ A handler you register yourself for one of these exceptions takes precedence ove
 
 The example lists every option in the order of `idempotent()`'s parameters.
 
-- `key_ttl` (default `3600`, i.e. 1 hour): Seconds a completed response stays cached for replay. Must be > 0.
+- `key_ttl` (default `3600`, i.e. 1 hour): Seconds a completed response stays cached for replay. Must be > 0. See
+  [Choosing `key_ttl`](#choosing-key_ttl).
 - `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds
   (checked every 0.1 s): its cached response is replayed as soon as it appears, and if that request releases the key
   without caching one (it failed, or its response is not cached), this request takes over the key and runs the
@@ -140,6 +141,58 @@ The example lists every option in the order of `idempotent()`'s parameters.
   lock that this request still holds.
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
+
+### Choosing `key_ttl`
+
+A retry gets the stored response only while it is cached, for `key_ttl` seconds after the first request stored it.
+A request sent later with the same `Idempotency-Key` runs the endpoint again, as a new request. Choose a `key_ttl`
+longer than the time within which your clients may send a request again:
+
+- The default, 1 hour, covers a client's automatic retries, and a request sent again after a short outage, e.g. by a
+  client that lost its connection for a few minutes.
+- For operations that must not run twice, such as payments and orders, use 24 hours, and reserve Redis memory for it
+  as shown below. For comparison, Stripe's API removes idempotency keys once they are at least 24 hours old
+  ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), and the idempotency utility of Powertools
+  for AWS Lambda keeps its records for 1 hour by default
+  ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+
+`key_ttl` is set per endpoint, so only the endpoints that need a longer one pay for it in memory:
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**Memory.** Redis holds every response cached in the last `key_ttl` seconds, so they take about:
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+Count only the requests that store a response: replays, and responses that are not cached (see `cache_status_codes`),
+take no memory. If traffic varies, count the responses cached in the busiest `key_ttl`-long period instead of
+multiplying a rate by `key_ttl`. A cached response takes more memory than its body: idemptx stores the body
+base64-encoded, which makes it 4/3 as large, in a JSON record with the status code, the headers and the request
+signature, and Redis adds its own overhead to each key. Measured with Redis 7.4 and 8.12, this came to 4/3 of the body
+plus up to about 1 KB, e.g. 3.6 to 3.8 KB for a 2 KB JSON body. To see what your responses take, run `MEMORY USAGE` on
+a few of the keys idemptx stores (`idempotency:cache:{...}` with the default prefix).
+
+With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
+
+| Responses cached per second | `key_ttl=300` (5 min) | `key_ttl=3600` (1 h, default) | `key_ttl=86400` (24 h) |
+|-----------------------------|-----------------------|-------------------------------|------------------------|
+| 1                           | 1.2 MB                | 14 MB                         | 338 MB                 |
+| 10                          | 12 MB                 | 141 MB                        | 3.3 GB                 |
+| 100                         | 117 MB                | 1.4 GB                        | 33 GB                  |
+
+Locks add little: one small key for each request in progress. Give Redis room to spare above the estimate, and keep it
+from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compatibility](#-redis-compatibility).
+
+> ⚠️ Behavior change in 0.3.0: 0.2.x and 0.3.0rc1 kept responses for 300 seconds by default. With the new default,
+> Redis holds up to 12 times as many cached responses, within an hour of the upgrade. Make sure it has room for them,
+> or pass `key_ttl=300` to keep the old default.
 
 ### Lock and concurrency
 
@@ -268,6 +321,33 @@ follows is what those settings mean for it.
   Retries also make a call to an unreachable Redis take longer before it fails, and `wait_timeout` does not cut a
   call short. Rather than rely on defaults that change between versions, set `retry` and `socket_timeout` on the
   client yourself.
+- **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
+  a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
+  policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it
+  while the first request is still running it; the first request logs `Lost idempotency lock ...` if its endpoint is
+  still running at its next refresh. In a test with Redis 7.4 and 8.12 filled past `maxmemory`, every evicting policy
+  evicted stored responses, and all but `allkeys-lfu` and `volatile-lfu` also evicted the lock of a request whose
+  endpoint was running, so that a retry ran the endpoint a second time.
+
+  With `noeviction`, Redis keeps every key and refuses the commands that may use more memory instead. It answers
+  `OOM command not allowed when used memory > 'maxmemory'`, which redis-py raises as an `OutOfMemoryError`, a
+  `ResponseError` (redis-py 4.5.5 raises a plain `ResponseError`):
+
+  - A request that needs the lock fails with a `500` and does not run the endpoint. So does a retry of a request that
+    still holds its lock: Redis refuses its `SET NX` too, so it gets `500` instead of `409`.
+  - Stored responses are still replayed.
+  - A request whose endpoint is already running keeps its lock (refreshing it still works), but storing its response
+    fails. That is a storage failure (see *Storage failures* above): the client still gets the response, the error is
+    logged (`Could not confirm storing the response ...`) and `on_cache_error` applies, so a retry that comes once the
+    lock has expired and Redis has room again runs the endpoint again.
+
+  So use `maxmemory-policy noeviction` on the Redis that idemptx uses, ideally a Redis of its own: the policy applies
+  to the whole server, so it cannot be shared with a cache that relies on eviction. Set `maxmemory` with room to spare
+  above the estimate in [Choosing `key_ttl`](#choosing-key_ttl), and alert well before `used_memory` (in
+  `INFO memory`) reaches it; `evicted_keys` (in `INFO stats`) must stay at 0. Redis defaults to `noeviction`, but a
+  server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
+  ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
+  check `CONFIG GET maxmemory-policy`, or your service's settings.
 - **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and
   client-side caching. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback does not work, and the lock
   scripts need a request's cache entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag
@@ -333,7 +413,8 @@ transaction, or with fencing tokens checked by that system.
   unreachable for longer than the lock has left to live, when something else deletes the lock, or when the process
   stalls (a long pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
   idemptx logs the lost lock (`Lost idempotency lock ...`), and the request that lost it does not store its response
-  while another request holds the lock or has stored one.
+  while another request holds the lock or has stored one. To keep Redis from evicting locks, see *Memory limit and
+  eviction* under [Redis Compatibility](#-redis-compatibility).
 - **The last check before the endpoint starts is local.** A request confirms its lock with the backend before it
   starts the endpoint. A plain `def` endpoint that then waits for a worker thread is checked again when it gets one,
   but only against what the request knows itself: when its last refresh succeeded, and whether a refresh found the

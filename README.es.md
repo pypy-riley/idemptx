@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e47e32f19639cf7528ff3808e115fd78d021f2e5820a188cd746ccf1488d0ef5 -->
+<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -89,7 +89,7 @@ Un manejador que usted mismo registre para una de estas excepciones tiene priori
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -102,7 +102,7 @@ Un manejador que usted mismo registre para una de estas excepciones tiene priori
 
 El ejemplo enumera todas las opciones en el orden de los parámetros de `idempotent()`.
 
-- `key_ttl` (por defecto `3600`, es decir, 1 hora): segundos que una respuesta completada permanece en caché para reproducirla. Debe ser > 0.
+- `key_ttl` (por defecto `3600`, es decir, 1 hora): segundos que una respuesta completada permanece en caché para reproducirla. Debe ser > 0. Véase [Cómo elegir `key_ttl`](#cómo-elegir-key_ttl).
 - `wait_timeout` (por defecto `0`): cuando otra solicitud tiene el bloqueo de la misma clave, espera como máximo esta cantidad de segundos (comprobando cada 0.1 s): la respuesta en caché de esa solicitud se reproduce en cuanto aparece, y si esa solicitud libera la clave sin almacenar ninguna (falló, o su respuesta no se almacena en caché), esta solicitud se hace cargo de la clave y ejecuta el endpoint. `0` responde de inmediato con `RequestInProgressException` (409), y lo mismo ocurre cuando la espera termina mientras la otra solicitud todavía tiene el bloqueo.
 - `validate_signature` (por defecto `True`): compara un hash de la solicitud con el almacenado para la clave y lanza `ConflictRequestException` (422) cuando difieren. El hash abarca el método, la ruta, los parámetros de consulta ordenados por nombre, los bytes sin procesar del cuerpo y los encabezados enumerados en `signature_headers`. Con `False`, no se calcula ningún hash y cualquier solicitud que reutilice una clave recibe la respuesta en caché, la envíe quien la envíe.
 - `signature_headers` (por defecto `('authorization', 'cookie')`): encabezados de la solicitud (sin distinguir mayúsculas de minúsculas) incluidos en la firma. Con el valor por defecto, otro usuario que reutilice una clave recibe un 422 en lugar de la respuesta del primer usuario. Lea *Aislamiento entre usuarios*, en Limitaciones más abajo, antes de reducir la lista, y añada cualquier otro encabezado con el que se autentiquen sus clientes. Debe ser una secuencia de nombres, no una sola cadena.
@@ -110,6 +110,42 @@ El ejemplo enumera todas las opciones en el orden de los parámetros de `idempot
 - `lock_ttl` (por defecto `30`): vida, en segundos (> 0), del bloqueo que una solicitud mantiene sobre su clave mientras se ejecuta el endpoint. El bloqueo se renueva cada `lock_ttl / 3` segundos mientras la solicitud siga trabajando con él, así que el endpoint puede ejecutarse durante más tiempo que `lock_ttl`; `lock_ttl` solo limita cuánto tiempo un proceso caído o atascado mantiene bloqueada la clave. Pasado ese tiempo, un reintento con la misma clave vuelve a ejecutar el endpoint.
 - `on_cache_error` (por defecto `'hold_lock'`): qué ocurre con el bloqueo cuando el endpoint devolvió una respuesta que debía almacenarse en caché, pero no se confirmó que se almacenara, porque el backend lanzó una excepción o la solicitud se canceló entretanto (véase *Fallos del almacenamiento* más abajo). `'hold_lock'` intenta mantener el bloqueo hasta que expire `lock_ttl`, de modo que los reintentos en ese intervalo reciben `RequestInProgressException` (409) en lugar de volver a ejecutar el endpoint. `'release_lock'` intenta liberarlo de inmediato (fail-open: salvo que la respuesta sí se haya almacenado, un reintento vuelve a ejecutar el endpoint). Cualquiera de las dos solo actúa sobre un bloqueo que esta solicitud todavía tenga.
 - `required` (por defecto `True`): con `False`, una solicitud sin encabezado `Idempotency-Key` ejecuta el endpoint con normalidad, sin bloqueo ni caché, en lugar de lanzar `MissingKeyException` (400).
+
+### Cómo elegir `key_ttl`
+
+Un reintento obtiene la respuesta almacenada solo mientras está en caché, durante `key_ttl` segundos después de que la primera solicitud la almacenara. Una solicitud enviada más tarde con la misma `Idempotency-Key` vuelve a ejecutar el endpoint, como una solicitud nueva. Elija un `key_ttl` más largo que el tiempo dentro del cual sus clientes pueden volver a enviar una solicitud:
+
+- El valor por defecto, 1 hora, cubre los reintentos automáticos de un cliente y una solicitud enviada de nuevo tras una interrupción breve, p. ej., por un cliente que perdió la conexión durante unos minutos.
+- Para operaciones que no deben ejecutarse dos veces, como pagos y pedidos, use 24 horas y reserve memoria de Redis para ello como se muestra más abajo. A modo de comparación, la API de Stripe elimina las claves de idempotencia cuando tienen al menos 24 horas de antigüedad ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), y la utilidad de idempotencia de Powertools for AWS Lambda conserva sus registros durante 1 hora por defecto ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
+
+`key_ttl` se configura por endpoint, de modo que solo los endpoints que necesitan uno más largo lo pagan en memoria:
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**Memoria.** Redis guarda cada respuesta almacenada en caché en los últimos `key_ttl` segundos, por lo que ocupan aproximadamente:
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+Cuente solo las solicitudes que almacenan una respuesta: las reproducciones y las respuestas que no se almacenan en caché (véase `cache_status_codes`) no ocupan memoria. Si el tráfico varía, cuente las respuestas almacenadas en caché en el periodo de duración `key_ttl` con más actividad, en lugar de multiplicar una tasa por `key_ttl`. Una respuesta en caché ocupa más memoria que su cuerpo: idemptx almacena el cuerpo codificado en base64, lo que multiplica su tamaño por 4/3, en un registro JSON con el código de estado, los encabezados y la firma de la solicitud, y Redis añade su propia sobrecarga a cada clave. Medido con Redis 7.4 y 8.12, esto supuso 4/3 del cuerpo más hasta 1 KB aproximadamente, p. ej., de 3.6 a 3.8 KB para un cuerpo JSON de 2 KB. Para ver cuánto ocupan sus respuestas, ejecute `MEMORY USAGE` sobre algunas de las claves que almacena idemptx (`idempotency:cache:{...}` con el prefijo por defecto).
+
+Con cuerpos de 2 KB, contados como 4 KB cada uno (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB = 1024 MB):
+
+| Respuestas almacenadas en caché por segundo | `key_ttl=300` (5 min) | `key_ttl=3600` (1 h, por defecto) | `key_ttl=86400` (24 h) |
+|---|---|---|---|
+| 1 | 1.2 MB | 14 MB | 338 MB |
+| 10 | 12 MB | 141 MB | 3.3 GB |
+| 100 | 117 MB | 1.4 GB | 33 GB |
+
+Los bloqueos añaden poco: una clave pequeña por cada solicitud en curso. Deje a Redis margen de sobra por encima de la estimación y evite que desaloje las claves de idemptx: véase *Límite de memoria y desalojo* en [Compatibilidad con Redis](#-compatibilidad-con-redis).
+
+> ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x y 0.3.0rc1 conservaban las respuestas durante 300 segundos por defecto. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
 
 ### Bloqueo y concurrencia
 
@@ -181,6 +217,15 @@ idemptx usa el cliente que usted le pasa tal como está: nunca cambia su protoco
   | 8.x | 10 | ninguno | 5 s |
 
   Una solicitud renueva su bloqueo cada `lock_ttl / 3` segundos (10 s con el valor por defecto `lock_ttl=30`). Elija `socket_timeout` de modo que un comando, con todos sus reintentos, termine con holgura dentro de ese plazo: de lo contrario, una conexión atascada puede retrasar las renovaciones hasta que el bloqueo expire, y entonces un reintento con la misma clave ejecuta el endpoint por segunda vez. Los reintentos también hacen que una llamada a un Redis inaccesible tarde más en fallar, y `wait_timeout` no interrumpe una llamada. En lugar de depender de valores por defecto que cambian entre versiones, configure usted mismo `retry` y `socket_timeout` en el cliente.
+- **Límite de memoria y desalojo**: cada clave que almacena idemptx tiene un TTL (`key_ttl` para una respuesta en caché, `lock_ttl` para un bloqueo), de modo que, una vez que Redis alcanza `maxmemory`, cualquier `maxmemory-policy` salvo `noeviction` puede desalojarlas, incluidas las políticas `volatile-*`. Una respuesta desalojada permite que un reintento vuelva a ejecutar el endpoint. Un bloqueo desalojado permite que un reintento lo ejecute mientras la primera solicitud todavía lo está ejecutando; la primera solicitud registra `Lost idempotency lock ...` si su endpoint sigue ejecutándose en su siguiente renovación. En una prueba con Redis 7.4 y 8.12 llenos por encima de `maxmemory`, todas las políticas que desalojan desalojaron respuestas almacenadas, y todas salvo `allkeys-lfu` y `volatile-lfu` desalojaron también el bloqueo de una solicitud cuyo endpoint se estaba ejecutando, de modo que un reintento ejecutó el endpoint por segunda vez.
+
+  Con `noeviction`, Redis conserva todas las claves y, en su lugar, rechaza los comandos que pueden usar más memoria. Responde `OOM command not allowed when used memory > 'maxmemory'`, que redis-py lanza como `OutOfMemoryError`, una subclase de `ResponseError` (redis-py 4.5.5 lanza directamente `ResponseError`):
+
+  - Una solicitud que necesita el bloqueo falla con un `500` y no ejecuta el endpoint. Lo mismo ocurre con un reintento de una solicitud que todavía tiene su bloqueo: Redis también rechaza su `SET NX`, por lo que obtiene `500` en lugar de `409`.
+  - Las respuestas almacenadas se siguen reproduciendo.
+  - Una solicitud cuyo endpoint ya se está ejecutando conserva su bloqueo (renovarlo sigue funcionando), pero falla al almacenar su respuesta. Es un fallo del almacenamiento (véase *Fallos del almacenamiento* más arriba): el cliente recibe la respuesta de todos modos, el error se registra (`Could not confirm storing the response ...`) y se aplica `on_cache_error`, de modo que un reintento que llegue cuando el bloqueo haya expirado y Redis vuelva a tener espacio ejecuta de nuevo el endpoint.
+
+  Por lo tanto, use `maxmemory-policy noeviction` en el Redis que usa idemptx, idealmente un Redis solo para él: la política se aplica a todo el servidor, así que no puede compartirse con una caché que dependa del desalojo. Configure `maxmemory` con margen de sobra por encima de la estimación de [Cómo elegir `key_ttl`](#cómo-elegir-key_ttl), y emita una alerta mucho antes de que `used_memory` (en `INFO memory`) lo alcance; `evicted_keys` (en `INFO stats`) debe mantenerse en 0. Redis usa `noeviction` por defecto, pero un servidor configurado como caché puede no hacerlo, y el grupo de parámetros por defecto de Amazon ElastiCache usa `volatile-lru` ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)): compruebe `CONFIG GET maxmemory-policy` o la configuración de su servicio.
 - **Sin pruebas ni soporte**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), el parser hiredis y el almacenamiento en caché del lado del cliente. En Redis Cluster en particular, el mecanismo alternativo `WATCH`/`MULTI` no funciona, y los scripts de bloqueo necesitan que la entrada de caché y el bloqueo de una solicitud estén en la misma ranura (slot): para ello, las claves ponen la clave de idempotencia en una etiqueta hash (hash tag) `{...}`, lo que deja de funcionar con un `prefix` que contenga `{` o `}`. No use llaves en `prefix`.
 
 ---
@@ -232,7 +277,7 @@ Una respuesta reproducida lleva los encabezados con los que se almacenó, por lo
 
 El bloqueo es una concesión temporal: dura `lock_ttl` a menos que la solicitud que lo tiene lo renueve a tiempo. idemptx inicia el endpoint solo mientras la concesión de su solicitud es válida, pero una concesión no puede hacer que los efectos secundarios del endpoint ocurran exactamente una vez. Si algo nunca debe ocurrir dos veces (cobrar una tarjeta, enviar un pedido), garantícelo también en el sistema que almacena ese efecto secundario, por ejemplo con una restricción de unicidad sobre la clave de idempotencia en la misma transacción de base de datos, o con fencing tokens que compruebe ese sistema.
 
-- **Un bloqueo perdido permite que se ejecute una segunda solicitud.** Si el bloqueo desaparece mientras se ejecuta el endpoint, un reintento con la misma clave vuelve a ejecutar el endpoint, al mismo tiempo. Esto ocurre cuando Redis pierde el bloqueo (un reinicio sin persistencia, una conmutación por error a una réplica que no lo había recibido, un desalojo por `maxmemory`), cuando Redis está inaccesible durante más tiempo del que le queda de vida al bloqueo, cuando otra cosa borra el bloqueo, o cuando el proceso se atasca (una pausa larga, un bucle de eventos bloqueado, una conexión de Redis atascada) durante más tiempo del que le permite renovar la concesión a tiempo. idemptx registra el bloqueo perdido (`Lost idempotency lock ...`), y la solicitud que lo perdió no almacena su respuesta mientras otra solicitud tenga el bloqueo o haya almacenado una.
+- **Un bloqueo perdido permite que se ejecute una segunda solicitud.** Si el bloqueo desaparece mientras se ejecuta el endpoint, un reintento con la misma clave vuelve a ejecutar el endpoint, al mismo tiempo. Esto ocurre cuando Redis pierde el bloqueo (un reinicio sin persistencia, una conmutación por error a una réplica que no lo había recibido, un desalojo por `maxmemory`), cuando Redis está inaccesible durante más tiempo del que le queda de vida al bloqueo, cuando otra cosa borra el bloqueo, o cuando el proceso se atasca (una pausa larga, un bucle de eventos bloqueado, una conexión de Redis atascada) durante más tiempo del que le permite renovar la concesión a tiempo. idemptx registra el bloqueo perdido (`Lost idempotency lock ...`), y la solicitud que lo perdió no almacena su respuesta mientras otra solicitud tenga el bloqueo o haya almacenado una. Para evitar que Redis desaloje los bloqueos, véase *Límite de memoria y desalojo* en [Compatibilidad con Redis](#-compatibilidad-con-redis).
 - **La última comprobación antes de que empiece el endpoint es local.** Una solicitud confirma su bloqueo con el backend antes de iniciar el endpoint. Un endpoint `def` normal que después espera un hilo de trabajo se vuelve a comprobar cuando lo obtiene, pero solo con lo que la solicitud sabe por sí misma: cuándo tuvo éxito su última renovación y si alguna renovación encontró que el bloqueo había desaparecido. Un bloqueo borrado de Redis entretanto no se detecta ahí.
 - **`wait_timeout=0` (el valor por defecto) nunca reclama una clave por segunda vez.** Si la concesión se pierde antes de que empiece el endpoint, la solicitud reproduce una respuesta almacenada o responde `409`. `wait_timeout` solo limita cuánto tiempo espera una solicitud a otra; no interrumpe una llamada al backend (véase *Los reintentos y los tiempos de espera* en [Compatibilidad con Redis](#-compatibilidad-con-redis)).
 - **Una respuesta perdida de Redis deja el resultado sin determinar.** Una escritura en caché o una liberación que lanza una excepción, o que informa de que no cambió nada, no prueba que no se haya cambiado nada: la respuesta puede haberse almacenado, o el bloqueo haberse liberado, por el comando cuya respuesta se perdió. Liberar o mantener el bloqueo cuando termina una solicitud se hace en la medida de lo posible (best effort) y lleva como máximo 5 segundos.

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e47e32f19639cf7528ff3808e115fd78d021f2e5820a188cd746ccf1488d0ef5 -->
+<!-- source: README.md sha256:f7eb0b1061d95f25b1b645dc1526e2bb5c1508496e597a6173ec209d9d1c9077 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -89,7 +89,7 @@ async def create_order(request: Request):
 ```python
 @idempotent(
     storage_backend=redis_backend,
-    key_ttl=60,
+    key_ttl=86400,
     required=True,
     wait_timeout=3.0,
     validate_signature=True,
@@ -102,7 +102,7 @@ async def create_order(request: Request):
 
 这个示例按照 `idempotent()` 参数的顺序列出了所有选项。
 
-- `key_ttl`（默认 `3600`，即 1 小时）：已完成的响应保留在缓存中以供重放的秒数。必须大于 0。
+- `key_ttl`（默认 `3600`，即 1 小时）：已完成的响应保留在缓存中以供重放的秒数。必须大于 0。参见[如何选择 `key_ttl`](#如何选择-key_ttl)。
 - `wait_timeout`（默认 `0`）：当另一个请求持有同一个键的锁时，最多等待这么多秒（每 0.1 秒检查一次）：该请求的缓存响应一出现就立即重放；如果那个请求释放了键却没有缓存任何响应（它失败了，或者它的响应不会被缓存），本请求会接管这个键并执行端点。`0` 会立即以 `RequestInProgressException`（409）响应；等待结束时另一个请求仍持有锁的，也是如此。
 - `validate_signature`（默认 `True`）：将请求的哈希与该键存储的哈希进行比较，两者不同时抛出 `ConflictRequestException`（422）。哈希涵盖 HTTP 方法、路径、按名称排序的查询参数、原始请求体字节，以及 `signature_headers` 中列出的请求头。设为 `False` 时不计算哈希，任何复用某个键的请求都会拿到缓存的响应，无论是谁发送的。
 - `signature_headers`（默认 `('authorization', 'cookie')`）：纳入签名的请求头（不区分大小写）。使用默认值时，其他用户复用某个键会得到 422，而不是第一个用户的响应。缩减这个列表之前，请先阅读下文“限制”中的“用户之间的隔离”，并加入你的客户端用于身份验证的其他任何请求头。它必须是由名称组成的序列，不能是单个字符串。
@@ -110,6 +110,42 @@ async def create_order(request: Request):
 - `lock_ttl`（默认 `30`）：端点执行期间，请求对其键所持有的锁的存活时间，单位为秒（须大于 0）。只要请求仍在处理，锁就会每 `lock_ttl / 3` 秒续期一次，因此端点的执行时间可以超过 `lock_ttl`；`lock_ttl` 只限定崩溃或卡住的进程最多让这个键保持锁定多久。在那之后，用同一个键重试会再次执行端点。
 - `on_cache_error`（默认 `'hold_lock'`）：端点返回了要缓存的响应，但无法确认响应已存储时（因为后端抛出了异常，或者请求在此期间被取消，参见下文“存储失败”），锁如何处理。`'hold_lock'` 会尝试保留锁直到 `lock_ttl` 到期，因此在这段时间内的重试会得到 `RequestInProgressException`（409），而不是再次执行端点。`'release_lock'` 会尝试立即释放锁（fail-open：除非响应实际上已经存储，否则重试会再次执行端点）。两者都只作用于本请求仍持有的锁。
 - `required`（默认 `True`）：设为 `False` 时，没有 `Idempotency-Key` 请求头的请求会照常执行端点，不加锁也不缓存，而不是抛出 `MissingKeyException`（400）。
+
+### 如何选择 `key_ttl`
+
+只有在响应仍在缓存中时，也就是第一个请求存储响应后的 `key_ttl` 秒内，重试才能拿到已存储的响应。之后再用同一个 `Idempotency-Key` 发送的请求会作为新请求，再次执行端点。请选择比客户端可能再次发送请求的时间更长的 `key_ttl`：
+
+- 默认的 1 小时覆盖客户端的自动重试，以及短暂中断后再次发送的请求，例如断线了几分钟的客户端发送的请求。
+- 对于绝不能执行两次的操作，例如支付和订单，请使用 24 小时，并按下文所示为它预留 Redis 内存。作为对比，Stripe 的 API 会在幂等键存在至少 24 小时后将其删除（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)），而 Powertools for AWS Lambda 的幂等性工具默认将记录保留 1 小时（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
+
+`key_ttl` 按端点设置，因此只有需要更长 `key_ttl` 的端点才会为此多占用内存：
+
+```python
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60)  # 24 hours
+async def create_payment(request: Request):
+    return {'status': 'paid'}
+```
+
+**内存用量**：Redis 会保存最近 `key_ttl` 秒内缓存的每个响应，因此它们大约占用：
+
+```text
+memory ≈ responses cached per second × memory per response × key_ttl
+```
+
+只统计会存储响应的请求：重放，以及不会被缓存的响应（参见 `cache_status_codes`），都不占用内存。如果流量有波动，请统计最繁忙的、长度为 `key_ttl` 的时间段内缓存的响应数，而不是用速率乘以 `key_ttl`。缓存的响应占用的内存比它的响应体多：idemptx 以 base64 编码存储响应体，使其变为原来的 4/3 倍，并把它放在一条包含状态码、响应头和请求签名的 JSON 记录中，而 Redis 还会为每个键加上自身的开销。用 Redis 7.4 和 8.12 实测，结果是响应体的 4/3 再加上最多约 1 KB，例如 2 KB 的 JSON 响应体占用 3.6 到 3.8 KB。要查看你的响应占用多少内存，请对 idemptx 存储的几个键（使用默认前缀时为 `idempotency:cache:{...}`）执行 `MEMORY USAGE`。
+
+响应体为 2 KB、每条按 4 KB 计算时（1 KB = 1024 字节，1 MB = 1024 KB，1 GB = 1024 MB）：
+
+| 每秒缓存的响应数 | `key_ttl=300`（5 分钟） | `key_ttl=3600`（1 小时，默认） | `key_ttl=86400`（24 小时） |
+|---|---|---|---|
+| 1 | 1.2 MB | 14 MB | 338 MB |
+| 10 | 12 MB | 141 MB | 3.3 GB |
+| 100 | 117 MB | 1.4 GB | 33 GB |
+
+锁占用的内存很少：每个处理中的请求一个小键。请在估算值之上为 Redis 留出充足的余量，并防止它淘汰 idemptx 的键：参见 [Redis 兼容性](#-redis-兼容性)中的“内存上限与淘汰”。
+
+> ⚠️ 0.3.0 的行为变更：0.2.x 和 0.3.0rc1 默认将响应保留 300 秒。采用新的默认值后，在升级后一小时内，Redis 保存的缓存响应最多会变为原来的 12 倍。请确保它有足够的空间，或者传入 `key_ttl=300` 以保留旧的默认值。
 
 ### 锁与并发
 
@@ -181,6 +217,15 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
   | 8.x | 10 | 无 | 5 秒 |
 
   请求每 `lock_ttl / 3` 秒续期一次锁（默认 `lock_ttl=30` 时为 10 秒）。请选择合适的 `socket_timeout`，使一条命令连同所有重试都能远在这段时间内结束：否则卡住的连接可能拖住续期，直到锁过期，之后用同一个键重试就会第二次执行端点。重试还会让对无法连接的 Redis 的调用拖得更久才失败，而 `wait_timeout` 不会提前中止调用。与其依赖在不同版本之间会变化的默认值，不如自己在客户端上设置 `retry` 和 `socket_timeout`。
+- **内存上限与淘汰**：idemptx 存储的每个键都有 TTL（缓存的响应是 `key_ttl`，锁是 `lock_ttl`），因此一旦 Redis 达到 `maxmemory`，除 `noeviction` 以外的任何 `maxmemory-policy` 都可能淘汰它们，`volatile-*` 策略也不例外。响应被淘汰后，重试会再次执行端点。锁被淘汰后，重试会在第一个请求仍在执行端点时执行端点；如果第一个请求的端点在下一次续期时仍在执行，第一个请求会记录 `Lost idempotency lock ...`。在把 Redis 7.4 和 8.12 填充到超过 `maxmemory` 的测试中，每一种会淘汰键的策略都淘汰了已存储的响应，而且除 `allkeys-lfu` 和 `volatile-lfu` 之外，也都淘汰了端点正在执行的请求的锁，导致重试第二次执行了端点。
+
+  使用 `noeviction` 时，Redis 会保留每个键，转而拒绝可能使用更多内存的命令。它会回复 `OOM command not allowed when used memory > 'maxmemory'`，redis-py 会将其作为 `OutOfMemoryError` 抛出，这是一种 `ResponseError`（redis-py 4.5.5 抛出的是普通的 `ResponseError`）：
+
+  - 需要获取锁的请求会以 `500` 失败，不会执行端点。对仍持有锁的请求进行的重试也是如此：Redis 同样会拒绝它的 `SET NX`，因此它得到的是 `500` 而不是 `409`。
+  - 已存储的响应仍会重放。
+  - 端点已在执行的请求会保有它的锁（续期仍然有效），但存储它的响应会失败。这属于存储失败（参见上文“存储失败”）：客户端仍会收到响应，错误会被记录到日志（`Could not confirm storing the response ...`），并适用 `on_cache_error`，因此在锁过期且 Redis 重新有空间之后才到达的重试，会再次执行端点。
+
+  因此，请在 idemptx 使用的 Redis 上使用 `maxmemory-policy noeviction`，最好是 idemptx 专用的 Redis：该策略作用于整个服务器，因此无法与依赖淘汰的缓存共用同一个服务器。设置 `maxmemory` 时，请在[如何选择 `key_ttl`](#如何选择-key_ttl) 的估算值之上留出充足的余量，并在 `used_memory`（见 `INFO memory`）达到它之前及早告警；`evicted_keys`（见 `INFO stats`）必须保持为 0。Redis 默认使用 `noeviction`，但配置为缓存用途的服务器可能不是，而 Amazon ElastiCache 的默认参数组使用 `volatile-lru`（[Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)）：请检查 `CONFIG GET maxmemory-policy`，或者你所用服务的设置。
 - **未经测试、不受支持**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis 解析器以及客户端缓存。特别是在 Redis Cluster 上，`WATCH`/`MULTI` 回退方案无法工作，而且锁脚本要求一个请求的缓存条目和锁位于同一个哈希槽（slot）：为此，键会把幂等键放在 `{...}` 哈希标签（hash tag）中，而包含 `{` 或 `}` 的 `prefix` 会破坏这一点。`prefix` 中请不要使用花括号。
 
 ---
@@ -232,7 +277,7 @@ async def create_something(request: Request):
 
 锁是一种租约：除非持有它的请求及时续期，否则它只存活 `lock_ttl`。idemptx 只在请求的租约有效时才启动端点，但租约无法让端点的副作用恰好只发生一次。如果某件事绝不能发生两次（从银行卡扣款、发货），请同时在存储该副作用的系统中强制保证，例如在同一个数据库事务中对幂等键设置唯一约束，或者使用由该系统检查的 fencing token。
 
-- **锁丢失时，第二个请求就会执行**。如果锁在端点执行期间消失，用同一个键重试会在同一时间再次执行端点。以下情况会导致这种结果：Redis 丢失了锁（未开启持久化时重启、故障转移到尚未收到该锁的副本、在 `maxmemory` 下被淘汰）、Redis 无法连接的时间超过锁的剩余存活时间、有其他程序删除了锁，或者进程卡住（长时间暂停、事件循环被阻塞、Redis 连接卡住）太久而来不及续期租约。idemptx 会记录丢失的锁（`Lost idempotency lock ...`），而丢失锁的请求，在另一个请求持有锁或已存储响应时，不会存储自己的响应。
+- **锁丢失时，第二个请求就会执行**。如果锁在端点执行期间消失，用同一个键重试会在同一时间再次执行端点。以下情况会导致这种结果：Redis 丢失了锁（未开启持久化时重启、故障转移到尚未收到该锁的副本、在 `maxmemory` 下被淘汰）、Redis 无法连接的时间超过锁的剩余存活时间、有其他程序删除了锁，或者进程卡住（长时间暂停、事件循环被阻塞、Redis 连接卡住）太久而来不及续期租约。idemptx 会记录丢失的锁（`Lost idempotency lock ...`），而丢失锁的请求，在另一个请求持有锁或已存储响应时，不会存储自己的响应。要防止 Redis 淘汰锁，参见 [Redis 兼容性](#-redis-兼容性)中的“内存上限与淘汰”。
 - **端点开始前的最后一次检查只在本地进行**。请求在启动端点之前，会向后端确认它的锁。普通 `def` 端点如果之后还要等待工作线程，在获得线程时会再检查一次，但只依据请求自己掌握的信息：它最后一次续期成功的时间，以及是否有某次续期发现锁已不存在。在此期间从 Redis 删除的锁，在那里不会被发现。
 - **`wait_timeout=0`（默认）绝不会第二次获取同一个键**。如果租约在端点开始之前就丢失，请求会重放已存储的响应，或者返回 `409`。`wait_timeout` 只限定一个请求等待另一个请求的时间上限；它不会提前中止后端调用（参见 [Redis 兼容性](#-redis-兼容性)中的“重试和超时”）。
 - **回复丢失时，结果无法确定**。抛出异常、或者报告没有做任何修改的缓存写入或释放，并不能证明什么都没有改变：回复丢失的那条命令，可能已经存储了响应，或者释放了锁。请求结束时释放或保留锁是尽力而为，最多用时 5 秒。
