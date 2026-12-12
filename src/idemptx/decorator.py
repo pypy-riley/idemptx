@@ -52,7 +52,9 @@ so that requests with different scopes never share a lock or a cached response. 
 an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request and nothing else, so it reads an
 identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``. It
 must take the Request as its only parameter (``*args`` and ``**kwargs`` aside), or `@idempotent` raises TypeError when
-it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure.
+it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure, or
+bind them by keyword with ``functools.partial``, e.g. ``partial(scope, prefix='user-v1')`` for ``def scope(request,
+prefix)``.
 
 A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
 worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
@@ -1244,12 +1246,14 @@ def idempotent(
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
             that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object
             that is not callable, or a callable that the request cannot be passed to by position, or that has
-            another parameter (``*args`` and ``**kwargs`` aside), whatever its default or annotation, so that a
-            FastAPI marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would not
-            resolve, cannot be among them. Annotations are never read. This holds for what ``inspect`` reads, as it
-            is and as ``functools.wraps`` describes it, and for the code that runs, whatever its ``__signature__``
-            says: a wrapper and each function it wraps, the function of a ``partial`` with what it binds, the
-            ``__call__`` of an object. Also if a ``partial`` or a method binds such a marker.
+            another parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds by keyword
+            aside), whatever its default or annotation, so that a FastAPI marker such as ``Depends(...)``,
+            ``Header()`` or a pydantic ``Field()``, which idemptx would not resolve, cannot be among them.
+            Annotations play no part in it. This holds for the code that runs, whatever its ``__signature__`` says: a
+            wrapper and each function it wraps, the function of a ``partial`` with what it binds, the ``__call__`` of
+            an object; and for what ``inspect`` reads, as it is and as ``functools.wraps`` describes it, unless an
+            object on the way has a ``__call__`` that is not a plain function, which ``inspect`` misreads on Python
+            3.10. Also if a ``partial`` or a method binds such a marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 

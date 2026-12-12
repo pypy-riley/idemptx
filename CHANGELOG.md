@@ -18,11 +18,13 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   own limiter (at most 40 per event loop), not in the threadpool of endpoints. An `HTTPException` it raises is passed
   on; any other exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, fails the request
   with a `RuntimeError` (a `500`) and logs one error without the scope, the exception's message or the request's path.
-  The decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args` and
-  `**kwargs` aside): `Depends(...)`, a class, or a function with any other parameter, whatever its default or
-  annotation, so that a FastAPI marker such as `Header()`, `Depends(...)` or a pydantic `Field()`, which idemptx would
-  not resolve, can never be among them; also behind `functools.wraps`, in a `partial`, which must not bind such a
-  marker either, and in the `__call__` of an object. Give `key_scope` other values through a closure. See
+  The decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`,
+  `**kwargs` and those that a `functools.partial` binds by keyword aside): `Depends(...)`, a class, or a function with
+  any other parameter, whatever its default or annotation, so that a FastAPI marker such as `Header()`, `Depends(...)`
+  or a pydantic `Field()`, which idemptx would not resolve, can never be among them; also behind `functools.wraps`, in
+  a `partial` and in the `__call__` of an object. Give `key_scope` other values through a closure, or bind them by
+  keyword with `functools.partial`, e.g. `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`; a
+  `partial` must not bind a FastAPI marker either. See
   [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
 - `KeyScope`, the type of `key_scope`, exported from `idemptx`.
 

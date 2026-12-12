@@ -1,32 +1,34 @@
 """
 The check that `@idempotent` runs on `key_scope` when it is applied: that key_scope is a function that takes the Request
-as its only parameter.
+as its only parameter, but for those that a partial binds by keyword.
 
 idemptx calls key_scope with the Request alone and, unlike FastAPI for a dependency, resolves none of its parameters. A
 parameter with Depends(...), Header(), a pydantic Field() or another FastAPI marker as its default or in Annotated[...]
 would keep the marker as its value, the same for every request, and so would a scope built from it. Rather than read
 annotations, which can say that in more ways than a check could follow (aliases, strings, names imported only for type
-checking), the check refuses every parameter but the one the Request goes to, whatever its default or annotation. It
-looks at the code that runs, not only at what a signature claims, and each of these must be callable with one
-positional argument, with no other named parameter (*args and **kwargs are fine):
+checking), the check refuses every parameter but the one the Request goes to, whatever its default or annotation, unless
+a partial binds it by keyword: idemptx then never leaves it to its default, and the value bound is checked instead. It
+looks at the code that runs, not only at what a signature claims, and each of these must be callable with one positional
+argument, with no other named parameter but those bound by keyword (*args and **kwargs are fine):
 
-- the signature inspect reads for key_scope, as it is and as functools.wraps describes it, without evaluating
-  annotations, when inspect can read it, and unless a callable object on the way has a `__call__` that is not a plain
-  function (a classmethod, a staticmethod, a partial, another callable object...): inspect on Python 3.10 reads such a
-  `__call__` without its first parameter, and the code alone decides for it then, on every version of Python;
+- the signature inspect reads for key_scope, as it is and as functools.wraps describes it, with the names in its
+  annotations that cannot be resolved left as forward references, when inspect can read it, and unless a callable object
+  on the way has a `__call__` that is not a plain function (a classmethod, a staticmethod, a partial, another callable
+  object...): inspect on Python 3.10 reads such a `__call__` without its first parameter, and the code alone decides for
+  it then, on every version of Python;
 - the signature that the code of each function behind key_scope declares (not its `__signature__`), with what is bound
   on the way: through partials and what they bind, bound methods, the `__call__` of callable objects in its every form,
   and each function of a `__wrapped__` chain.
 
-No value that a partial or a method binds on the way may be a FastAPI marker, and nothing on the way may be a class. A
-builtin whose signature cannot be read is called as it is. The messages of the TypeErrors hold no repr of key_scope or
-of what it binds.
+No value that a partial (by position or by keyword) or a method binds on the way may be a FastAPI marker, and nothing on
+the way may be a class. A builtin whose signature cannot be read is called as it is. The messages of the TypeErrors hold
+no repr of key_scope or of what it binds.
 """
 
 import inspect
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -45,8 +47,8 @@ FASTAPI_MARKERS: tuple[type, ...] = (params.Depends, params.FieldInfo)  # type: 
 # Calls followed at most (partials, methods, __call__ and __wrapped__), against cycles.
 _MAX_STEPS = 64
 
-# From Python 3.14, inspect.signature() evaluates annotations unless told otherwise, and raises NameError for a name
-# imported only for type checking: FORWARDREF leaves such a name as it is.
+# From Python 3.14, inspect.signature() evaluates annotations when it reads them, and raises NameError for a name
+# imported only for type checking unless asked for FORWARDREF, which makes such a name a ForwardRef.
 _SIGNATURE_OPTIONS: dict[str, Any] = {}
 if sys.version_info >= (3, 14):
     _SIGNATURE_OPTIONS['annotation_format'] = annotationlib.Format.FORWARDREF
@@ -63,11 +65,12 @@ _NOT_A_CLASS = (
     'instance whose __call__ takes the Request.'
 )
 _ONE_PARAMETER = (
-    'key_scope must take the Request as its only parameter (it may also take *args and **kwargs): idemptx calls it '
-    'with the Request alone and resolves none of its other parameters, so one with Depends(...), Header(...) or '
-    'another FastAPI parameter as its default or in Annotated[...] would stay the same for every request. Have a '
-    'dependency put the verified identity in request.state and read it there, and give key_scope any other value '
-    'through a closure or a factory function.'
+    'key_scope must take the Request as its only parameter (it may also take *args, **kwargs and parameters that a '
+    'functools.partial binds by keyword): idemptx calls it with the Request alone and resolves none of its other '
+    'parameters, so one with Depends(...), Header(...) or another FastAPI parameter as its default or in '
+    'Annotated[...] would stay the same for every request. Have a dependency put the verified identity in '
+    'request.state and read it there, and give key_scope any other value through a closure, or bind it by keyword '
+    'with functools.partial.'
 )
 _BINDS_A_MARKER = (
     'key_scope is not a FastAPI dependency: a partial or a method binds Depends(...), Header(...) or another FastAPI '
@@ -100,9 +103,23 @@ def check_key_scope(key_scope: object) -> None:
     if code.calls_a_class:
         raise TypeError(_NOT_A_CLASS)
     claims = [] if code.has_a_call_inspect_may_misread else _claimed_signatures(key_scope)
-    signatures = [*claims, *code.signatures]
+    signatures = [*(_without(code.keywords, claim) for claim in claims), *code.signatures]
     if not all(signature is not None and _takes_the_request_alone(signature) for signature in signatures):
         raise TypeError(_ONE_PARAMETER)
+
+
+def _without(keywords: Collection[str], signature: inspect.Signature) -> inspect.Signature:
+    """
+    signature without the parameters that a partial binds by keyword, which it shows as keyword-only parameters with
+    the value bound as their default: idemptx never passes them, and the values bound are checked for markers.
+    """
+    return signature.replace(
+        parameters=[
+            parameter
+            for parameter in signature.parameters.values()
+            if parameter.kind is not inspect.Parameter.KEYWORD_ONLY or parameter.name not in keywords
+        ]
+    )
 
 
 def _takes_the_request_alone(signature: inspect.Signature) -> bool:
@@ -116,10 +133,11 @@ def _takes_the_request_alone(signature: inspect.Signature) -> bool:
 
 def _claimed_signatures(key_scope: Callable[..., Any]) -> list[inspect.Signature]:
     """
-    The signatures inspect reads for key_scope, as it is and as functools.wraps describes it, without evaluating
-    annotations. One that inspect cannot read, such as a `__signature__` that is not a Signature, is left out, and that
-    is safe: what a signature claims is never called, and the signatures of the code that runs, which _CodeBehind
-    reads from `__code__` and the arguments bound on the way, decide whether key_scope takes the Request alone.
+    The signatures inspect reads for key_scope, as it is and as functools.wraps describes it, with the names in their
+    annotations that cannot be resolved left as forward references. One that inspect cannot read, such as a
+    `__signature__` that is not a Signature, is left out, and that is safe: what a signature claims is never called, and
+    the signatures of the code that runs, which _CodeBehind reads from `__code__` and the arguments bound on the way,
+    decide whether key_scope takes the Request alone.
     """
     signatures = []
     for follow_wrapped in (False, True):
@@ -149,6 +167,7 @@ class _CodeBehind:
         # arguments bound on the way to it; None where they do not fit, or where it cannot be called.
         self.signatures: list[inspect.Signature | None] = []
         self.bound_values: list[object] = []
+        self.keywords: set[str] = set()  # the names that partials on the way bind by keyword
         self.calls_a_class = False
         # Whether a callable object on the way has a __call__ that is not a plain function: Python 3.10's
         # inspect.signature() drops its first parameter, the Request, and would refuse it there alone.
@@ -170,6 +189,7 @@ class _CodeBehind:
         elif isinstance(target, partial) and type(target).__call__ is partial.__call__:
             # Called with what it binds first, and what it binds by keyword unless the call passes it.
             self.bound_values.extend((*target.args, *target.keywords.values()))
+            self.keywords.update(target.keywords)
             self._pending.append(_Call(target.func, (*target.args, *args), {**target.keywords, **kwargs}))
         elif isinstance(target, types.MethodType):
             self.bound_values.append(target.__self__)
@@ -216,11 +236,12 @@ def _code_signature(
 ) -> inspect.Signature | None:
     """
     The signature that the code of function declares, without its `__signature__`, its `__wrapped__` or its annotations
-    (which Python 3.14+ would evaluate), with args and kwargs bound as a partial binds them; None if they do not fit it.
+    (which Python 3.14+ would evaluate), with args and kwargs bound as a partial binds them, and without the parameters
+    bound by keyword; None if they do not fit it.
     """
     code_only = types.FunctionType(function.__code__, function.__globals__, closure=function.__closure__)
     try:
-        return inspect.signature(partial(code_only, *args, **kwargs))
+        return _without(kwargs, inspect.signature(partial(code_only, *args, **kwargs)))
     except ValueError:
         return None
 
@@ -253,14 +274,15 @@ def _builtin_signature(
 ) -> list[inspect.Signature | None]:
     """
     The signature of a callable whose code is not written in Python, with args and kwargs bound as a partial binds
-    them: [None] if they do not fit it, and [] if inspect cannot read it, a builtin then called as it is.
+    them, and without the parameters bound by keyword: [None] if they do not fit it, and [] if inspect cannot read it, a
+    builtin then called as it is.
     """
     try:
         inspect.signature(builtin)
     except Exception:
         return []
     try:
-        return [inspect.signature(partial(builtin, *args, **kwargs))]
+        return [_without(kwargs, inspect.signature(partial(builtin, *args, **kwargs)))]
     except ValueError:
         return [None]
 

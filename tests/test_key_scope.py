@@ -1478,6 +1478,18 @@ def scope_with_option(request: Request, option: object = None) -> str:
     return f'user-v1:{option}'
 
 
+def scope_with_prefix(request: Request, prefix: str) -> str:
+    return f'{prefix}{user_scope(request)}'
+
+
+def scope_with_keyword_only_prefix(request: Request, *, prefix: str) -> str:
+    return f'{prefix}{user_scope(request)}'
+
+
+def scope_with_two_prefixes(request: Request, first: str, second: str) -> str:
+    return f'{first}{second}{user_scope(request)}'
+
+
 def scope_with_unreadable_signature(request: Request) -> str:
     return user_scope(request)
 
@@ -1603,6 +1615,14 @@ class CallIsAStaticPartial:
 
 class CallIsAStaticPartialWithAnOption:
     __call__ = staticmethod(partial(scope_with_option))
+
+
+class CallIsAStaticKeywordPartial:
+    __call__ = staticmethod(partial(scope_with_prefix, prefix='v2-'))
+
+
+class CallIsAStaticKeywordPartialBindingDepends:
+    __call__ = staticmethod(partial(scope_with_option, option=Depends(authenticate)))
 
 
 class CallIsAPartialWithMarker:
@@ -1743,11 +1763,31 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
         ),
         pytest.param(lambda: scope_with_self_referencing_annotation, ONE_PARAMETER, id='self-referencing-annotation'),
         pytest.param(lambda: partial(scope_taking_one_argument, 1, 2), ONE_PARAMETER, id='partial-binding-too-many'),
+        # A partial may bind the other parameters by keyword, all of them, and not the Request, nor one before it.
         pytest.param(
-            lambda: partial(scope_with_two_parameters, arguments={'user': 'alice'}),
+            lambda: partial(scope_with_two_prefixes, first='a-'),
             ONE_PARAMETER,
-            id='partial-binding-a-keyword',
+            id='partial-binding-one-of-two-by-keyword',
         ),
+        pytest.param(
+            lambda: partial(scope_taking_user_first, user='alice'),
+            ONE_PARAMETER,
+            id='partial-binding-the-parameter-before-the-request-by-keyword',
+        ),
+        pytest.param(
+            lambda: partial(scope_with_prefix, request=None), ONE_PARAMETER, id='partial-binding-the-request-by-keyword'
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_with_two_prefixes, first='a-')),
+            ONE_PARAMETER,
+            id='nested-partials-binding-one-of-two-by-keyword',
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_after_two_prefixes, 'a-'), second='b-'),
+            ONE_PARAMETER,
+            id='keyword-after-position-binding-the-parameter-before-the-request',
+        ),
+        pytest.param(lambda: partial(sorted, key=len), ONE_PARAMETER, id='partial-of-builtin-binding-one-keyword'),
         pytest.param(lambda: partial(len, 'x'), ONE_PARAMETER, id='partial-of-builtin-binding-its-parameter'),
         pytest.param(lambda: partial(len, 'x', 'y'), ONE_PARAMETER, id='partial-of-builtin-binding-too-many'),
         # A parameter with a FastAPI marker, wherever the marker is: an extra parameter all the same.
@@ -1845,6 +1885,29 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
             BINDS_A_MARKER,
             id='nested-partials-binding-header-by-keyword',
         ),
+        pytest.param(
+            lambda: partial(partial(scope_with_two_prefixes, first=Header()), second='b-'),
+            BINDS_A_MARKER,
+            id='nested-keyword-partials-binding-header-inside',
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_with_two_prefixes, first='a-'), second=Depends(authenticate)),
+            BINDS_A_MARKER,
+            id='nested-keyword-partials-binding-depends-outside',
+        ),
+        pytest.param(
+            lambda: partial(scope_with_keyword_only_prefix, prefix=Query('v2-')),
+            BINDS_A_MARKER,
+            id='partial-binding-query-to-a-keyword-only-parameter',
+        ),
+        pytest.param(
+            lambda: partial(TakesTheRequestAndAnOption(), option=Security(authenticate)),
+            BINDS_A_MARKER,
+            id='partial-of-callable-object-binding-security-by-keyword',
+        ),
+        pytest.param(
+            CallIsAStaticKeywordPartialBindingDepends, BINDS_A_MARKER, id='call-is-keyword-partial-binding-depends'
+        ),
         pytest.param(CallIsAPartialBindingAMarker, BINDS_A_MARKER, id='call-is-partial-binding-header'),
         pytest.param(
             lambda: types.MethodType(scope_taking_user_first, Header()), BINDS_A_MARKER, id='method-bound-to-header'
@@ -1917,6 +1980,22 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(make_scope('user-v1'), id='closure'),
         pytest.param(partial(lambda prefix, request: f'{prefix}{user_scope(request)}', 'v2-'), id='partial-prefix'),
         pytest.param(partial(partial(scope_after_two_prefixes, 'a-'), 'b-'), id='nested-partials-prefixes'),
+        # Partials that bind the other parameters by keyword, whatever their defaults, with values that are no markers.
+        pytest.param(partial(scope_with_prefix, prefix='v2-'), id='keyword-partial'),
+        pytest.param(partial(scope_with_keyword_only_prefix, prefix='v2-'), id='keyword-partial-of-keyword-only'),
+        pytest.param(partial(scope_with_two_prefixes, first='a-', second='b-'), id='keyword-partial-binding-two'),
+        pytest.param(partial(partial(scope_with_two_prefixes, first='a-'), second='b-'), id='nested-keyword-partials'),
+        pytest.param(
+            partial(partial(scope_with_prefix_and_header, 'tenant-v1'), x_tenant_id='acme'), id='position-then-keyword'
+        ),
+        pytest.param(partial(scope_with_option, option='v2'), id='keyword-partial-over-a-default'),
+        pytest.param(
+            partial(scope_with_header_default, x_tenant_id='acme'), id='keyword-partial-over-a-header-default'
+        ),
+        pytest.param(partial(scope_with_two_parameters, arguments={'user': 'alice'}), id='keyword-partial-of-a-dict'),
+        pytest.param(partial(TakesTheRequestAndAnOption(), option='v2'), id='keyword-partial-of-callable-object'),
+        pytest.param(partial(forwarding(scope_with_prefix), prefix='v2-'), id='keyword-partial-of-decorated-function'),
+        pytest.param(CallIsAStaticKeywordPartial(), id='call-is-static-keyword-partial'),
         pytest.param(wraps(user_scope)(lambda *args, **kwargs: user_scope(*args, **kwargs)), id='wraps-forwarding'),
         pytest.param(forwarding(user_scope), id='decorator-forwarding'),
         pytest.param(ScopeMethods().scope, id='method'),
@@ -2000,11 +2079,16 @@ def scope_with(marker, place: str):
 @pytest.mark.parametrize('place', ['default', 'annotated'])
 @pytest.mark.parametrize('marker', list(FASTAPI_MARKERS))
 def test_every_fastapi_parameter_marker_is_refused(marker, place):
-    """Path, Query, Header, Cookie, Body, Form, File, a bare pydantic Field(), Depends and Security, in both places."""
+    """
+    Path, Query, Header, Cookie, Body, Form, File, a bare pydantic Field(), Depends and Security, in both places, and
+    bound by a partial, by position or by keyword.
+    """
     with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
         idempotent(InMemoryBackend(), key_scope=scope_with(FASTAPI_MARKERS[marker](), place))
     with pytest.raises(TypeError, match=re.escape(BINDS_A_MARKER)):
         idempotent(InMemoryBackend(), key_scope=partial(scope_taking_user_first, FASTAPI_MARKERS[marker]()))
+    with pytest.raises(TypeError, match=re.escape(BINDS_A_MARKER)):
+        idempotent(InMemoryBackend(), key_scope=partial(scope_with_option, option=FASTAPI_MARKERS[marker]()))
 
 
 def test_markers_idemptx_refuses_are_the_classes_fastapi_resolves():
@@ -2118,10 +2202,10 @@ async def test_lazily_evaluated_annotations_of_the_request_are_accepted():
         assert runs == {'alice': 1}, name
 
 
-def test_what_a_signature_claims_is_read_without_evaluating_annotations():
+def test_what_a_signature_claims_is_read_even_with_names_imported_only_for_type_checking():
     """
-    The signatures that inspect reads for key_scope are checked too, and reading them evaluates no annotation: on Python
-    3.14+, a name imported only for type checking would raise NameError, and the claim would go unchecked.
+    The signatures that inspect reads for key_scope are checked too, with the names in their annotations that cannot be
+    resolved left as forward references: on Python 3.14+, inspect would raise NameError, and the claim go unchecked.
     """
     modules = [key_scope_markers]
     if sys.version_info >= (3, 14):
