@@ -61,7 +61,8 @@ jobs:
         # "latest" is the newest release that pyproject.toml allows on that Python; a version pins it (5.* is the
         # newest 5.x). Every pair of Python and FastAPI, of redis-py 4.5.5 or latest and Redis server 7 or 8, and of
         # the lowest and newest redis-py and FastAPI runs at least once, and each redis-py major in between once.
-        # The newest Python runs both redis-py 4.5.5 and latest, and every Python runs latest.
+        # The newest Python runs both redis-py 4.5.5 and latest, and every Python runs latest. `typecheck` runs the
+        # type checks as well (see that step).
         include:
           - {python: '3.10', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
           - {python: '3.14', redis-py: '4.5.5', fastapi: 'latest', redis-server: '8'}
@@ -74,7 +75,7 @@ jobs:
           - {python: '3.12', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
           - {python: '3.13', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
           - {python: '3.14', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
-          - {python: '3.15', redis-py: 'latest', fastapi: 'latest', redis-server: '8'}
+          - {python: '3.15', redis-py: 'latest', fastapi: 'latest', redis-server: '8', typecheck: true}
     services:
       redis:
         image: redis:${{ matrix.redis-server }}-alpine
@@ -140,6 +141,15 @@ jobs:
           "
       - name: Test with coverage
         run: make test-cov
+      # The lint job type-checks on Python 3.12. This job does it again on the newest Python, with the newest versions
+      # it allows, both for the oldest Python as mypy's target (make typecheck) and for its own.
+      - name: Type check
+        if: matrix.typecheck
+        env:
+          PYTHON_VERSION: ${{ matrix.python }}
+        run: |
+          make typecheck
+          poetry run mypy --python-version "$PYTHON_VERSION"
 
   build:
     name: Build and smoke-test wheel (Python ${{ matrix.python-version }})

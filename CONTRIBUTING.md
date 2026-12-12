@@ -75,7 +75,8 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
   server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
   test and runs `make test-cov` against its Redis server. It also checks that `lupa` is not installed: without it
   fakeredis rejects Lua scripts, so the fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs
-  the scripts.
+  the scripts. The job with the newest Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own
+  Python version.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
