@@ -120,8 +120,16 @@ one, and how to switch a running deployment.
 - **Switch all instances at once**, at a time of low traffic. For endpoints that must not run twice, either stop
   serving them on 0.2.x and start them on 0.3.0 only when `key_ttl` (300 s by default) has passed since the last
   request 0.2.x handled, or accept that a retry during the switch runs them again.
-- **Redis permissions.** Lock operations now run as Lua scripts. A Redis user without scripting permissions needs at
-  least `+evalsha +script|load` (0.2.x only used `GET`, `SET` and `DEL`).
+- **Redis permissions.** 0.2.x only ran `GET`, `SET` and `DEL`. 0.3.0 also runs `PEXPIRE` and `EXISTS`, inside Lua
+  scripts that it runs with `EVALSHA` and `SCRIPT LOAD`, and Redis checks the commands a script runs against the
+  user's permissions too. A Redis user restricted by an ACL needs `+pexpire +exists +evalsha +script|load` in
+  addition, for the same keys; with the default prefix, all it needs is
+  `~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load`. Without `PEXPIRE` or `EVALSHA`, a request
+  that is to run the endpoint fails with a `500` before the endpoint runs, and so it does without `SCRIPT LOAD`
+  whenever the server does not have the scripts loaded (e.g. after a restart); without `EXISTS`, a response is not
+  stored when the request's lock expired while the endpoint ran. *ACL permissions* under
+  [Redis Compatibility](README.md#-redis-compatibility) covers servers without Lua scripting and what redis-py needs
+  to connect.
 
 ### Breaking changes
 
@@ -129,6 +137,7 @@ one, and how to switch a running deployment.
   (#9).
 - Cached responses and locks use a new key format; 0.2.x data is not read, and old and new versions must not serve
   the same requests at the same time (#9).
+- A Redis user restricted by an ACL also needs `PEXPIRE`, `EXISTS`, `EVALSHA` and `SCRIPT LOAD` (#9).
 - Requires Python 3.10+, FastAPI 0.110.1+ and redis-py `>=4.5.5,<9` (#6, #10).
 - With `install_exception_handlers`, a reused key with a different request is a `422` (#6).
 - The request signature covers fewer headers, 5xx responses are not cached by default, and the cache record format

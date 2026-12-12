@@ -215,8 +215,24 @@ follows is what those settings mean for it.
 - **Lua scripting**: lock operations run as Lua scripts (`EVALSHA`, and `SCRIPT LOAD` when the server
   answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). Only a server that does not know these commands at
   all gets the fallback: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC` transactions run instead. An
-  ACL that denies them (`NOPERM`) is not worked around: the operation raises. If your Redis user has no scripting
-  permissions, allow at least `+evalsha +script|load`.
+  ACL that denies them (`NOPERM`) is not worked around: the operation raises. *ACL permissions* below lists what a
+  Redis user needs.
+- **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
+  `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
+  runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for
+  idemptx needs these permissions and no others (with your own password, and your `prefix` in the key pattern):
+
+  ```text
+  ACL SETUSER idemptx on >password ~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load
+  ```
+
+  On a server without Lua scripting, the fallback runs `WATCH`, `MULTI`, `EXEC` and `UNWATCH` instead of the
+  scripts, so it needs `+watch +multi +exec +unwatch` in place of `+evalsha +script|load`. These are the commands of
+  idemptx itself. To connect, redis-py needs no further permission (`AUTH` and `HELLO` need none). redis-py 5 and
+  later also send `CLIENT SETINFO`, and ignore it if it is refused; Redis then records the refusal in `ACL LOG`,
+  which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
+  `health_check_interval` needs `+select`, `+client|setname` or `+ping` as well. Anything else your application
+  does with the same client needs its own permissions.
 - **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
   `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
   back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on
