@@ -30,6 +30,9 @@ CACHE_FORMAT_VERSION = 2
 DEFAULT_CACHE_STATUS_CODES: Container[int] = range(100, 500)
 
 _SERIALIZE_RESPONSE_PARAMS = frozenset(inspect.signature(serialize_response).parameters)
+# FastAPI versions whose serialize_response() accepts `dump_json` serialize a response_model straight to JSON bytes
+# with Pydantic (honoring e.g. `ser_json_inf_nan`) when the route keeps the default response_class.
+_SUPPORTS_DUMP_JSON = 'dump_json' in _SERIALIZE_RESPONSE_PARAMS
 
 
 def _matching_route(request: Request, endpoint: Any) -> APIRoute | None:
@@ -47,11 +50,10 @@ def _matching_route(request: Request, endpoint: Any) -> APIRoute | None:
     return None
 
 
-async def _serialize_for_route(route: APIRoute, result: Any) -> Any:
+async def _serialize_for_route(route: APIRoute, field: Any, result: Any, *, dump_json: bool) -> Any:
     """
     Validate and filter `result` with the route's response_model settings, using FastAPI's own serializer.
     """
-    field = getattr(route, 'secure_cloned_response_field', None) or getattr(route, 'response_field', None)
     options = {
         'field': field,
         'response_content': result,
@@ -62,6 +64,7 @@ async def _serialize_for_route(route: APIRoute, result: Any) -> Any:
         'exclude_defaults': route.response_model_exclude_defaults,
         'exclude_none': route.response_model_exclude_none,
         'is_coroutine': True,
+        'dump_json': dump_json,
     }
     return await serialize_response(
         **{name: value for name, value in options.items() if name in _SERIALIZE_RESPONSE_PARAMS}
@@ -75,28 +78,37 @@ async def render_response(result: Any, *, request: Request, endpoint: Any, endpo
     A `Response` is returned unchanged. Any other value (dict, list, Pydantic model, ...) is serialized the way
     FastAPI's request handler does it: with the matched route's response_model (and its include/exclude/by_alias
     options), response_class and status_code, plus the status code and headers set on an injected `Response`
-    parameter. Without a matching route the value is rendered with `jsonable_encoder` into a `JSONResponse`.
+    parameter. Like FastAPI, a response_model on a route with the default response_class is dumped to JSON bytes by
+    Pydantic when the installed FastAPI does so. Without a matching route the value is rendered with
+    `jsonable_encoder` into a `JSONResponse`.
     """
     if isinstance(result, Response):
         return result
 
     route = _matching_route(request, endpoint)
+    status_code = None
+    dump_json = False
     if route is None:
         content = jsonable_encoder(result)
         response_class: type[Response] = JSONResponse
-        status_code = None
     else:
-        content = await _serialize_for_route(route, result)
+        field = getattr(route, 'secure_cloned_response_field', None) or getattr(route, 'response_field', None)
         response_class = route.response_class
+        dump_json = _SUPPORTS_DUMP_JSON and field is not None and isinstance(response_class, DefaultPlaceholder)
         if isinstance(response_class, DefaultPlaceholder):
             response_class = response_class.value
+        content = await _serialize_for_route(route, field, result, dump_json=dump_json)
         status_code = route.status_code
 
     sub_response = next((value for value in endpoint_kwargs.values() if isinstance(value, Response)), None)
     if sub_response is not None and sub_response.status_code:
         status_code = sub_response.status_code
 
-    response = response_class(content, status_code=status_code) if status_code else response_class(content)
+    status_args = {'status_code': status_code} if status_code else {}
+    if dump_json:
+        response = Response(content=content, media_type='application/json', **status_args)
+    else:
+        response = response_class(content, **status_args)
     if not is_body_allowed_for_status_code(response.status_code):
         response.body = b''
     if sub_response is not None:

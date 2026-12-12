@@ -2,6 +2,7 @@ import base64
 import inspect
 import json
 import logging
+import math
 import threading
 from collections import Counter
 from functools import wraps
@@ -14,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, IdempotencyException
 from idemptx.responses import load_response
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 pytestmark = pytest.mark.asyncio
 
@@ -28,6 +29,25 @@ class PublicUser(BaseModel):
     name: str
     calls: int
     nickname: str | None = None
+
+
+class Metrics(BaseModel):
+    value: float
+
+
+class ConstantMetrics(BaseModel):
+    model_config = ConfigDict(ser_json_inf_nan='constants')
+
+    value: float
+
+
+FLOATS = {
+    'nan': float('nan'),
+    'inf': float('inf'),
+    'negative-inf': float('-inf'),
+    'large': 1e16,
+    'sum': 0.1 + 0.2,
+}
 
 
 class PrettyJSONResponse(JSONResponse):
@@ -125,6 +145,23 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
     @app.post('/outer', response_model=PublicUser)
     async def outer(request: Request):
         return await called_directly(request)
+
+    def add_float_routes(name, model, **route_options):
+        """The same endpoint with and without the decorator, to compare their output."""
+
+        @app.post(f'/native/{name}/{{case}}', response_model=model, **route_options)
+        async def native(case: str):
+            return model(value=FLOATS[case])
+
+        @app.post(f'/{name}/{{case}}', response_model=model, **route_options)
+        @idempotent(storage_backend=backend)
+        async def decorated(request: Request, case: str):
+            calls[name] += 1
+            return model(value=FLOATS[case])
+
+    add_float_routes('metrics', Metrics)
+    add_float_routes('constants', ConstantMetrics)
+    add_float_routes('json-class', Metrics, response_class=JSONResponse)
 
     @app.post('/sub-response')
     @idempotent(storage_backend=backend)
@@ -369,6 +406,58 @@ async def test_route_options_are_respected(client, calls, url, status_code, cont
     assert second.content == first.content
     assert second.headers.get('content-type') == content_type
     assert calls[url.lstrip('/')] == 1
+
+
+def without_idempotency_headers(response):
+    return sorted(
+        (name, value)
+        for name, value in response.headers.multi_items()
+        if name not in ('idempotency-key', 'x-idempotency-signature', 'x-idempotency-status')
+    )
+
+
+def assert_same_as_native(response, native):
+    assert response.status_code == native.status_code
+    assert response.content == native.content
+    assert without_idempotency_headers(response) == without_idempotency_headers(native)
+
+
+@pytest.mark.parametrize('case', FLOATS)
+@pytest.mark.parametrize('name', ['metrics', 'constants'])
+async def test_response_model_serialization_matches_fastapi(client, calls, name, case):
+    try:
+        native = await client.post(f'/native/{name}/{case}')
+    except ValueError:
+        # FastAPI versions without the Pydantic JSON fast path reject non-finite floats; so must the decorator.
+        assert not math.isfinite(FLOATS[case])
+        with pytest.raises(ValueError, match='Out of range float values'):
+            await client.post(f'/{name}/{case}', headers={'Idempotency-Key': 'key-1'})
+        return
+
+    first, second = await post_twice(client, f'/{name}/{case}')
+
+    assert native.status_code == 200
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
+    assert calls[name] == 1
+
+
+@pytest.mark.parametrize('case', ['large', 'sum'])
+async def test_custom_response_class_serialization_matches_fastapi(client, calls, case):
+    native = await client.post(f'/native/json-class/{case}')
+    first, second = await post_twice(client, f'/json-class/{case}')
+
+    assert native.status_code == 200
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
+    assert calls['json-class'] == 1
+
+
+async def test_custom_response_class_rejects_nan_like_fastapi(client):
+    with pytest.raises(ValueError, match='Out of range float values'):
+        await client.post('/native/json-class/nan')
+    with pytest.raises(ValueError, match='Out of range float values'):
+        await client.post('/json-class/nan', headers={'Idempotency-Key': 'key-1'})
 
 
 async def test_endpoint_called_outside_its_route_renders_plain_json(client, calls):
