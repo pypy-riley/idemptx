@@ -91,8 +91,8 @@ Ledger: 7 payment requests, 2 charges
    only shows how things stood when it answered: if the demo is held up after that until the payment has ended, its
    retry gets the stored response (`201`, `hit`) instead, and `client.py --check` fails. The first request then
    finishes with `201`, and a retry after that gets its stored response. A real client waits the `Retry-After`
-   seconds and tries again, as often as it gets `409`; the demo waits for the first request to end instead, so that
-   its output is the same on every run.
+   seconds and tries again, as often as it gets `409`; the demo instead waits for the first request to end before
+   sending its final retry.
 5. **No `Idempotency-Key`: `400`.** A retry of a payment without a key could not be told apart from a new payment,
    so the endpoint refuses it (`required=True`).
 
