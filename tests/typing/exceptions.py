@@ -31,7 +31,11 @@ async def conflict_as_409(request: Request, exc: Exception) -> Response:
 
 
 app.add_exception_handler(ConflictRequestException, conflict_as_409)
-RequestInProgressException.default_retry_after = 2
+
+
+def configure_retry_after() -> None:
+    # Never called: it would change Retry-After for every test that runs after the import of this module.
+    RequestInProgressException.default_retry_after = 2
 
 
 def attributes(exc: IdempotencyException, in_progress: RequestInProgressException) -> None:
