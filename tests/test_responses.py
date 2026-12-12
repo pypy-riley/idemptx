@@ -14,7 +14,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 from idemptx.decorator import idempotent
-from idemptx.exceptions import ConflictRequestException, IdempotencyException
+from idemptx.exceptions import IdempotencyException, RequestInProgressException, install_exception_handlers
 from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
 from pydantic import BaseModel, ConfigDict
 
@@ -107,9 +107,7 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
     download = tmp_path / 'download.txt'
     download.write_text('file body')
 
-    @app.exception_handler(ConflictRequestException)
-    async def handle_conflict(request: Request, exc: ConflictRequestException):
-        return JSONResponse(status_code=409, content={'detail': str(exc)})
+    install_exception_handlers(app)
 
     @app.post('/dict')
     @idempotent(storage_backend=backend)
@@ -807,8 +805,29 @@ async def test_query_parameter_values_still_conflict(client):
     other_value = await client.post('/echo?a=1&a=3', headers=headers)
 
     assert first.status_code == 200
-    assert other_order.status_code == 409
-    assert other_value.status_code == 409
+    assert other_order.status_code == 422
+    assert other_value.status_code == 422
+
+
+async def test_missing_key_and_request_in_progress_status_codes(client, backend, calls):
+    missing = await client.post('/dict')
+    assert missing.status_code == 400
+    assert missing.json() == {'detail': 'Missing Idempotency-Key'}
+
+    assert await maybe_await(backend.acquire_lock('idempotency:/dict:key-1', ttl=60))
+    in_progress = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
+    assert in_progress.status_code == 409
+    assert in_progress.headers['Retry-After'] == str(RequestInProgressException.default_retry_after)
+    assert calls['dict'] == 0
+
+
+async def test_conflict_status_code_and_detail(client):
+    headers = {'Idempotency-Key': 'key-1'}
+    await client.post('/echo', json={'x': 1}, headers=headers)
+    conflict = await client.post('/echo', json={'x': 2}, headers=headers)
+
+    assert conflict.status_code == 422
+    assert conflict.json() == {'detail': 'Request payload does not match previous Idempotency-Key usage.'}
 
 
 async def test_authorization_is_part_of_the_signature_by_default(client, calls):
@@ -817,7 +836,7 @@ async def test_authorization_is_part_of_the_signature_by_default(client, calls):
     second = await client.post('/echo', headers={**headers, 'Authorization': 'Bearer user-b'})
 
     assert first.status_code == 200
-    assert second.status_code == 409
+    assert second.status_code == 422
     assert calls['echo'] == 1
 
 
@@ -842,7 +861,7 @@ async def test_users_sharing_a_key_do_not_get_each_others_response(client, calls
 
     assert 'alice' in first.json()['owner']
     assert_replayed(first, retry)
-    assert other_user.status_code == 409
+    assert other_user.status_code == 422
     assert 'alice' not in other_user.text
     assert 'set-cookie' not in other_user.headers
     assert calls['private'] == 1
@@ -855,7 +874,7 @@ async def test_signature_headers_are_configurable(client, calls):
     same_tenant = await client.post('/tenant', headers={**headers, 'x-tenant': 'a', 'Authorization': 'Bearer user-b'})
     other_tenant = await client.post('/tenant', headers={**headers, 'X-Tenant': 'b', 'Authorization': 'Bearer user-a'})
     assert_replayed(first, same_tenant)
-    assert other_tenant.status_code == 409
+    assert other_tenant.status_code == 422
     assert calls['tenant'] == 1
 
     first = await client.post('/authorization-only', headers={**headers, 'Cookie': 'session=a; tracking=1'})
@@ -955,7 +974,7 @@ async def test_legacy_record_conflicts_when_validating_signature(client, backend
 
     response = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
 
-    assert response.status_code == 409
+    assert response.status_code == 422
     assert calls['dict'] == 0
 
 
