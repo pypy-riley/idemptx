@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:92d72101258c796a3ec1f8c8827dee58d44e34d6baea2b3d0ea43a7096273ebe -->
+<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -64,6 +64,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 端點需要一個型別註記為 `Request` 的參數，名稱不拘（例如 `req: Request`）。
+
+用戶端為每個操作在 `Idempotency-Key` 標頭中送出一個新的隨機值，例如 UUID v4，並在每次重試該操作時，以同一個鍵送出同一個請求。鍵為什麼不能是可預測的，請參閱「限制」中的「使用者之間的隔離」。
 
 ---
 
@@ -323,7 +325,9 @@ async def create_something(request: Request):
 - **使用者之間的隔離**：快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效：
   - `Cookie` 列在預設值中，讓基於 cookie 的工作階段（session）和 `Authorization` 一樣受到隔離：其他使用者重複使用該鍵時，會得到 `ConflictRequestException`（搭配 `install_exception_handlers` 時為 422），而不是第一個使用者的回應。
   - 代價是：`Cookie` 標頭有變動的重試（例如第一個回應設定了新的 cookie，或某個追蹤 cookie 改變了）也會得到 `ConflictRequestException`（422）。你可以縮減這個清單，例如 `signature_headers=('authorization',)`，但這樣你就必須確保 `Idempotency-Key` 絕不會在使用者之間共用（例如由用戶端產生隨機的鍵，且不重複使用）。
+  - `Authorization` 也有同樣的代價：用戶端若在同一個請求的兩次嘗試之間更新了存取權杖（access token），例如 OAuth 與 JWT 用戶端在權杖過期時就會這麼做，重試就會帶著另一個 `Authorization` 標頭送出，這個重試同樣會得到 `ConflictRequestException`（422），即使它來自同一個使用者。要避免這種情況，請在權杖仍有效時，以同一個權杖送出同一個請求的每一次嘗試，例如在第一次嘗試之前就更新即將過期的權杖，而不是在兩次嘗試之間更新。把 `authorization` 從 `signature_headers` 中拿掉也能避免，但這樣就和 `Cookie` 的情況一樣，你必須確保 `Idempotency-Key` 絕不會在使用者之間共用。
   - 如果用戶端以其他標頭驗證身分（API 金鑰、租戶標頭等），請把它加入 `signature_headers`。空的清單或 `validate_signature=False` 完全不提供任何隔離。
+  - 用戶端應為每個操作產生一個隨機、無法預測的鍵，例如 UUID v4。可以預測的鍵（例如訂單編號）可能被另一個用戶端以相同的 HTTP 方法與路徑搶先使用：在為它儲存的回應過期（`key_ttl`）之前，這個鍵原本所屬的用戶端在另一個用戶端的請求執行期間會得到 `409`，在該回應儲存之後則會得到 `422`，而它自己的請求不會執行。
   - 不依賴簽章的完整隔離，需要讓快取鍵以使用者或租戶為範圍，這已規劃為另一項獨立的功能。
 - **從 0.2.x 升級**：0.3.0 不會讀取 0.2.x 儲存的回應與鎖，因此兩者絕不能同時處理相同的請求。請依照[變更記錄中的升級步驟](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)進行。
 

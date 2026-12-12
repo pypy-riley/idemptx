@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:92d72101258c796a3ec1f8c8827dee58d44e34d6baea2b3d0ea43a7096273ebe -->
+<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -64,6 +64,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ Ihr Endpoint braucht einen Parameter mit der Annotation `Request`. Der Name ist beliebig (z. B. `req: Request`).
+
+Clients senden im `Idempotency-Key`-Header für jeden Vorgang einen neuen, zufälligen Wert, etwa eine UUID v4, und bei jedem Retry dieses Vorgangs denselben Schlüssel mit demselben Request. Warum der Schlüssel nicht vorhersagbar sein darf, lesen Sie unter *Isolation zwischen Benutzern* in den Einschränkungen.
 
 ---
 
@@ -323,7 +325,9 @@ Eine aus dem Cache ausgelieferte Response hat die Header, mit denen sie gespeich
 - **Isolation zwischen Benutzern**: Der Cache-Schlüssel besteht nur aus der Methode, dem Pfad und dem `Idempotency-Key`; der Benutzer gehört nicht dazu. Was verhindert, dass ein Benutzer die gecachte Response eines anderen Benutzers erhält (samt Body und `Set-Cookie`, unverändert ausgeliefert), wenn beide denselben Schlüssel senden, ist die Prüfung der Signatur, und die funktioniert nur, wenn die Zugangsdaten in `signature_headers` stehen:
   - `Cookie` gehört zum Standard, damit Cookie-basierte Sessions genauso isoliert sind wie mit `Authorization`: Ein anderer Benutzer, der den Schlüssel wiederverwendet, erhält `ConflictRequestException` (eine 422 mit `install_exception_handlers`) statt der Response des ersten Benutzers.
   - Der Preis: Ein Retry, dessen `Cookie`-Header sich geändert hat (etwa weil die erste Response ein neues Cookie gesetzt hat oder sich ein Tracking-Cookie geändert hat), erhält ebenfalls `ConflictRequestException` (422). Sie können die Liste verkleinern, z. B. `signature_headers=('authorization',)`, müssen dann aber sicherstellen, dass ein `Idempotency-Key` nie zwischen Benutzern geteilt wird (z. B. indem Clients zufällige Schlüssel erzeugen und nicht wiederverwenden).
+  - `Authorization` hat denselben Preis: Ein Client, der sein Access-Token zwischen zwei Versuchen eines Requests erneuert, wie es OAuth- und JWT-Clients tun, wenn ein Token abläuft, sendet den Retry mit einem anderen `Authorization`-Header, und auch dieser Retry erhält `ConflictRequestException` (422), obwohl er vom selben Benutzer kommt. Um das zu vermeiden, senden Sie alle Versuche eines Requests mit demselben Token, solange es gültig ist, z. B. indem Sie ein Token, das bald abläuft, vor dem ersten Versuch erneuern statt zwischen zwei Versuchen. Nimmt man `authorization` aus `signature_headers` heraus, vermeidet das es ebenfalls, aber dann müssen Sie, wie bei `Cookie`, sicherstellen, dass ein `Idempotency-Key` nie zwischen Benutzern geteilt wird.
   - Authentifizieren sich Clients mit einem anderen Header (einem API-Schlüssel, einem Mandanten-Header, ...), fügen Sie ihn zu `signature_headers` hinzu. Eine leere Liste oder `validate_signature=False` bieten überhaupt keine Isolation.
+  - Clients sollten für jeden Vorgang einen zufälligen, nicht vorhersagbaren Schlüssel erzeugen, etwa eine UUID v4. Einen vorhersagbaren Schlüssel, etwa eine Bestellnummer, kann ein anderer Client mit derselben Methode und demselben Pfad zuerst verwenden: Bis die dafür gespeicherte Response abläuft (`key_ttl`), erhält der Client, für den der Schlüssel gedacht war, `409`, solange der Request des anderen Clients läuft, und `422`, sobald dessen Response gespeichert ist, und sein eigener Request läuft nicht.
   - Vollständige Isolation, unabhängig von der Signatur, erfordert einen Cache-Schlüssel, der pro Benutzer oder Mandant abgegrenzt ist; das ist als eigenes Feature geplant.
 - **Upgrade von 0.2.x**: 0.3.0 liest die Responses und Locks nicht, die 0.2.x gespeichert hat, daher dürfen die beiden Versionen nicht gleichzeitig dieselben Requests bedienen. Folgen Sie den [Upgrade-Schritten im Changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
 

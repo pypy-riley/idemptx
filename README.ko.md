@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:92d72101258c796a3ec1f8c8827dee58d44e34d6baea2b3d0ea43a7096273ebe -->
+<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -64,6 +64,8 @@ async def create_order(request: Request):
 ```
 
 > ⚠️ 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요합니다. 이름은 무엇이든 상관없습니다(예: `req: Request`).
+
+클라이언트는 작업마다 새로운 무작위 값(예: UUID v4)을 `Idempotency-Key` 헤더로 보내고, 그 작업을 재시도할 때마다 같은 키로 같은 요청을 보냅니다. 키를 예측할 수 있는 값으로 하면 안 되는 이유는 ‘제한 사항’의 ‘사용자 간 격리’를 참고하십시오.
 
 ---
 
@@ -323,7 +325,9 @@ async def create_something(request: Request):
 - **사용자 간 격리**: 캐시 키는 메서드, 경로, `Idempotency-Key`로만 이루어지며 사용자는 포함하지 않습니다. 두 사용자가 같은 키를 보낼 때 한 사용자가 다른 사용자의 캐시된 응답(본문과 `Set-Cookie`를 포함해 그대로 재생됨)을 받지 않도록 막는 것은 시그니처 검사이며, 이는 자격 증명이 `signature_headers`에 들어 있을 때만 작동합니다:
   - `Cookie`가 기본값에 포함된 것은 쿠키 기반 세션도 `Authorization`과 같은 방식으로 격리하기 위해서입니다. 키를 재사용한 다른 사용자는 첫 번째 사용자의 응답 대신 `ConflictRequestException`(`install_exception_handlers`를 사용하면 422)을 받습니다.
   - 그 대가로, `Cookie` 헤더가 바뀐 재시도(예를 들어 첫 번째 응답이 새 쿠키를 설정했거나 추적 쿠키가 바뀐 경우)도 `ConflictRequestException`(422)을 받습니다. `signature_headers=('authorization',)`처럼 목록을 줄일 수도 있지만, 그러면 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다(예: 클라이언트가 무작위 키를 생성하고 재사용하지 않음).
+  - `Authorization`에도 같은 대가가 있습니다. 클라이언트가 같은 요청의 두 시도 사이에 액세스 토큰을 갱신하면(OAuth와 JWT 클라이언트는 토큰이 만료되면 그렇게 합니다) 재시도는 다른 `Authorization` 헤더로 전송되고, 같은 사용자에게서 온 재시도인데도 `ConflictRequestException`(422)을 받습니다. 이를 피하려면 토큰이 유효한 동안 같은 요청의 모든 시도를 같은 토큰으로 보내십시오. 예를 들어 곧 만료될 토큰은 시도와 시도 사이가 아니라 첫 시도 전에 갱신합니다. `signature_headers`에서 `authorization`을 빼도 피할 수 있지만, 그러면 `Cookie`의 경우와 마찬가지로 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다.
   - 클라이언트가 다른 헤더(API 키, 테넌트 헤더 등)로 인증한다면, 그 헤더를 `signature_headers`에 추가하십시오. 빈 목록이나 `validate_signature=False`는 격리를 전혀 제공하지 않습니다.
+  - 클라이언트는 작업마다 무작위이고 예측할 수 없는 키(예: UUID v4)를 생성해야 합니다. 예측할 수 있는 키(예: 주문 번호)는 다른 클라이언트가 같은 메서드와 경로로 먼저 사용할 수 있습니다. 그러면 그 키에 저장된 응답이 만료될 때(`key_ttl`)까지, 키의 원래 주인인 클라이언트는 다른 클라이언트의 요청이 실행되는 동안 `409`를, 그 응답이 저장된 뒤에는 `422`를 받으며, 자신의 요청은 실행되지 않습니다.
   - 시그니처에 의존하지 않는 완전한 격리를 위해서는 캐시 키의 범위를 사용자나 테넌트별로 나눠야 하며, 이는 별도 기능으로 계획되어 있습니다.
 - **0.2.x에서 업그레이드**: 0.3.0은 0.2.x가 저장한 응답과 락을 읽지 않으므로, 두 버전이 같은 요청을 동시에 처리해서는 안 됩니다. [변경 내역의 업그레이드 절차](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)를 따르십시오.
 

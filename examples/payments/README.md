@@ -171,8 +171,11 @@ CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 In `compose.yaml`, build it with `build: .` in place of the `context` and `dockerfile` lines. You need no
 `Dockerfile.dockerignore`: it only keeps the rest of the repository out of the build.
 
-Your clients have their part to do: generate a new, random key (such as a UUID) for each payment, send the same key
-and the same body with every retry of it, and retry after `Retry-After` seconds when they get `409`.
+Your clients have their part to do: generate a new, random key (such as a UUID v4, as `client.py` does) for each
+payment, send the same key and the same body with every retry of it, and retry after `Retry-After` seconds when they
+get `409`. Don't derive the key from something others can guess, such as the order ID: another client could use it
+first, and the payment it was meant for would get `409` or `422` (see *Isolation between users* under Limitations in
+[idemptx's README](../../README.md)).
 
 ## What this example does not show
 
