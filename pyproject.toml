@@ -9,6 +9,12 @@ homepage = "https://github.com/pypy-riley/idemptx"
 repository = "https://github.com/pypy-riley/idemptx"
 documentation = "https://github.com/pypy-riley/idemptx#readme"
 keywords = ["fastapi", "idempotency", "decorator", "redis", "cache"]
+classifiers = [
+  "Framework :: FastAPI",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
 
 packages = [
   { include = "idemptx", from = "src" }
