@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e6b2056d2d81e69e1a8777d4dc6f9c8ed84dcb6d9b23573dc471341c16f35648 -->
+<!-- source: README.md sha256:873dba411b09af0d1bc03eb0ba111ec30a31816b730417b847d80126b62a86fe -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -205,6 +205,8 @@ async def create_payment(request: Request, user: User = Depends(payment_user)):
 ```
 
 `get_current_user` 也可以自己设置 `request.state`，但用 `app.dependency_overrides[get_current_user]` 替换它的测试就会跳过这一步，它们带有键的请求会得到 `500`。包装它的依赖项（例如 `payment_user`）在这些覆盖下仍能正常工作。如果端点用 `Security(get_current_user, scopes=[...])` 获取用户（这是 OAuth2 的 scope，与 `key_scope` 无关），请让包装它的依赖项以相同的 scopes 使用 `Security`，并且不要再添加不带这些 scopes 的 `get_current_user` 依赖项：否则 FastAPI 会对每个请求认证两次。
+
+这个函数只能有 `Request` 这一个参数（另外可以有 `*args` 和 `**kwargs`），否则 `@idempotent` 在应用时就会抛出 `TypeError`。其他参数无论默认值或标注是什么，一律不接受：FastAPI 不会解析这些参数，所以其中的 `Depends(...)`、`Header()` 或 Pydantic 的 `Field()` 对每个请求都会保持同一个值，范围也会随之相同。经过 `functools.wraps` 包装的函数、`functools.partial`（它也不能绑定这类值）以及对象的 `__call__` 也是如此。如果要给函数其他值（例如前缀），请在闭包（closure）里定义函数，例如由 `def make_scope(prefix)` 定义并返回它，而不要写成带默认值的参数：`def user_scope(request, prefix='user-v1')` 会被拒绝。按位置绑定值的 `partial` 也可以，例如对 `def scope(prefix, request)` 使用 `partial(scope, 'user-v1')`；按关键字绑定则会把该参数留在函数签名中，因此会被拒绝。
 
 使用 Starlette 的 `AuthenticationMiddleware` 时，函数可以读取 `request.user`。请检查用户已经通过认证并且有 ID：匿名请求的用户是 `UnauthenticatedUser`，它的 `display_name` 是 `''`，因此 `f'user-v1:{request.user.display_name}'` 会让每个匿名请求都得到相同的范围 `'user-v1:'`。
 

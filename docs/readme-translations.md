@@ -130,6 +130,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | 掛載／子應用程式 |
 | path template (of a route) | 路徑範本 |
 | awaitable | 可等待物件（awaitable） |
+| annotation (of a parameter) | 標註 |
+| signature (of a function) | 函式簽章 |
+| closure | 閉包（closure） |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -219,6 +222,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | 挂载／子应用 |
 | path template (of a route) | 路径模板 |
 | awaitable | 可等待对象（awaitable） |
+| annotation (of a parameter) | 标注 |
+| signature (of a function) | 函数签名 |
+| closure | 闭包（closure） |
 
 ### Español (`README.es.md`)
 
@@ -309,6 +315,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | montar / subaplicación |
 | path template (of a route) | plantilla de ruta |
 | awaitable | awaitable |
+| annotation (of a parameter) | anotación |
+| signature (of a function) | firma de la función |
+| closure | clausura (closure) |
 
 ### 日本語 (`README.ja.md`)
 
@@ -401,6 +410,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | マウント / サブアプリケーション |
 | path template (of a route) | パステンプレート |
 | awaitable | awaitable |
+| annotation (of a parameter) | 注釈 |
+| signature (of a function) | 関数のシグネチャ |
+| closure | クロージャ（closure） |
 
 ### 한국어 (`README.ko.md`)
 
@@ -493,6 +505,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | 마운트 / 하위 애플리케이션 |
 | path template (of a route) | 경로 템플릿 |
 | awaitable | awaitable |
+| annotation (of a parameter) | 주석 |
+| signature (of a function) | 함수 시그니처 |
+| closure | 클로저(closure) |
 
 ### Deutsch (`README.de.md`)
 
@@ -586,3 +601,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | mount / sub-application | mounten / Unteranwendung |
 | path template (of a route) | Pfadvorlage |
 | awaitable | Awaitable |
+| annotation (of a parameter) | Annotation |
+| signature (of a function) | Funktionssignatur |
+| closure | Closure |

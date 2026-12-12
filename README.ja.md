@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e6b2056d2d81e69e1a8777d4dc6f9c8ed84dcb6d9b23573dc471341c16f35648 -->
+<!-- source: README.md sha256:873dba411b09af0d1bc03eb0ba111ec30a31816b730417b847d80126b62a86fe -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -205,6 +205,8 @@ async def create_payment(request: Request, user: User = Depends(payment_user)):
 ```
 
 `get_current_user` が自分で `request.state` を設定することもできますが、そうすると `app.dependency_overrides[get_current_user]` でそれを置き換えるテストではその処理が省かれ、テストのキー付きリクエストは `500` を受け取ります。`payment_user` のように包む依存関係なら、そうしたオーバーライドでも動き続けます。エンドポイントが `Security(get_current_user, scopes=[...])` でユーザーを求めている場合（これは OAuth2 のスコープで、`key_scope` とは無関係です）、包む依存関係でも同じスコープで `Security` を使い、それらのスコープなしで `get_current_user` への依存関係を別に追加しないでください。そうすると FastAPI は各リクエストを 2 回認証することになります。
+
+この関数は `Request` だけを引数に取る必要があります（`*args` と `**kwargs` は取ってもかまいません）。そうでなければ、`@idempotent` は適用時に `TypeError` を送出します。それ以外の引数は、デフォルト値や注釈が何であっても受け付けられません。FastAPI はその引数を解決しないため、そこにある `Depends(...)`、`Header()`、Pydantic の `Field()` はすべてのリクエストで同じ値のままになり、スコープも同じになってしまいます。`functools.wraps` で包んだ関数、`functools.partial`（こうした値を束縛してもいけません）、オブジェクトの `__call__` も同様です。プレフィックスなどの別の値を関数に渡すには、デフォルト値のある引数にするのではなく、クロージャ（closure）の中で関数を定義してください。たとえば `def make_scope(prefix)` の中で定義して返します。`def user_scope(request, prefix='user-v1')` は受け付けられません。値を位置で束縛する `partial` も使えます。たとえば `def scope(prefix, request)` に対する `partial(scope, 'user-v1')` です。キーワードで束縛すると、その引数が関数のシグネチャに残るため、受け付けられません。
 
 Starlette の `AuthenticationMiddleware` を使う場合、関数は `request.user` を読み取れます。ユーザーが認証済みで ID を持っていることを確認してください。匿名のリクエストのユーザーは `UnauthenticatedUser` で、その `display_name` は `''` です。そのため `f'user-v1:{request.user.display_name}'` では、すべての匿名リクエストが同じスコープ `'user-v1:'` になってしまいます。
 

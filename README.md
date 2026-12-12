@@ -288,6 +288,16 @@ the user with `Security(get_current_user, scopes=[...])` (OAuth2 scopes, which h
 have the wrapping dependency use `Security` with the same scopes, and don't add another dependency on
 `get_current_user` without them: FastAPI would then authenticate each request twice.
 
+The function must take the `Request` as its only parameter (it may also take `*args` and `**kwargs`), or `@idempotent`
+raises `TypeError` when it is applied. Any other parameter is refused, whatever its default or annotation: FastAPI does
+not resolve it, so a `Depends(...)`, a `Header()` or a pydantic `Field()` in it would stay the same for every request,
+and so would the scope. The same goes for a function behind `functools.wraps`, for a `functools.partial`, which must not
+bind such a value either, and for the `__call__` of an object. To give the function another value, such as a prefix,
+define it in a closure, e.g. in a `def make_scope(prefix)` that returns it, rather than as a parameter with a default:
+`def user_scope(request, prefix='user-v1')` is refused. A `partial` that binds the value by position, such as
+`partial(scope, 'user-v1')` for `def scope(prefix, request)`, works too; one that binds it by keyword leaves the
+parameter in the signature, and is refused.
+
 With Starlette's `AuthenticationMiddleware`, the function can read `request.user`. Check that the user is
 authenticated and has an ID: an anonymous request has an `UnauthenticatedUser`, whose `display_name` is `''`, so
 `f'user-v1:{request.user.display_name}'` would give every anonymous request the same scope, `'user-v1:'`.

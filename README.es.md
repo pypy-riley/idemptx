@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e6b2056d2d81e69e1a8777d4dc6f9c8ed84dcb6d9b23573dc471341c16f35648 -->
+<!-- source: README.md sha256:873dba411b09af0d1bc03eb0ba111ec30a31816b730417b847d80126b62a86fe -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -205,6 +205,8 @@ async def create_payment(request: Request, user: User = Depends(payment_user)):
 ```
 
 `get_current_user` podría establecer `request.state` por sí misma, pero las pruebas que la sustituyen con `app.dependency_overrides[get_current_user]` se saltarían entonces ese paso, y sus solicitudes con una clave recibirían un `500`. Una dependencia que la envuelve, como `payment_user`, sigue funcionando con esas sustituciones. Si el endpoint pide el usuario con `Security(get_current_user, scopes=[...])` (scopes de OAuth2, que no tienen nada que ver con `key_scope`), haga que la dependencia que la envuelve use `Security` con los mismos scopes, y no añada otra dependencia de `get_current_user` sin ellos: FastAPI autenticaría entonces cada solicitud dos veces.
+
+La función debe recibir la `Request` como único parámetro (también puede recibir `*args` y `**kwargs`), o `@idempotent` lanza `TypeError` al aplicarse. Cualquier otro parámetro se rechaza, sea cual sea su valor por defecto o su anotación: FastAPI no lo resuelve, así que un `Depends(...)`, un `Header()` o un `Field()` de Pydantic en él mantendría el mismo valor en todas las solicitudes, y el ámbito también. Lo mismo vale para una función detrás de `functools.wraps`, para un `functools.partial`, que tampoco debe vincular un valor así, y para el `__call__` de un objeto. Para dar a la función otro valor, como un prefijo, defínala en una clausura (closure), por ejemplo dentro de un `def make_scope(prefix)` que la devuelva, en lugar de como un parámetro con un valor por defecto: `def user_scope(request, prefix='user-v1')` se rechaza. Un `partial` que vincula el valor por posición, como `partial(scope, 'user-v1')` para `def scope(prefix, request)`, también sirve; uno que lo vincula por palabra clave deja el parámetro en la firma de la función, y se rechaza.
 
 Con el `AuthenticationMiddleware` de Starlette, la función puede leer `request.user`. Compruebe que el usuario está autenticado y tiene un ID: una solicitud anónima tiene un `UnauthenticatedUser`, cuyo `display_name` es `''`, así que `f'user-v1:{request.user.display_name}'` daría a todas las solicitudes anónimas el mismo ámbito, `'user-v1:'`.
 
