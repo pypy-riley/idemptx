@@ -251,7 +251,7 @@ one, and how to switch a running deployment.
   `wait_timeout=0`), and once the first one's response is stored, `422` if their signatures differ and
   `validate_signature` is on, or else that response, replayed. So a client that uses the key first keeps the request
   it was meant for from running, and one that uses it later can receive that request's response. The Quick Start
-  says how clients send the key.
+  says how clients send the key (#19).
 - README, *Status codes* under Limitations: a retry after a response that was not cached (a `5xx` by default) or
   after the endpoint raised runs it again, and so repeats what the first attempt did before it failed, such as a
   charge whose confirmation was lost; pass the `Idempotency-Key` on to the service that makes such a change, or
@@ -312,7 +312,7 @@ one, and how to switch a running deployment.
 - A security policy, [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md): report a
   vulnerability privately, through GitHub's private vulnerability reporting, not in a public issue. Security fixes
   are released for the newest release line only, 0.3.x as of this release. 0.2.x is no longer maintained and gets no
-  security fixes: to receive them, upgrade (see [Upgrading from 0.2.x](#upgrading-from-02x)) (#17).
+  security fixes: to receive them, upgrade (see [Upgrading from 0.2.x](#upgrading-from-02x)) (#17, #19).
 
 ### Known limitations
 
@@ -337,15 +337,15 @@ changed:
 - README, *Retries and timeouts*: the client example types `RETRY_ON` as `list[type[Exception]]` and uses
   `redis.ConnectionError` and `redis.TimeoutError`, so that mypy and pyright accept it with redis-py 8.2; how long a
   failing command took is corrected for redis-py 8.1 and 8.2, which also send `CLIENT MAINT_NOTIFICATIONS ON` when
-  they connect (14 s instead of 11.3 s in that test), with the test's conditions.
+  they connect (14 s instead of 11.3 s in that test), with the test's conditions (#19).
 - README, *Choosing `key_ttl`*: 4/3 of the body plus up to about 1 KB only holds for bodies of up to 4 KB; larger
-  responses take more.
+  responses take more (#19).
 - README: the notes on access tokens and random keys under *Isolation between users*, and on sending the key in the
-  Quick Start; the note on installing a release candidate is gone.
+  Quick Start; the note on installing a release candidate is gone (#19).
 - [`examples/payments`](examples/payments), the README's *Status codes* note and [SECURITY.md](SECURITY.md) (#17,
   #18), listed above.
 - These notes: the command that finds the public API 100% typed is `pyright --verifytypes idemptx --ignoreexternal`
-  (0.3.0rc2's notes left out `--ignoreexternal`; 0.3.0rc1 scored 59.6% with it).
+  (0.3.0rc2's notes left out `--ignoreexternal`; 0.3.0rc1 scored 59.6% with it) (#19).
 
 #### Since 0.3.0rc1
 
