@@ -1,7 +1,7 @@
 import json
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 import redis
@@ -26,6 +26,22 @@ end
 return 0
 """
 
+# Store the response (KEYS[2]) if the lock (KEYS[1]) is still ours, releasing it in the same step, or if
+# nobody holds the lock and nothing is stored yet. Never overwrite a newer owner's lock or response.
+_COMMIT_RESULT_SCRIPT = """
+local owner = redis.call('get', KEYS[1])
+if owner == ARGV[1] then
+    redis.call('set', KEYS[2], ARGV[2], 'PX', ARGV[3])
+    redis.call('del', KEYS[1])
+    return 1
+end
+if not owner and redis.call('exists', KEYS[2]) == 0 then
+    redis.call('set', KEYS[2], ARGV[2], 'PX', ARGV[3])
+    return 1
+end
+return 0
+"""
+
 
 def _ttl_ms(ttl: float) -> int:
     """Convert a TTL in seconds to whole milliseconds, never rounding a positive TTL down to zero."""
@@ -42,11 +58,12 @@ class BaseRedisBackend:
     Shared base logic for both sync and async Redis backends.
     Provides common key formatting and JSON serialization.
 
-    Keys are namespaced as ``{prefix}cache:{key}`` for cached responses and
-    ``{prefix}lock:{key}`` for locks, so a lock can never collide with cached data.
+    Keys are namespaced as ``{prefix}cache:{{key}}`` for cached responses and
+    ``{prefix}lock:{{key}}`` for locks, so a lock can never collide with cached data. The
+    ``{key}`` hash tag keeps both keys of one request in the same Redis Cluster slot.
 
-    Lock release and refresh run as Lua compare-and-set scripts. If the server does not
-    support scripting, the backend logs a warning once and falls back to an equivalent
+    Lock release, refresh and result commits run as Lua compare-and-set scripts. If the server
+    does not support scripting, the backend logs a warning once and falls back to an equivalent
     WATCH/MULTI/EXEC optimistic transaction.
     """
 
@@ -55,10 +72,10 @@ class BaseRedisBackend:
         self._scripting_supported = True
 
     def _key(self, key: str) -> str:
-        return f'{self.prefix}cache:{key}'
+        return f'{self.prefix}cache:{{{key}}}'
 
     def _lock_key(self, key: str) -> str:
-        return f'{self.prefix}lock:{key}'
+        return f'{self.prefix}lock:{{{key}}}'
 
     @staticmethod
     def _encode(value: dict) -> str:
@@ -100,6 +117,7 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         super().__init__(prefix=prefix)
         self._release_script = redis_instance.register_script(_RELEASE_LOCK_SCRIPT)
         self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
+        self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
     def get(self, key: str) -> dict | None:
         return self._decode(self.redis.get(self._key(key)))
@@ -112,21 +130,54 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
 
     def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
-        return self._compare_and_apply(self._release_script, lock_key, token, (), lambda pipe: pipe.delete(lock_key))
+
+        def transaction(pipe) -> bool:
+            if not self._token_matches(pipe.get(lock_key), token):
+                return False
+            pipe.multi()
+            pipe.delete(lock_key)
+            return bool(pipe.execute()[0])
+
+        return self._atomically(self._release_script, [lock_key], [token], transaction)
 
     def refresh_lock(self, key: str, ttl: float, token: str) -> bool:
         lock_key = self._lock_key(key)
         ttl_ms = _ttl_ms(ttl)
-        return self._compare_and_apply(
-            self._refresh_script, lock_key, token, (ttl_ms,), lambda pipe: pipe.pexpire(lock_key, ttl_ms)
-        )
 
-    def _compare_and_apply(
-        self, script: Any, lock_key: str, token: str, extra_args: tuple, command: Callable[[Any], Any]
-    ) -> bool:
+        def transaction(pipe) -> bool:
+            if not self._token_matches(pipe.get(lock_key), token):
+                return False
+            pipe.multi()
+            pipe.pexpire(lock_key, ttl_ms)
+            return bool(pipe.execute()[0])
+
+        return self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
+
+    def commit_result(self, key: str, value: dict, ttl: float, token: str) -> bool:
+        lock_key, cache_key = self._lock_key(key), self._key(key)
+        payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
+
+        def transaction(pipe) -> bool:
+            owner = pipe.get(lock_key)
+            if owner is None:
+                if pipe.exists(cache_key):
+                    return False
+            elif not self._token_matches(owner, token):
+                return False
+            pipe.multi()
+            pipe.set(cache_key, payload, px=ttl_ms)
+            if owner is not None:
+                pipe.delete(lock_key)
+            pipe.execute()
+            return True
+
+        return self._atomically(self._commit_script, [lock_key, cache_key], [token, payload, ttl_ms], transaction)
+
+    def _atomically(self, script: Any, keys: list, args: list, transaction: Callable[[Any], bool]) -> bool:
+        """Run a compare-and-set as a Lua script, or as a WATCH/MULTI/EXEC transaction without scripting."""
         if self._scripting_supported:
             try:
-                return bool(script(keys=[lock_key], args=[token, *extra_args]))
+                return bool(script(keys=keys, args=args))
             except redis.ResponseError as exc:
                 if not _is_scripting_unsupported(exc):
                     raise
@@ -135,14 +186,10 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         with self.redis.pipeline() as pipe:
             while True:
                 try:
-                    pipe.watch(lock_key)
-                    if not self._token_matches(pipe.get(lock_key), token):
-                        return False
-                    pipe.multi()
-                    command(pipe)
-                    return bool(pipe.execute()[0])
+                    pipe.watch(*keys)
+                    return transaction(pipe)
                 except redis.WatchError:
-                    # The lock changed between WATCH and EXEC: re-check the owner.
+                    # A watched key changed between WATCH and EXEC: re-check from scratch.
                     continue
 
 
@@ -162,6 +209,7 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         super().__init__(prefix=prefix)
         self._release_script = redis_instance.register_script(_RELEASE_LOCK_SCRIPT)
         self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
+        self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
     async def get(self, key: str) -> dict | None:
         return self._decode(await self.redis.get(self._key(key)))
@@ -174,23 +222,56 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
 
     async def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
-        return await self._compare_and_apply(
-            self._release_script, lock_key, token, (), lambda pipe: pipe.delete(lock_key)
-        )
+
+        async def transaction(pipe) -> bool:
+            if not self._token_matches(await pipe.get(lock_key), token):
+                return False
+            pipe.multi()
+            pipe.delete(lock_key)
+            return bool((await pipe.execute())[0])
+
+        return await self._atomically(self._release_script, [lock_key], [token], transaction)
 
     async def refresh_lock(self, key: str, ttl: float, token: str) -> bool:
         lock_key = self._lock_key(key)
         ttl_ms = _ttl_ms(ttl)
-        return await self._compare_and_apply(
-            self._refresh_script, lock_key, token, (ttl_ms,), lambda pipe: pipe.pexpire(lock_key, ttl_ms)
-        )
 
-    async def _compare_and_apply(
-        self, script: Any, lock_key: str, token: str, extra_args: tuple, command: Callable[[Any], Any]
+        async def transaction(pipe) -> bool:
+            if not self._token_matches(await pipe.get(lock_key), token):
+                return False
+            pipe.multi()
+            pipe.pexpire(lock_key, ttl_ms)
+            return bool((await pipe.execute())[0])
+
+        return await self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
+
+    async def commit_result(self, key: str, value: dict, ttl: float, token: str) -> bool:
+        lock_key, cache_key = self._lock_key(key), self._key(key)
+        payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
+
+        async def transaction(pipe) -> bool:
+            owner = await pipe.get(lock_key)
+            if owner is None:
+                if await pipe.exists(cache_key):
+                    return False
+            elif not self._token_matches(owner, token):
+                return False
+            pipe.multi()
+            pipe.set(cache_key, payload, px=ttl_ms)
+            if owner is not None:
+                pipe.delete(lock_key)
+            await pipe.execute()
+            return True
+
+        return await self._atomically(self._commit_script, [lock_key, cache_key], [token, payload, ttl_ms], transaction)
+
+    async def _atomically(
+        self, script: Any, keys: list, args: list, transaction: Callable[[Any], Awaitable[bool]]
     ) -> bool:
+        """Run a compare-and-set as a Lua script, or as a WATCH/MULTI/EXEC transaction without scripting."""
         if self._scripting_supported:
             try:
-                return bool(await script(keys=[lock_key], args=[token, *extra_args]))
+                return bool(await script(keys=keys, args=args))
             except redis.ResponseError as exc:
                 if not _is_scripting_unsupported(exc):
                     raise
@@ -199,12 +280,8 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         async with self.redis.pipeline() as pipe:
             while True:
                 try:
-                    await pipe.watch(lock_key)
-                    if not self._token_matches(await pipe.get(lock_key), token):
-                        return False
-                    pipe.multi()
-                    command(pipe)
-                    return bool((await pipe.execute())[0])
+                    await pipe.watch(*keys)
+                    return await transaction(pipe)
                 except redis.WatchError:
-                    # The lock changed between WATCH and EXEC: re-check the owner.
+                    # A watched key changed between WATCH and EXEC: re-check from scratch.
                     continue

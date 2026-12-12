@@ -356,11 +356,16 @@ async def _run_under_lease(
 
     `call` runs the endpoint and renders its return value into the final Response.
 
+    The response is stored with the backend's commit_result, which checks the lock token atomically, so a
+    request whose lease ran out never overwrites the response of a request that claimed the key after it.
+
     Returns None, without running the endpoint, if the lease turns out to be lost before it could start.
     """
     storage_backend, cache_key = lease.storage_backend, lease.key
     heartbeat = asyncio.create_task(_keep_lock_alive(lease), name=f'idemptx-heartbeat:{cache_key}')
-    hold_lock = False
+    # What to do with the lock on the way out: 'release' it, 'hold' it until lock_ttl, or 'none' when
+    # commit_result already released it (or it belongs to another request by now).
+    lock_action = 'release'
     try:
         # Another request may have cached its response between our first check and acquiring the lock.
         cached_response = await _get_cached_response(storage_backend, cache_key, req_signature, validate=validate)
@@ -384,13 +389,28 @@ async def _run_under_lease(
         try:
             record = response_capture.capture(response, req_signature)
             if record is not None:
-                await _call_backend(storage_backend, 'set', cache_key, record, ttl=key_ttl)
+                if not lease.valid:
+                    logger.warning(
+                        'Idempotency lock %s was lost while the handler ran; its response is stored only if no '
+                        'other request has claimed the key since.',
+                        cache_key,
+                    )
+                stored = await _call_backend(
+                    storage_backend, 'commit_result', cache_key, record, ttl=key_ttl, token=lease.token
+                )
+                lock_action = 'none'
+                if not stored:
+                    logger.warning(
+                        'Discarded the response for %s: its lock expired and another request has claimed the key '
+                        'since, so that request owns the stored result.',
+                        cache_key,
+                    )
         except Exception:
-            hold_lock = on_cache_error == 'hold_lock'
+            lock_action = 'hold' if on_cache_error == 'hold_lock' else 'release'
             logger.exception(
                 'Failed to cache idempotent response for %s; %s.',
                 cache_key,
-                'holding the lock until lock_ttl expires' if hold_lock else 'releasing the lock',
+                'holding the lock until lock_ttl expires' if lock_action == 'hold' else 'releasing the lock',
             )
 
         response.headers['X-Idempotency-Status'] = 'new'
@@ -398,9 +418,9 @@ async def _run_under_lease(
 
     finally:
         await _stop_heartbeat(heartbeat)
-        if hold_lock:
+        if lock_action == 'hold':
             await lease.hold()
-        else:
+        elif lock_action == 'release':
             await lease.release()
 
 

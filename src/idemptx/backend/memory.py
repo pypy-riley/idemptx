@@ -46,17 +46,18 @@ class InMemoryBackend(StorageBackend):
             return None
         return entry
 
+    def _live_entry(self, key: str, now: float) -> tuple[float, dict] | None:
+        """Return the unexpired cache entry for key, dropping it if expired. Caller must hold self._lock."""
+        entry = self._store.get(key)
+        if entry is not None and entry[0] <= now:
+            del self._store[key]
+            return None
+        return entry
+
     def get(self, key: Annotated[str, 'Cache key']) -> dict | None:
         with self._lock:
-            now = self._tick()
-            entry = self._store.get(key)
-            if entry is None:
-                return None
-            expires_at, value = entry
-            if expires_at <= now:
-                del self._store[key]
-                return None
-            return value
+            entry = self._live_entry(key, self._tick())
+            return None if entry is None else entry[1]
 
     def set(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float) -> None:
         with self._lock:
@@ -87,4 +88,18 @@ class InMemoryBackend(StorageBackend):
             if entry is None or entry[1] != token:
                 return False
             self._locks[key] = (now + ttl, token)
+            return True
+
+    def commit_result(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float, token: str) -> bool:
+        with self._lock:
+            now = self._tick()
+            lock = self._live_lock(key, now)
+            if lock is None:
+                if self._live_entry(key, now) is not None:
+                    return False
+            elif lock[1] != token:
+                return False
+            else:
+                del self._locks[key]
+            self._store[key] = (now + ttl, value)
             return True

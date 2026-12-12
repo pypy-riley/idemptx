@@ -13,9 +13,10 @@ class StorageBackend(ABC):
     must never be readable or deletable through the cache methods, and vice versa.
 
     Locks are owned: ``acquire_lock`` stores the caller's ``token`` and
-    ``release_lock`` / ``refresh_lock`` only act when the stored token matches,
-    so a request whose lock expired can never release or extend a lock that
-    another request acquired afterwards.
+    ``release_lock`` / ``refresh_lock`` / ``commit_result`` only act when the
+    stored token matches, so a request whose lock expired can never release or
+    extend a lock that another request acquired afterwards, nor overwrite the
+    response that request stored.
     """
 
     @abstractmethod
@@ -93,6 +94,30 @@ class StorageBackend(ABC):
         """
         pass
 
+    @abstractmethod
+    def commit_result(
+        self,
+        key: Annotated[str, 'The cache key to store under'],
+        value: Annotated[dict, 'The response payload to cache'],
+        ttl: Annotated[float, 'Time-to-live for the cached value (in seconds)'],
+        token: Annotated[str, 'Owner token used to acquire the lock'],
+    ) -> bool:
+        """
+        Atomically store the response for ``key`` unless it would overwrite another request's work.
+
+        Stores ``value`` and returns True when the lock on ``key`` is held by ``token`` (the lock is
+        released in the same step), or when nobody holds the lock and no response is stored for ``key``
+        (this request's lock expired but no other request claimed the key since). Otherwise another
+        request holds the lock, or has already stored its response: nothing changes and it returns False.
+
+        :param key: The cache key to store the data under
+        :param value: Dictionary with response data, status code, headers, etc.
+        :param ttl: Time in seconds the value should remain in the cache
+        :param token: The token passed to ``acquire_lock``
+        :return: True if ``value`` was stored, False if it was discarded
+        """
+        pass
+
 
 class AsyncStorageBackend(ABC):
     """
@@ -156,5 +181,20 @@ class AsyncStorageBackend(ABC):
         :param ttl: New lock expiration time in seconds
         :param token: The token passed to ``acquire_lock``
         :return: True if the lock is still held by ``token`` and was extended, False otherwise
+        """
+        pass
+
+    @abstractmethod
+    async def commit_result(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float, token: str) -> bool:
+        """
+        Atomically store the response for ``key`` unless it would overwrite another request's work.
+
+        See ``StorageBackend.commit_result`` for the exact conditions.
+
+        :param key: The cache key to store the data under
+        :param value: Dictionary with response data, status code, headers, etc.
+        :param ttl: Time in seconds the value should remain in the cache
+        :param token: The token passed to ``acquire_lock``
+        :return: True if ``value`` was stored, False if it was discarded
         """
         pass

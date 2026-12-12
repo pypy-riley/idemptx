@@ -7,6 +7,7 @@ Concurrent scenarios are scheduled explicitly with asyncio.Event gates and backe
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import os
@@ -34,6 +35,7 @@ from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
+from idemptx.responses import load_response
 
 # Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
 STEP_TIMEOUT = 5
@@ -113,6 +115,9 @@ class HookedBackend(AsyncStorageBackend):
     async def refresh_lock(self, key, ttl, token):
         return await self._call('refresh_lock', key, ttl=ttl, token=token)
 
+    async def commit_result(self, key, value, ttl, token):
+        return await self._call('commit_result', key, value, ttl=ttl, token=token)
+
 
 class Handler:
     """Endpoint body that counts executions and can block or fail a given (1-based) call."""
@@ -122,6 +127,7 @@ class Handler:
         self.started = defaultdict(asyncio.Event)
         self.gates = {}
         self.errors = {}
+        self.responses = {}  # call number -> response to return instead of the default JSONResponse
 
     def block(self, call_number: int) -> asyncio.Event:
         self.gates[call_number] = asyncio.Event()
@@ -135,7 +141,7 @@ class Handler:
             await wait_for(self.gates[number])
         if number in self.errors:
             raise self.errors[number]
-        return JSONResponse({'call': number})
+        return self.responses.get(number) or JSONResponse({'call': number})
 
 
 def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
@@ -587,7 +593,9 @@ async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(ca
     assert status(resp) == 'new'
     assert hooked.counts['refresh_lock'] == 2  # the pre-handler check, then one beat: it stops once the lock is lost
     assert logged(caplog, 'Lost idempotency lock')
-    assert logged(caplog, 'was no longer held by this request')
+    assert logged(caplog, 'was lost while the handler ran')
+    assert logged(caplog, 'Discarded the response')
+    assert storage._store == {}  # the request that now owns the key decides what gets stored
     assert [entry[1] for entry in storage._locks.values()] == ['someone-else']
 
 
@@ -622,6 +630,85 @@ async def test_heartbeat_survives_refresh_errors(caplog):
     assert logged(caplog, 'Failed to refresh idempotency lock', with_traceback=True)
 
 
+@pytest.mark.asyncio
+async def test_commit_result_stores_response_and_releases_owned_lock(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=10, token='a')) is True
+
+    assert await resolve(lock_backend.get('k')) == {'v': 'a'}
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is True  # the commit released it
+
+
+@pytest.mark.asyncio
+async def test_commit_result_never_overwrites_newer_owner(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    await force_expire_lock(lock_backend, 'k')
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is True
+
+    assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=10, token='a')) is False
+    assert await resolve(lock_backend.get('k')) is None
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='c')) is False  # 'b' still holds it
+
+    assert await resolve(lock_backend.commit_result('k', {'v': 'b'}, ttl=10, token='b')) is True
+    assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=10, token='a')) is False
+    assert await resolve(lock_backend.get('k')) == {'v': 'b'}
+
+
+@pytest.mark.asyncio
+async def test_commit_result_after_lapsed_lease_is_stored_if_nobody_claimed_the_key(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    await force_expire_lock(lock_backend, 'k')
+
+    assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=10, token='a')) is True
+    assert await resolve(lock_backend.get('k')) == {'v': 'a'}
+
+
+@pytest.mark.asyncio
+async def test_stale_holder_cannot_overwrite_newer_result():
+    clock = FakeClock()
+    storage = ClockedMemoryBackend(clock)
+    handler = Handler()
+    gate_a = handler.block(1)
+
+    async with client_for(build_app(storage, handler, lock_ttl=30)) as client:
+        task_a = asyncio.create_task(send(client, 'stale-commit'))
+        await wait_for(handler.started[1])
+        clock.advance(31)  # A's lease runs out while its handler is still working
+        resp_b = await send(client, 'stale-commit')
+        before = await send(client, 'stale-commit')
+        gate_a.set()
+        resp_a = await task_a
+        after = await send(client, 'stale-commit')
+
+    assert resp_a.json() == {'call': 1}
+    assert status(resp_a) == 'new'  # A's client still gets A's own response
+    assert resp_b.json() == before.json() == after.json() == {'call': 2}
+    record = storage.get(decorator_module._storage_key('POST', '/pay', 'stale-commit'))
+    assert json.loads(load_response(record).body) == {'call': 2}
+    assert handler.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_response_is_stored_when_lease_lapsed_without_contender():
+    clock = FakeClock()
+    storage = ClockedMemoryBackend(clock)
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(storage, handler, lock_ttl=30)) as client:
+        task = asyncio.create_task(send(client, 'lapsed'))
+        await wait_for(handler.started[1])
+        clock.advance(31)  # the lease runs out, but no other request claims the key
+        gate.set()
+        resp = await task
+        replay = await send(client, 'lapsed')
+
+    assert status(resp) == 'new'
+    assert status(replay) == 'hit'
+    assert replay.json() == {'call': 1}
+    assert handler.calls == 1
+
+
 # --------------------------------------------------------------------------- 3. cache write failure
 
 
@@ -633,7 +720,7 @@ async def _storage_down(info):
 async def test_cache_write_failure_holds_lock_so_retry_does_not_rerun_handler(backend, caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     hooked = HookedBackend(backend)
-    hooked.before['set'] = _storage_down
+    hooked.before['commit_result'] = _storage_down
     handler = Handler()
 
     async with client_for(build_app(hooked, handler)) as client:
@@ -652,7 +739,7 @@ async def test_cache_write_failure_holds_lock_so_retry_does_not_rerun_handler(ba
 async def test_cache_write_failure_hold_ends_after_lock_ttl():
     clock = FakeClock()
     hooked = HookedBackend(ClockedMemoryBackend(clock))
-    hooked.before['set'] = _storage_down
+    hooked.before['commit_result'] = _storage_down
     handler = Handler()
 
     async with client_for(build_app(hooked, handler, lock_ttl=10)) as client:
@@ -670,7 +757,7 @@ async def test_cache_write_failure_hold_ends_after_lock_ttl():
 async def test_cache_write_failure_with_release_lock_policy_is_fail_open(backend, caplog):
     caplog.set_level(logging.WARNING, logger='idemptx')
     hooked = HookedBackend(backend)
-    hooked.before['set'] = _storage_down
+    hooked.before['commit_result'] = _storage_down
     handler = Handler()
 
     async with client_for(build_app(hooked, handler, on_cache_error='release_lock')) as client:
@@ -689,10 +776,10 @@ async def test_cache_write_failure_still_returns_response_when_holding_lock_fail
     hooked = HookedBackend(InMemoryBackend())
 
     async def storage_down_after_cache_write(info):
-        if hooked.counts['set']:
+        if hooked.counts['commit_result']:
             raise RuntimeError('storage down')
 
-    hooked.before['set'] = _storage_down
+    hooked.before['commit_result'] = _storage_down
     hooked.before['refresh_lock'] = storage_down_after_cache_write
     handler = Handler()
 
@@ -774,8 +861,8 @@ async def test_redis_keys_use_one_prefix_and_a_separate_lock_namespace():
     keys_after = set(client.keys('*'))
 
     digest = decorator_module._storage_key('POST', '/pay', 'layout')
-    assert keys_while_running == {f'idempotency:lock:{digest}'}
-    assert keys_after == {f'idempotency:cache:{digest}'}
+    assert keys_while_running == {f'idempotency:lock:{{{digest}}}'}
+    assert keys_after == {f'idempotency:cache:{{{digest}}}'}
 
 
 # --------------------------------------------------------------------------- 5. waiting for an in-flight request
@@ -954,11 +1041,13 @@ async def test_release_failure_does_not_mask_successful_response(backend, caplog
     hooked = HookedBackend(backend)
     hooked.before['release_lock'] = _release_fails
     handler = Handler()
+    # A 5xx is not cached (cache_status_codes), so the lock is released rather than committed.
+    handler.responses[1] = JSONResponse({'call': 1}, status_code=503)
 
     async with client_for(build_app(hooked, handler)) as client:
         resp = await send(client, 'masked')
 
-    assert resp.status_code == 200
+    assert resp.status_code == 503
     assert status(resp) == 'new'
     assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
 
@@ -1031,8 +1120,16 @@ async def test_async_redis_backend_propagates_unexpected_script_errors():
     assert storage._scripting_supported is True
 
 
-@pytest.mark.parametrize(('rewritten_token', 'released'), [('a', True), ('b', False)])
-def test_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(monkeypatch, rewritten_token, released):
+WATCH_OPERATIONS = {
+    'release': lambda storage: storage.release_lock('k', token='a'),
+    'refresh': lambda storage: storage.refresh_lock('k', ttl=10, token='a'),
+    'commit': lambda storage: storage.commit_result('k', {'v': 1}, ttl=10, token='a'),
+}
+
+
+@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
+@pytest.mark.parametrize('rewritten_token', ['a', 'b'])
+def test_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(monkeypatch, operation, rewritten_token):
     client = fakeredis.FakeRedis()
     storage = RedisBackend(client)
     storage._scripting_supported = False
@@ -1057,15 +1154,18 @@ def test_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(monkeyp
 
     monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
 
-    assert storage.release_lock('k', token='a') is released
+    assert WATCH_OPERATIONS[operation](storage) is (rewritten_token == 'a')
     assert interfered == [lock_key]
-    assert (client.get(lock_key) is None) is released
+    if rewritten_token == 'b':  # the new owner's lock and (absent) result are left alone
+        assert client.get(lock_key) == b'b'
+        assert client.get(storage._key('k')) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('rewritten_token', 'released'), [('a', True), ('b', False)])
+@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
+@pytest.mark.parametrize('rewritten_token', ['a', 'b'])
 async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(
-    monkeypatch, rewritten_token, released
+    monkeypatch, operation, rewritten_token
 ):
     client = fakeredis.aioredis.FakeRedis()
     storage = AsyncRedisBackend(client)
@@ -1091,9 +1191,11 @@ async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transac
 
     monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
 
-    assert await storage.release_lock('k', token='a') is released
+    assert await WATCH_OPERATIONS[operation](storage) is (rewritten_token == 'a')
     assert interfered == [lock_key]
-    assert (await client.get(lock_key) is None) is released
+    if rewritten_token == 'b':
+        assert await client.get(lock_key) == b'b'
+        assert await client.get(storage._key('k')) is None
 
 
 # --------------------------------------------------------------------------- sync backends stay off the event loop
