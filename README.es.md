@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:5e4debba6082d9b5e2dd802f4b2a965d42be51085bf15c03d2839937fff5612a -->
+<!-- source: README.md sha256:409f7d7d607e9cc5d99ba16a6973ae2212ce5479c0ef18c37d8a1cc7e88c9786 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -24,6 +24,7 @@ Admite Redis como backend para la deduplicación, el bloqueo distribuido y el al
 - 🔒 Bloqueo respaldado por Redis para evitar la doble ejecución
 - ⚡️ Backends síncronos y asíncronos, con detección automática
 - 🧠 Validación de la firma de la solicitud (método + ruta + consulta ordenada + cuerpo, además de los encabezados `Authorization` y `Cookie` por defecto)
+- 👥 `key_scope` opcional, que mantiene separadas las claves de distintos usuarios o inquilinos
 - ⏳ Comportamiento configurable de `wait_timeout`
 - 🔁 Reproducción exacta de la respuesta desde la caché (bytes del cuerpo, código de estado y encabezados) para dict, list, modelos de Pydantic, rutas con `response_model` y cualquier `Response` que no sea de streaming
 - 🚫 Las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento puede tener éxito tras un error transitorio
@@ -85,6 +86,8 @@ Los clientes envían en el encabezado `Idempotency-Key` un valor nuevo y aleator
 
 El cuerpo tiene la forma de error habitual de FastAPI, p. ej., `{"detail": "Missing Idempotency-Key"}`. Cada excepción expone además `status_code`, `detail` y `headers`, para que pueda construir su propia respuesta a partir de ellos.
 
+Un `key_scope` que lanza una excepción distinta de `HTTPException`, o que devuelve un ámbito no válido, hace que la solicitud falle con un `RuntimeError`, un `500` tanto si el manejador está instalado como si no: consulte [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope).
+
 Una solicitud se compara con la respuesta almacenada para su clave, de modo que una solicitud distinta enviada mientras la primera con esa clave todavía se está ejecutando recibe `409` (o espera, con `wait_timeout`), no `422`. Recibe `422` una vez que la primera respuesta se ha almacenado; si esa respuesta no se almacena en caché (véase `cache_status_codes`), se ejecuta en cambio como una solicitud nueva.
 
 > ⚠️ Cambio de comportamiento en 0.3.0: una clave reutilizada con una solicitud distinta es un **422**. La 0.2.x no incluía ningún manejador, y las propias pruebas de este proyecto lo asignaban a 409. Para mantener el 409, registre su propio manejador para `ConflictRequestException`.
@@ -106,19 +109,21 @@ Un manejador que usted mismo registre para una de estas excepciones tiene priori
     cache_status_codes=range(200, 500),
     lock_ttl=30,
     on_cache_error='hold_lock',
+    key_scope=user_scope,
 )
 ```
 
-El ejemplo enumera todas las opciones en el orden de los parámetros de `idempotent()`.
+El ejemplo enumera todas las opciones en el orden de los parámetros de `idempotent()`. La última, `key_scope`, solo se puede pasar por nombre; `user_scope` representa una función como la de [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope).
 
 - `key_ttl` (por defecto `3600`, es decir, 1 hora): segundos que una respuesta completada permanece en caché para reproducirla. Debe ser > 0. Véase [Cómo elegir `key_ttl`](#cómo-elegir-key_ttl).
 - `wait_timeout` (por defecto `0`): cuando otra solicitud tiene el bloqueo de la misma clave, espera como máximo esta cantidad de segundos (comprobando cada 0.1 s): la respuesta en caché de esa solicitud se reproduce en cuanto aparece, y si esa solicitud libera la clave sin almacenar ninguna (falló, o su respuesta no se almacena en caché), esta solicitud se hace cargo de la clave y ejecuta el endpoint. `0` responde de inmediato con `RequestInProgressException` (409), y lo mismo ocurre cuando la espera termina mientras la otra solicitud todavía tiene el bloqueo.
-- `validate_signature` (por defecto `True`): compara un hash de la solicitud con el almacenado para la clave y lanza `ConflictRequestException` (422) cuando difieren. El hash abarca el método, la ruta, los parámetros de consulta ordenados por nombre, los bytes sin procesar del cuerpo y los encabezados enumerados en `signature_headers`. Con `False`, no se calcula ningún hash y cualquier solicitud que reutilice una clave recibe la respuesta en caché, la envíe quien la envíe.
-- `signature_headers` (por defecto `('authorization', 'cookie')`): encabezados de la solicitud (sin distinguir mayúsculas de minúsculas) incluidos en la firma. Con el valor por defecto, otro usuario que reutilice una clave recibe un 422 en lugar de la respuesta del primer usuario. Lea *Aislamiento entre usuarios*, en Limitaciones más abajo, antes de reducir la lista, y añada cualquier otro encabezado con el que se autentiquen sus clientes. Debe ser una secuencia de nombres, no una sola cadena.
+- `validate_signature` (por defecto `True`): compara un hash de la solicitud con el almacenado para la clave y lanza `ConflictRequestException` (422) cuando difieren. El hash abarca el método, la ruta, los parámetros de consulta ordenados por nombre, los bytes sin procesar del cuerpo y los encabezados enumerados en `signature_headers`. Con `False`, no se calcula ningún hash y cualquier solicitud que reutilice una clave recibe la respuesta en caché, la envíe quien la envíe (con `key_scope`, cualquier solicitud con el mismo ámbito).
+- `signature_headers` (por defecto `('authorization', 'cookie')`): encabezados de la solicitud (sin distinguir mayúsculas de minúsculas) incluidos en la firma. Con el valor por defecto, otro usuario que reutilice una clave recibe un 422 en lugar de la respuesta del primer usuario, salvo que `key_scope` dé ámbitos distintos a los dos usuarios: la solicitud del segundo usuario se ejecuta entonces como una nueva. Lea *Aislamiento entre usuarios*, en Limitaciones más abajo, antes de reducir la lista, y añada cualquier otro encabezado con el que se autentiquen sus clientes. Debe ser una secuencia de nombres, no una sola cadena.
 - `cache_status_codes` (por defecto `range(100, 500)`, es decir, todo salvo 5xx): códigos de estado cuyas respuestas se almacenan en caché y se reproducen. Una respuesta con otro estado se devuelve igualmente, pero no se almacena en caché, de modo que un reintento con la misma clave vuelve a ejecutar el endpoint. Por ejemplo, `range(200, 300)` almacena en caché solo los éxitos y `range(100, 600)` lo almacena todo.
 - `lock_ttl` (por defecto `30`): vida, en segundos (> 0), del bloqueo que una solicitud mantiene sobre su clave mientras se ejecuta el endpoint. El bloqueo se renueva cada `lock_ttl / 3` segundos mientras la solicitud siga trabajando con él, así que el endpoint puede ejecutarse durante más tiempo que `lock_ttl`; `lock_ttl` solo limita cuánto tiempo un proceso caído o atascado mantiene bloqueada la clave. Pasado ese tiempo, un reintento con la misma clave vuelve a ejecutar el endpoint.
 - `on_cache_error` (por defecto `'hold_lock'`): qué ocurre con el bloqueo cuando el endpoint devolvió una respuesta que debía almacenarse en caché, pero no se confirmó que se almacenara, porque el backend lanzó una excepción o la solicitud se canceló entretanto (véase *Fallos del almacenamiento* más abajo). `'hold_lock'` intenta mantener el bloqueo hasta que expire `lock_ttl`, de modo que los reintentos en ese intervalo reciben `RequestInProgressException` (409) en lugar de volver a ejecutar el endpoint. `'release_lock'` intenta liberarlo de inmediato (fail-open: salvo que la respuesta sí se haya almacenado, un reintento vuelve a ejecutar el endpoint). Cualquiera de las dos solo actúa sobre un bloqueo que esta solicitud todavía tenga.
 - `required` (por defecto `True`): con `False`, una solicitud sin encabezado `Idempotency-Key` ejecuta el endpoint con normalidad, sin bloqueo ni caché, en lugar de lanzar `MissingKeyException` (400).
+- `key_scope` (por defecto `None`, solo por nombre): una función que recibe la solicitud y devuelve su ámbito, una cadena como el ID del usuario o del inquilino autenticado. Las solicitudes con ámbitos distintos nunca comparten un bloqueo ni una respuesta en caché. Se llama una vez para cada solicitud con una `Idempotency-Key`. Con `None`, las claves son las mismas que sin esta opción. Consulte [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope).
 
 ### Cómo elegir `key_ttl`
 
@@ -156,9 +161,109 @@ Los bloqueos añaden poco: una clave pequeña por cada solicitud en curso. Deje 
 
 > ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x conservaba las respuestas durante 300 segundos por defecto, al igual que la primera versión candidata, 0.3.0rc1. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
 
+### Aislar las claves por usuario o inquilino (`key_scope`)
+
+Sin `key_scope`, una solicitud se almacena bajo su método, su ruta y su `Idempotency-Key`, de modo que las solicitudes de dos usuarios que envían la misma clave comparten un bloqueo y una respuesta en caché: solo la comprobación de la firma impide que el segundo usuario reciba la respuesta del primero (consulte *Aislamiento entre usuarios* en Limitaciones). Con `key_scope`, cada solicitud se almacena también bajo su ámbito (scope), una cadena que una función suya devuelve para ella, como el ID del usuario o del inquilino autenticado. Las solicitudes con ámbitos distintos nunca comparten un bloqueo ni una respuesta en caché, sean cuales sean sus firmas: cada usuario o inquilino ejecuta el endpoint una vez por cada una de sus claves y recibe sus propias respuestas.
+
+La función recibe la `Request` y nada más. idemptx la llama una vez para cada solicitud con una `Idempotency-Key`, después de que se ejecuten el middleware y las dependencias del endpoint, y antes de leer la caché o adquirir el bloqueo. FastAPI no resuelve los parámetros de la función, así que esta no puede declarar dependencias propias: lee una identidad que su autenticación ya ha verificado, de `request.state` o de `request.user`. FastAPI entrega lo que devuelve una dependencia solo al endpoint, por lo que una dependencia tiene que guardar la identidad también en `request.state`. Para dejar su dependencia de autenticación tal como está, envuélvala en una que lo haga:
+
+```python
+from dataclasses import dataclass
+
+from fastapi import Depends, Request
+from idemptx import idempotent
+
+
+@dataclass(frozen=True)
+class User:
+    id: str  # stable, unique and never reused, e.g. the user's primary key
+
+
+def get_current_user(request: Request) -> User:
+    ...  # your authentication: verify the token or session, or raise HTTPException(status_code=401)
+
+
+def payment_user(request: Request, user: User = Depends(get_current_user)) -> User:
+    # Share the user that get_current_user verified with user_scope.
+    request.state.payment_user = user
+    return user
+
+
+async def user_scope(request: Request) -> str:
+    user = getattr(request.state, 'payment_user', None)
+    if not isinstance(user, User):
+        raise LookupError('payment_user did not run for this request')
+    if not isinstance(user.id, str) or not user.id.strip():
+        raise ValueError('the user has no valid ID')
+    return f'user-v1:{user.id}'
+
+
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60, key_scope=user_scope)
+async def create_payment(request: Request, user: User = Depends(payment_user)):
+    return {'status': 'paid', 'user': user.id}
+```
+
+`get_current_user` podría establecer `request.state` por sí misma, pero las pruebas que la sustituyen con `app.dependency_overrides[get_current_user]` se saltarían entonces ese paso, y sus solicitudes con una clave recibirían un `500`. Una dependencia que la envuelve, como `payment_user`, sigue funcionando con esas sustituciones. Si el endpoint pide el usuario con `Security(get_current_user, scopes=[...])` (scopes de OAuth2, que no tienen nada que ver con `key_scope`), haga que la dependencia que la envuelve use `Security` con los mismos scopes, y no añada otra dependencia de `get_current_user` sin ellos: FastAPI autenticaría entonces cada solicitud dos veces.
+
+Con el `AuthenticationMiddleware` de Starlette, la función puede leer `request.user`. Compruebe que el usuario está autenticado y tiene un ID: una solicitud anónima tiene un `UnauthenticatedUser`, cuyo `display_name` es `''`, así que `f'user-v1:{request.user.display_name}'` daría a todas las solicitudes anónimas el mismo ámbito, `'user-v1:'`.
+
+```python
+from fastapi import HTTPException
+from starlette.authentication import SimpleUser
+
+
+def require_user(request: Request) -> None:
+    if not request.user.is_authenticated:
+        raise HTTPException(status_code=401)
+
+
+async def user_scope(request: Request) -> str:
+    user = request.user
+    if not user.is_authenticated or not isinstance(user, SimpleUser) or not user.username.strip():
+        raise LookupError('no authenticated user')
+    return f'user-v1:{user.username}'  # the user's ID, as your AuthenticationBackend sets it
+
+
+@app.post('/orders', dependencies=[Depends(require_user)])
+@idempotent(storage_backend=redis_backend, key_scope=user_scope)
+async def create_order(request: Request):
+    return {'status': 'created'}
+```
+
+| Solicitud | Qué ocurre |
+|---|---|
+| Sin `Idempotency-Key` | No se llama a `key_scope`. Con `required=True`, un `400`; con `required=False`, el endpoint se ejecuta, sin bloqueo ni caché. |
+| `key_scope` lanza una `HTTPException` | La respuesta de esa excepción, p. ej., un `401` con su encabezado `WWW-Authenticate`. La solicitud no lee la caché, no adquiere el bloqueo ni ejecuta el endpoint. |
+| `key_scope` lanza cualquier otra cosa, o devuelve algo que no es una cadena no vacía | Un `500` (un `RuntimeError`, se use `install_exception_handlers` o no) y un error en el registro. La solicitud no lee la caché, no adquiere el bloqueo ni ejecuta el endpoint. |
+| Mismo ámbito y misma clave que una respuesta almacenada | Se reproduce la respuesta almacenada (`X-Idempotency-Status: hit`), o un `422` si la solicitud difiere de la almacenada. Mientras se ejecuta la primera solicitud: un `409`, o una espera con `wait_timeout`. |
+| Otro ámbito, la misma clave | Una solicitud nueva (`new`): no espera a la solicitud del otro ámbito, no entra en conflicto con ella ni la reproduce. |
+
+Lo que debe tener en cuenta:
+
+- **El endpoint no se ejecuta en una reproducción**, así que tampoco una comprobación que esté en su cuerpo. Autentique y autorice cada solicitud en una dependencia o en un middleware, que también se ejecutan en las reproducciones. De lo contrario, una solicitud cuyos permisos se hayan reducido desde entonces, p. ej., una con un token que ya no puede hacer pagos y `signature_headers=()`, sigue recibiendo la respuesta almacenada para su ámbito.
+- **Use una identidad autenticada y estable.** El ámbito decide de quién son las respuestas que puede recibir una solicitud. Derívelo de lo que su autenticación verificó, nunca de un encabezado o un parámetro que el cliente pueda fijar a su antojo (un encabezado de inquilino sirve una vez que su aplicación ha comprobado que el usuario pertenece a ese inquilino). No use el token, una dirección de correo electrónico ni un nombre visible, que cambian o se pueden reutilizar: use ID estables que nunca se asignen a otra persona.
+- **Mejor fallar que compartir.** Si una solicitud no tiene identidad, lance una excepción. No incluya `None` ni un ID vacío en la cadena (`f'user-v1:{None}'` es un ámbito válido, el mismo para todas esas solicitudes), y no recurra a un valor compartido como `'anonymous'`.
+- **El mismo ámbito en cada intento.** Un reintento debe obtener el ámbito del primer intento, o ejecutará el endpoint de nuevo: no lo derive de nada que cambie entre intentos, como el token, un ID de sesión o la hora.
+- **Indique qué identifica el ámbito, con una versión.** Empiécelo con el tipo de identidad y una versión, como `user-v1:<id>` o `tenant-v1:<id>`, para que ID de distintos tipos, o de un esquema de ID que usted sustituya, nunca den el mismo ámbito. Si el ámbito combina varios valores, valide cada uno y luego combínelos sin ambigüedad, p. ej., `json.dumps(['user-v1', tenant_id, user_id])`.
+- **`request.state`, no una `ContextVar`.** Una dependencia `def` normal se ejecuta en un hilo de trabajo, y una `ContextVar` que establezca se pierde cuando retorna. Pase la identidad en `request.state`.
+- **No toque el cuerpo.** No lea la solicitud con `request.stream()` ni con `request.form()` en la función: idemptx no podría volver a leer el cuerpo para la firma de la solicitud.
+- **Un parámetro `Request`.** Como cualquier endpoint de `@idempotent`, el endpoint necesita un parámetro anotado como `Request`; la función recibe esa solicitud.
+- **Aplicaciones montadas.** Una subaplicación montada con `app.mount(...)` no ejecuta las dependencias de la aplicación en la que está montada (`FastAPI(dependencies=[...])`): declare la dependencia que establece `request.state` en la subaplicación o en sus rutas, o cada una de sus solicitudes con una clave recibirá un `500`. El middleware sí abarca las aplicaciones montadas.
+- **`async def`, salvo que bloquee.** Una función `async def` se ejecuta en el bucle de eventos. Una función `def` normal se ejecuta en un hilo de trabajo, como máximo 40 a la vez por bucle de eventos, aparte del pool de hilos que ejecuta los endpoints y las dependencias `def` normales. Una función que solo lee `request.state` o `request.user` conviene escribirla como `async def`. Si la función devuelve un awaitable, idemptx lo espera una vez. Se ejecuta para cada solicitud con una clave, reproducciones incluidas, así que manténgala rápida y sin efectos secundarios.
+- **Privacidad.** idemptx solo incorpora el ámbito a la clave mediante el hash: no lo registra ni lo almacena. Cuando la función falla, idemptx registra un error con el nombre de la función, la plantilla de ruta de la ruta, qué salió mal y el tipo de la excepción o del valor devuelto, p. ej., `key_scope user_scope failed for POST /payments: raised (LookupError)`, pero no el ámbito, el mensaje de la excepción ni su traceback.
+
+**`signature_headers` con `key_scope`.** Dentro de un ámbito, la comprobación de la firma sigue aplicándose, así que mantenga el valor por defecto, `('authorization', 'cookie')`, salvo que tenga un motivo para cambiarlo. Con el valor por defecto, un reintento enviado con un token de acceso renovado recibe un `422`, como sin `key_scope`. Si el ámbito es el usuario autenticado, puede omitir `authorization`, `signature_headers=('cookie',)`, para que ese reintento reciba en su lugar la respuesta almacenada, pero solo si una respuesta puede ir a todos los tokens y sesiones de ese usuario: el reintento la recibe exactamente como se almacenó, con su cuerpo y sus encabezados `Set-Cookie` incluidos, de modo que una sesión con menos permisos, o en otro dispositivo, recibiría lo que recibió la primera. Omita `cookie` solo con la misma condición, y mantenga cualquier otro encabezado del que dependan sus respuestas.
+
+**Activar `key_scope`, cambiarlo o desactivarlo.** Actualizar idemptx sin definir `key_scope` no cambia ninguna clave: los procesos con y sin la actualización comparten bloqueos y respuestas almacenadas, así que puede actualizarlos de uno en uno. Definir `key_scope` en un endpoint, cambiar lo que devuelve o quitarlo cambia las claves de las solicitudes de ese endpoint: un intento enviado antes del cambio y su reintento después de él ya no comparten un bloqueo ni una respuesta almacenada, de modo que el reintento ejecuta el endpoint de nuevo, incluso mientras el primer intento todavía se está ejecutando. idemptx nunca busca una solicitud bajo ambas claves (no hay lecturas dobles): no puede comprobar ambas de forma atómica, y una respuesta almacenada sin ámbito no registra de quién era. Esperar a que pasen `lock_ttl` o `key_ttl` tampoco hace que el cambio sea seguro: una solicitud conserva su bloqueo mientras se ejecuta, y un cliente puede reintentar más tarde que `key_ttl`. Por lo tanto:
+
+- Cambie a la vez todos los procesos que sirven el endpoint, o enrute las solicitudes de modo que todos los intentos de una operación lleguen a procesos con la misma configuración: los procesos con configuraciones distintas no ven los bloqueos de los demás.
+- Haga el cambio cuando no haya ninguna solicitud del endpoint en curso, o siga enviando las solicitudes de las operaciones iniciadas antes del cambio a procesos con la configuración anterior, mientras los clientes puedan reintentarlas.
+- Proteja lo que no debe ocurrir dos veces también en el sistema que lo registra, como se describe en [Limitaciones conocidas del bloqueo](#limitaciones-conocidas-del-bloqueo): transmita la `Idempotency-Key` a un proveedor de pagos que admita claves de idempotencia, o registre un ID único de la operación en la misma transacción de base de datos, para que un reintento que ejecute el endpoint de nuevo no pueda repetir su efecto secundario.
+
 ### Bloqueo y concurrencia
 
-- Una solicitud adquiere un bloqueo sobre su clave (el método, la ruta y la `Idempotency-Key`) antes de ejecutar el endpoint, y vuelve a consultar la caché después de adquirirlo, de modo que, si entretanto se almacenó una respuesta, se reproduce esa respuesta.
+- Una solicitud adquiere un bloqueo sobre su clave (el método, la ruta y la `Idempotency-Key`, y su ámbito con `key_scope`) antes de ejecutar el endpoint, y vuelve a consultar la caché después de adquirirlo, de modo que, si entretanto se almacenó una respuesta, se reproduce esa respuesta.
 - El bloqueo pertenece a la solicitud que lo adquirió: una solicitud cuyo bloqueo expiró no puede liberar ni renovar el bloqueo de la solicitud que se hizo cargo de la clave, y nunca sobrescribe la respuesta que esa solicitud almacena.
 - Si resulta que el bloqueo expiró antes de que empezara el endpoint, el endpoint no se ejecuta: la solicitud reproduce una respuesta almacenada o, mientras no haya pasado su `wait_timeout`, vuelve a reclamar la clave, y en caso contrario responde con `RequestInProgressException` (409). Esto se comprueba de nuevo cuando un endpoint `def` normal obtiene su hilo de trabajo, ya que puede haber tenido que esperar uno.
 - Si la solicitud se cancela después de que el endpoint haya devuelto su respuesta, pero antes de que esta se almacene, `on_cache_error` se aplica igual que ante un error de almacenamiento. Un endpoint `async def` cancelado mientras se ejecuta se interrumpe y el bloqueo se libera, de modo que un reintento lo vuelve a ejecutar. Un endpoint `def` normal no se puede interrumpir en su hilo de trabajo: la solicitud mantiene el bloqueo hasta que el endpoint termina, intenta almacenar su respuesta dentro de un tiempo límite (véase *Fallos del almacenamiento*) y solo entonces deja pasar la cancelación. Un reintento reproduce esa respuesta solo si se almacenó; si no se puede confirmar que se haya almacenado, se aplica `on_cache_error`.
@@ -178,7 +283,7 @@ Esto es lo que ocurre cuando el backend de almacenamiento lanza una excepción (
 
 ### Registro
 
-idemptx informa de lo que requiere atención, como `Lost idempotency lock ...` o una respuesta que no pudo almacenar, mediante advertencias y errores del logger `idemptx` y de los loggers que cuelgan de él (`idemptx.decorator`, ...). Si su aplicación no configura el registro (logging), Python los imprime mediante su manejador de último recurso (last-resort handler): solo el mensaje, sin hora, nivel ni nombre del logger. La configuración de registro por defecto de uvicorn solo abarca los loggers propios de uvicorn. Una configuración mínima, que se ejecuta al iniciar su aplicación:
+idemptx informa de lo que requiere atención, como `Lost idempotency lock ...`, una respuesta que no pudo almacenar o un `key_scope` que falló, mediante advertencias y errores del logger `idemptx` y de los loggers que cuelgan de él (`idemptx.decorator`, ...). Si su aplicación no configura el registro (logging), Python los imprime mediante su manejador de último recurso (last-resort handler): solo el mensaje, sin hora, nivel ni nombre del logger. La configuración de registro por defecto de uvicorn solo abarca los loggers propios de uvicorn. Una configuración mínima, que se ejecuta al iniciar su aplicación:
 
 ```python
 import logging
@@ -321,13 +426,13 @@ Una respuesta reproducida lleva los encabezados con los que se almacenó, por lo
 - **Qué se reproduce**: los bytes exactos del cuerpo, el código de estado y los encabezados, en su orden original (incluidos los encabezados repetidos, como varios `Set-Cookie`). Solo `Content-Length` no se almacena: se vuelve a calcular a partir del cuerpo y va después de los encabezados almacenados. `StreamingResponse` y `FileResponse` nunca se almacenan en caché: se dejan pasar y se registra una advertencia una vez por endpoint, de modo que los reintentos vuelven a ejecutar el endpoint. Las excepciones lanzadas (p. ej., `HTTPException`) tampoco se almacenan en caché.
 - **Códigos de estado**: las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento se ejecuta de nuevo. Use `cache_status_codes` para elegir qué se almacena en caché, p. ej., `cache_status_codes=range(200, 300)`, o `range(100, 600)` para almacenarlo todo. Un reintento tras una respuesta que no se almacenó en caché, o tras una excepción lanzada por el endpoint, vuelve a ejecutar el endpoint y repite así lo que el primer intento hizo antes de fallar, p. ej., un cobro cuya confirmación se perdió: pase el `Idempotency-Key` al servicio que realiza ese cambio, si admite claves de idempotencia, o elimine los duplicados donde se registra el cambio.
 - **Firma de la solicitud**: el método, la ruta, los parámetros de consulta (ordenados por nombre), el cuerpo sin procesar y los encabezados enumerados en `signature_headers` (por defecto: `('authorization', 'cookie')`). Otros encabezados (`User-Agent`, IDs de trazas, ...) pueden cambiar entre reintentos. Con `validate_signature=False` no se calcula ninguna firma y las respuestas nuevas no llevan `X-Idempotency-Signature`.
-- **Aislamiento entre usuarios**: la clave de caché es solo el método, la ruta y la `Idempotency-Key`; no incluye al usuario. Lo que impide que un usuario reciba la respuesta en caché de otro usuario (con el cuerpo y `Set-Cookie` incluidos, reproducidos tal cual) cuando ambos envían la misma clave es la comprobación de la firma, que solo funciona si las credenciales están en `signature_headers`:
+- **Aislamiento entre usuarios**: sin `key_scope`, la clave de caché es solo el método, la ruta y la `Idempotency-Key`; no incluye al usuario. Lo que impide entonces que un usuario reciba la respuesta en caché de otro usuario (con el cuerpo y `Set-Cookie` incluidos, reproducidos tal cual) cuando ambos envían la misma clave es la comprobación de la firma, que solo funciona si las credenciales están en `signature_headers`. Con `key_scope`, las solicitudes con ámbitos distintos nunca comparten una respuesta en caché, y lo que sigue se aplica solo a las solicitudes con el mismo ámbito (consulte [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope)):
   - `Cookie` está en el valor por defecto para que las sesiones basadas en cookies queden aisladas del mismo modo que con `Authorization`: otro usuario que reutilice la clave recibe `ConflictRequestException` (un 422 con `install_exception_handlers`) en lugar de la respuesta del primer usuario.
-  - El precio: un reintento cuyo encabezado `Cookie` haya cambiado (por ejemplo, porque la primera respuesta estableció una cookie nueva, o porque cambió una cookie de seguimiento) también recibe `ConflictRequestException` (422). Puede reducir la lista, p. ej., `signature_headers=('authorization',)`, pero entonces debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios (p. ej., que los clientes generen claves aleatorias y no las reutilicen).
-  - `Authorization` tiene el mismo precio: un cliente que renueva su token de acceso entre dos intentos de una solicitud, como hacen los clientes de OAuth y JWT cuando un token expira, envía el reintento con otro encabezado `Authorization`, y ese reintento también recibe `ConflictRequestException` (422), aunque venga del mismo usuario. Para evitarlo, envíe todos los intentos de una solicitud con el mismo token mientras sea válido, p. ej., renovando un token que está a punto de expirar antes del primer intento y no entre intentos. Quitar `authorization` de `signature_headers` también lo evita, pero entonces, como con `Cookie`, debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios.
-  - Si los clientes se autentican con otro encabezado (una clave de API, un encabezado de inquilino, ...), añádalo a `signature_headers`. Una lista vacía o `validate_signature=False` no ofrecen ningún aislamiento.
-  - Los clientes deben generar una clave aleatoria e impredecible para cada operación, como un UUID v4. Otro cliente también puede usar una clave que se pueda predecir, como un número de pedido, con el mismo método y la misma ruta. Con el valor por defecto `wait_timeout=0`, la segunda de dos solicitudes con la misma clave recibe `409` mientras se ejecuta la primera. Una vez almacenada la respuesta de la primera, y hasta que expire (`key_ttl`), la segunda recibe `422` si sus firmas difieren y `validate_signature` está activado (el valor por defecto); si no, se le reproduce la respuesta de la primera. En ninguno de los dos casos se ejecuta la segunda solicitud. Así, otro cliente que use la clave primero impide que se ejecute la solicitud a la que estaba destinada, y uno que la use después puede recibir la respuesta de esa solicitud si sus firmas coinciden, como cuando una clave se comparte entre usuarios.
-  - Un aislamiento completo, independiente de la firma, requiere que la clave de caché se limite a cada usuario o inquilino, algo que está previsto como una funcionalidad aparte.
+  - El precio: un reintento cuyo encabezado `Cookie` haya cambiado (por ejemplo, porque la primera respuesta estableció una cookie nueva, o porque cambió una cookie de seguimiento) también recibe `ConflictRequestException` (422). Puede reducir la lista, p. ej., `signature_headers=('authorization',)`, pero entonces debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios (p. ej., que los clientes generen claves aleatorias y no las reutilicen), o de que distintos usuarios tengan siempre ámbitos distintos con `key_scope`.
+  - `Authorization` tiene el mismo precio: un cliente que renueva su token de acceso entre dos intentos de una solicitud, como hacen los clientes de OAuth y JWT cuando un token expira, envía el reintento con otro encabezado `Authorization`, y ese reintento también recibe `ConflictRequestException` (422), aunque venga del mismo usuario. Para evitarlo, envíe todos los intentos de una solicitud con el mismo token mientras sea válido, p. ej., renovando un token que está a punto de expirar antes del primer intento y no entre intentos. Quitar `authorization` de `signature_headers` también lo evita, pero entonces, como con `Cookie`, debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios. Con `key_scope` definido como el usuario autenticado, distintos usuarios nunca comparten una clave, y puede omitir `authorization` si una respuesta almacenada puede ir a todos los tokens y sesiones del mismo usuario: el reintento la recibe exactamente como se almacenó, `Set-Cookie` incluido, sean cuales sean los permisos de su propio token o sesión (consulte *`signature_headers` con `key_scope`*).
+  - Si los clientes se autentican con otro encabezado (una clave de API, un encabezado de inquilino, ...), añádalo a `signature_headers`. Sin `key_scope`, una lista vacía o `validate_signature=False` no ofrecen ningún aislamiento.
+  - Los clientes deben generar una clave aleatoria e impredecible para cada operación, como un UUID v4. Otro cliente también puede usar una clave que se pueda predecir, como un número de pedido, con el mismo método y la misma ruta. Con el valor por defecto `wait_timeout=0`, la segunda de dos solicitudes con la misma clave recibe `409` mientras se ejecuta la primera. Una vez almacenada la respuesta de la primera, y hasta que expire (`key_ttl`), la segunda recibe `422` si sus firmas difieren y `validate_signature` está activado (el valor por defecto); si no, se le reproduce la respuesta de la primera. En ninguno de los dos casos se ejecuta la segunda solicitud. Así, otro cliente que use la clave primero impide que se ejecute la solicitud a la que estaba destinada, y uno que la use después puede recibir la respuesta de esa solicitud si sus firmas coinciden, como cuando una clave se comparte entre usuarios. Con `key_scope`, solo un cliente con el mismo ámbito puede hacer esto: un cliente con otro ámbito que use la clave ejecuta una solicitud propia.
+  - Para un aislamiento que no dependa de la firma, defina `key_scope` como una identidad que su aplicación autentica, como el usuario o el inquilino: las solicitudes con ámbitos distintos nunca comparten entonces un bloqueo ni una respuesta en caché, ni siquiera con un `signature_headers` vacío o `validate_signature=False`.
 - **Actualización desde 0.2.x**: 0.3.0 no lee las respuestas ni los bloqueos que almacenó 0.2.x, por lo que ambas versiones no deben atender las mismas solicitudes al mismo tiempo. Siga los [pasos de actualización del registro de cambios](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
 
 ### Limitaciones conocidas del bloqueo

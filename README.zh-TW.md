@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:5e4debba6082d9b5e2dd802f4b2a965d42be51085bf15c03d2839937fff5612a -->
+<!-- source: README.md sha256:409f7d7d607e9cc5d99ba16a6973ae2212ce5479c0ef18c37d8a1cc7e88c9786 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -24,6 +24,7 @@
 - 🔒 以 Redis 實作的鎖，防止重複執行
 - ⚡️ 同步與非同步後端，自動偵測
 - 🧠 請求簽章驗證（HTTP 方法 + 路徑 + 排序後的查詢參數 + 主體，預設再加上 `Authorization` 與 `Cookie` 標頭）
+- 👥 可選的 `key_scope`，讓不同使用者或租戶的鍵彼此分開
 - ⏳ 可設定的 `wait_timeout` 行為
 - 🔁 從快取精確重播回應（主體位元組、狀態碼與標頭），適用於 dict、list、Pydantic 模型、`response_model` 路由，以及任何非串流的 `Response`
 - 🚫 預設不快取 5xx 回應，因此發生暫時性錯誤後，重試仍可能成功
@@ -85,6 +86,8 @@ async def create_order(request: Request):
 
 回應主體採用 FastAPI 一貫的錯誤格式，例如 `{"detail": "Missing Idempotency-Key"}`。每個例外也都提供 `status_code`、`detail` 與 `headers`，你可以用它們自行組出回應。
 
+`key_scope` 拋出 `HTTPException` 以外的例外，或回傳無效的範圍時，請求會以 `RuntimeError` 失敗；無論是否安裝了處理器，結果都是 `500`：請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
+
 請求比對的對象是其鍵所儲存的回應，因此帶有該鍵的第一個請求仍在執行時，送來的另一個不同請求會得到 `409`（若設定了 `wait_timeout` 則會等待），而不是 `422`。第一個回應儲存之後，它才會得到 `422`；如果那個回應不會被快取（請參閱 `cache_status_codes`），它則會被當成新的請求執行。
 
 > ⚠️ 0.3.0 的行為變更：以不同的請求重複使用鍵，會得到 **422**。0.2.x 沒有提供處理器，而本專案自己的測試把這種情況對應為 409。若要維持 409，請為 `ConflictRequestException` 註冊你自己的處理器。
@@ -106,19 +109,21 @@ async def create_order(request: Request):
     cache_status_codes=range(200, 500),
     lock_ttl=30,
     on_cache_error='hold_lock',
+    key_scope=user_scope,
 )
 ```
 
-這個範例依照 `idempotent()` 參數的順序列出所有選項。
+這個範例依照 `idempotent()` 參數的順序列出所有選項。最後一個選項 `key_scope` 只能以名稱傳入；`user_scope` 代表一個函式，例如[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)中的那個。
 
 - `key_ttl`（預設 `3600`，即 1 小時）：已完成的回應保留在快取中供重播的秒數。必須大於 0。請參閱[如何選擇 `key_ttl`](#如何選擇-key_ttl)。
 - `wait_timeout`（預設 `0`）：當另一個請求持有同一個鍵的鎖時，最多等待這麼多秒（每 0.1 秒檢查一次）：該請求的快取回應一出現就立即重播；如果那個請求釋放了鍵卻沒有快取任何回應（它失敗了，或它的回應不會被快取），這個請求會接手這個鍵並執行端點。`0` 會立即以 `RequestInProgressException`（409）回應；等待結束時另一個請求仍持有鎖的話，也是如此。
-- `validate_signature`（預設 `True`）：將請求的雜湊與該鍵所儲存的雜湊比對，兩者不同時拋出 `ConflictRequestException`（422）。雜湊涵蓋 HTTP 方法、路徑、依名稱排序的查詢參數、原始主體位元組，以及 `signature_headers` 列出的標頭。設為 `False` 時不計算雜湊，任何重複使用某個鍵的請求都會拿到快取的回應，不論是誰送出的。
-- `signature_headers`（預設 `('authorization', 'cookie')`）：納入簽章的請求標頭（不分大小寫）。使用預設值時，其他使用者重複使用某個鍵，會得到 422，而不是第一個使用者的回應。縮減這個清單之前，請先閱讀下方「限制」中的「使用者之間的隔離」，並加入你的用戶端用來驗證身分的其他任何標頭。它必須是由名稱組成的序列，不能是單一字串。
+- `validate_signature`（預設 `True`）：將請求的雜湊與該鍵所儲存的雜湊比對，兩者不同時拋出 `ConflictRequestException`（422）。雜湊涵蓋 HTTP 方法、路徑、依名稱排序的查詢參數、原始主體位元組，以及 `signature_headers` 列出的標頭。設為 `False` 時不計算雜湊，任何重複使用某個鍵的請求都會拿到快取的回應，不論是誰送出的（使用 `key_scope` 時，則是任何範圍相同的請求）。
+- `signature_headers`（預設 `('authorization', 'cookie')`）：納入簽章的請求標頭（不分大小寫）。使用預設值時，其他使用者重複使用某個鍵，會得到 422，而不是第一個使用者的回應；除非 `key_scope` 讓這兩個使用者的範圍不同，這時第二個使用者的請求會作為新的請求執行。縮減這個清單之前，請先閱讀下方「限制」中的「使用者之間的隔離」，並加入你的用戶端用來驗證身分的其他任何標頭。它必須是由名稱組成的序列，不能是單一字串。
 - `cache_status_codes`（預設 `range(100, 500)`，也就是 5xx 以外的全部）：回應會被快取並重播的狀態碼。其他狀態碼的回應仍會回傳，但不會被快取，因此以同一個鍵重試時會再次執行端點。例如 `range(200, 300)` 只快取成功的回應，`range(100, 600)` 則全部快取。
 - `lock_ttl`（預設 `30`）：端點執行期間，請求對其鍵所持有的鎖的存活時間，單位為秒（須大於 0）。只要請求仍在處理，鎖就會每 `lock_ttl / 3` 秒續期一次，所以端點的執行時間可以超過 `lock_ttl`；`lock_ttl` 只限制當掉或停滯的行程最多會讓這個鍵被封鎖多久。在那之後，以同一個鍵重試會再次執行端點。
 - `on_cache_error`（預設 `'hold_lock'`）：端點回傳了要快取的回應，但無法確認回應已經儲存時（因為後端拋出例外，或請求在此期間被取消，請參閱下方「儲存失敗」），鎖要如何處理。`'hold_lock'` 會嘗試保留鎖直到 `lock_ttl` 到期，因此在這段期間內的重試會得到 `RequestInProgressException`（409），而不是再次執行端點。`'release_lock'` 會嘗試立即釋放鎖（fail-open：除非回應其實已經儲存，否則重試會再次執行端點）。兩者都只作用於這個請求仍持有的鎖。
 - `required`（預設 `True`）：設為 `False` 時，沒有 `Idempotency-Key` 標頭的請求會照常執行端點，不加鎖也不快取，而不是拋出 `MissingKeyException`（400）。
+- `key_scope`（預設 `None`，僅限關鍵字）：一個函式，接收請求並回傳它的範圍，也就是一個字串，例如已驗證身分的使用者或租戶的 ID。範圍不同的請求絕不會共用鎖或快取的回應。每個帶有 `Idempotency-Key` 的請求都會呼叫它一次。設為 `None` 時，鍵與不使用這個選項時相同。請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)。
 
 ### 如何選擇 `key_ttl`
 
@@ -156,9 +161,109 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 > ⚠️ 0.3.0 的行為變更：0.2.x 預設將回應保留 300 秒，第一個候選版本 0.3.0rc1 也是如此。採用新的預設值後，在升級後一小時內，Redis 保存的快取回應最多會變成原本的 12 倍。請確保它有足夠的空間，或傳入 `key_ttl=300` 以維持舊的預設值。
 
+### 以 `key_scope` 依使用者或租戶隔離鍵
+
+沒有 `key_scope` 時，請求以它的 HTTP 方法、路徑與 `Idempotency-Key` 儲存，因此兩個使用者送出相同的鍵時，他們的請求會共用同一個鎖與同一個快取的回應：只有簽章檢查能防止第二個使用者收到第一個使用者的回應（請參閱「限制」中的「使用者之間的隔離」）。使用 `key_scope` 時，每個請求也會以它的範圍（scope）儲存，範圍是你的函式為該請求回傳的字串，例如已驗證身分的使用者或租戶的 ID。範圍不同的請求絕不會共用鎖或快取的回應，不論它們的簽章為何：每個使用者或租戶的每個鍵只會執行一次端點，並拿到自己的回應。
+
+這個函式只接收 `Request`，不接收其他任何東西。idemptx 會在中介軟體（middleware）與端點的相依項目執行之後、讀取快取或取得鎖之前，對每個帶有 `Idempotency-Key` 的請求呼叫它一次。FastAPI 不會解析這個函式的參數，所以它無法宣告自己的相依項目：它從 `request.state` 或 `request.user` 讀取你的身分驗證已經驗證過的身分。FastAPI 只把相依項目的回傳值交給端點，因此相依項目還必須把身分放進 `request.state`。如果要讓你的身分驗證相依項目保持原樣，可以用另一個會這麼做的相依項目包住它：
+
+```python
+from dataclasses import dataclass
+
+from fastapi import Depends, Request
+from idemptx import idempotent
+
+
+@dataclass(frozen=True)
+class User:
+    id: str  # stable, unique and never reused, e.g. the user's primary key
+
+
+def get_current_user(request: Request) -> User:
+    ...  # your authentication: verify the token or session, or raise HTTPException(status_code=401)
+
+
+def payment_user(request: Request, user: User = Depends(get_current_user)) -> User:
+    # Share the user that get_current_user verified with user_scope.
+    request.state.payment_user = user
+    return user
+
+
+async def user_scope(request: Request) -> str:
+    user = getattr(request.state, 'payment_user', None)
+    if not isinstance(user, User):
+        raise LookupError('payment_user did not run for this request')
+    if not isinstance(user.id, str) or not user.id.strip():
+        raise ValueError('the user has no valid ID')
+    return f'user-v1:{user.id}'
+
+
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60, key_scope=user_scope)
+async def create_payment(request: Request, user: User = Depends(payment_user)):
+    return {'status': 'paid', 'user': user.id}
+```
+
+`get_current_user` 也可以自己設定 `request.state`，但以 `app.dependency_overrides[get_current_user]` 替換它的測試就會跳過這一步，它們帶有鍵的請求會得到 `500`。包住它的相依項目（例如 `payment_user`）在這些覆寫下仍能運作。如果端點以 `Security(get_current_user, scopes=[...])` 取得使用者（這是 OAuth2 的 scope，與 `key_scope` 無關），請讓包住它的相依項目以相同的 scopes 使用 `Security`，並且不要再加上不帶這些 scopes 的 `get_current_user` 相依項目：否則 FastAPI 會對每個請求驗證兩次身分。
+
+使用 Starlette 的 `AuthenticationMiddleware` 時，函式可以讀取 `request.user`。請檢查使用者已通過身分驗證且有 ID：匿名請求的使用者是 `UnauthenticatedUser`，它的 `display_name` 是 `''`，因此 `f'user-v1:{request.user.display_name}'` 會讓每個匿名請求都得到相同的範圍 `'user-v1:'`。
+
+```python
+from fastapi import HTTPException
+from starlette.authentication import SimpleUser
+
+
+def require_user(request: Request) -> None:
+    if not request.user.is_authenticated:
+        raise HTTPException(status_code=401)
+
+
+async def user_scope(request: Request) -> str:
+    user = request.user
+    if not user.is_authenticated or not isinstance(user, SimpleUser) or not user.username.strip():
+        raise LookupError('no authenticated user')
+    return f'user-v1:{user.username}'  # the user's ID, as your AuthenticationBackend sets it
+
+
+@app.post('/orders', dependencies=[Depends(require_user)])
+@idempotent(storage_backend=redis_backend, key_scope=user_scope)
+async def create_order(request: Request):
+    return {'status': 'created'}
+```
+
+| 請求 | 結果 |
+|---|---|
+| 沒有 `Idempotency-Key` | 不會呼叫 `key_scope`。`required=True` 時回應 `400`；`required=False` 時執行端點，不加鎖也不快取。 |
+| `key_scope` 拋出 `HTTPException` | 該例外的回應，例如帶有 `WWW-Authenticate` 標頭的 `401`。請求不會讀取快取、取得鎖或執行端點。 |
+| `key_scope` 拋出其他例外，或回傳的不是非空白字串 | `500`（`RuntimeError`，無論是否使用 `install_exception_handlers`），並在日誌中記錄一個錯誤。請求不會讀取快取、取得鎖或執行端點。 |
+| 範圍與鍵都和已儲存的回應相同 | 重播已儲存的回應（`X-Idempotency-Status: hit`）；若請求與已儲存的請求不同，則為 `422`。第一個請求執行期間：`409`，或在設定 `wait_timeout` 時等待。 |
+| 範圍不同、鍵相同 | 新的請求（`new`）：它不會等待另一個範圍的請求，不會與之衝突，也不會重播它。 |
+
+需要注意的事項：
+
+- **重播時不會執行端點**，所以端點主體中的檢查也不會執行。請在相依項目或中介軟體中對每個請求進行身分驗證與授權，它們在重播時也會執行。否則，權限在此之後被縮減的請求，例如帶著已不能再付款的權杖、且 `signature_headers=()` 的請求，仍會收到為它的範圍儲存的回應。
+- **使用已驗證且穩定的身分**。範圍決定了請求能收到誰的回應。請從你的身分驗證所驗證過的資訊推導出範圍，絕不要用用戶端可以任意設定的標頭或參數（租戶標頭在你的應用程式確認使用者屬於該租戶之後就可以使用）。不要使用權杖、電子郵件地址或顯示名稱，它們會改變或可能被重複使用：請使用穩定、絕不會分配給其他人的 ID。
+- **寧可失敗，也不要共用**。請求沒有身分時，請拋出例外。不要把 `None` 或空的 ID 格式化進字串（`f'user-v1:{None}'` 是有效的範圍，而且每個這樣的請求都相同），也不要退回到共用的值，例如 `'anonymous'`。
+- **每次嘗試都使用相同的範圍**。重試必須得到第一次嘗試的範圍，否則會再次執行端點：不要從嘗試之間會改變的東西推導範圍，例如權杖、工作階段 ID 或時間。
+- **標明範圍識別的對象，並加上版本**。以身分的種類與版本作為開頭，例如 `user-v1:<id>` 或 `tenant-v1:<id>`，讓不同種類的 ID，或你所替換的 ID 方案的 ID，絕不會得到相同的範圍。如果範圍結合了多個值，請先逐一驗證，再以不會產生歧義的方式結合，例如 `json.dumps(['user-v1', tenant_id, user_id])`。
+- **使用 `request.state`，而不是 `ContextVar`**。一般的 `def` 相依項目在工作執行緒中執行，它設定的 `ContextVar` 在它返回時就會遺失。請透過 `request.state` 傳遞身分。
+- **不要動到主體**。不要在函式中以 `request.stream()` 或 `request.form()` 讀取請求：idemptx 會無法再次讀取主體來計算請求簽章。
+- **一個 `Request` 參數**。和任何使用 `@idempotent` 的端點一樣，端點需要一個標註為 `Request` 的參數；函式收到的就是那個請求。
+- **掛載的應用程式**。以 `app.mount(...)` 掛載的子應用程式，不會執行它所掛載的應用程式的相依項目（`FastAPI(dependencies=[...])`）：請在子應用程式或它的路由上宣告設定 `request.state` 的相依項目，否則它每個帶有鍵的請求都會得到 `500`。中介軟體則涵蓋掛載的應用程式。
+- **除非會阻塞，否則使用 `async def`**。`async def` 函式在事件迴圈上執行。一般的 `def` 函式在工作執行緒中執行，每個事件迴圈同時最多 40 個，與執行一般 `def` 端點及相依項目的執行緒池分開。只讀取 `request.state` 或 `request.user` 的函式，最好寫成 `async def`。如果函式回傳可等待物件（awaitable），idemptx 會等待它一次。每個帶有鍵的請求都會執行它，重播也包括在內，所以請讓它保持快速且沒有副作用。
+- **隱私**。idemptx 只把範圍雜湊進鍵中：它不會把範圍寫入日誌，也不會儲存它。函式失敗時，idemptx 會在日誌中記錄一個錯誤，包含函式的名稱、路由的路徑範本、出了什麼問題，以及例外或回傳值的型別，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含範圍、例外的訊息或它的 traceback。
+
+**搭配 `key_scope` 的 `signature_headers`**：在同一個範圍內，簽章檢查仍然適用，所以除非你有理由更改，請保留預設值 `('authorization', 'cookie')`。使用預設值時，以更新後的存取權杖送出的重試會得到 `422`，和沒有 `key_scope` 時一樣。如果範圍是已驗證身分的使用者，你可以把 `authorization` 拿掉，即 `signature_headers=('cookie',)`，讓這樣的重試改為拿到已儲存的回應，但前提是回應可以交給該使用者的每一個權杖與工作階段：重試收到的回應與儲存時完全相同，包括主體與 `Set-Cookie` 標頭，因此權限較少的工作階段，或另一台裝置上的工作階段，會收到第一個工作階段拿到的內容。只有在相同的條件下才把 `cookie` 拿掉，並保留你的回應所依賴的其他任何標頭。
+
+**啟用、變更或停用 `key_scope`**：升級 idemptx 而不設定 `key_scope`，不會改變任何鍵：已升級與未升級的行程共用鎖與已儲存的回應，所以你可以逐一升級它們。在端點上設定 `key_scope`、變更它的回傳值或移除它，都會改變該端點請求的鍵：在變更之前送出的嘗試，與在變更之後送出的重試，不再共用鎖或已儲存的回應，所以重試會再次執行端點，即使第一次嘗試仍在執行也一樣。idemptx 絕不會以兩個鍵查找同一個請求（不做雙重讀取）：它無法以原子方式同時檢查兩者，而且沒有範圍的已儲存回應並沒有記錄它屬於誰。等待 `lock_ttl` 或 `key_ttl` 過去，也無法讓這個變更變得安全：請求在執行期間會一直持有它的鎖，而用戶端可能在超過 `key_ttl` 之後才重試。因此：
+
+- 同時變更服務該端點的每一個行程，或安排請求的路由，讓同一個操作的所有嘗試都到達設定相同的行程：設定不同的行程看不到彼此的鎖。
+- 在該端點沒有請求正在處理時進行變更，或在用戶端可能重試的期間內，持續把變更之前開始的操作的請求送往使用舊設定的行程。
+- 如[鎖的已知限制](#鎖的已知限制)所述，在記錄該副作用的系統中也要防止不能發生兩次的事：把 `Idempotency-Key` 傳給支援冪等鍵的支付服務供應商，或在同一個資料庫交易中記錄該操作的唯一 ID，讓再次執行端點的重試無法重複它的副作用。
+
 ### 鎖與並行
 
-- 請求在執行端點之前，會先取得其鍵（HTTP 方法、路徑與 `Idempotency-Key`）的鎖，取得之後再檢查一次快取，因此若在此期間已有回應儲存，就會改為重播該回應。
+- 請求在執行端點之前，會先取得其鍵（HTTP 方法、路徑與 `Idempotency-Key`，使用 `key_scope` 時再加上它的範圍）的鎖，取得之後再檢查一次快取，因此若在此期間已有回應儲存，就會改為重播該回應。
 - 鎖屬於取得它的那個請求：鎖已過期的請求，無法釋放或續期接手這個鍵的請求所持有的鎖，也絕不會覆寫那個請求儲存的回應。
 - 如果發現鎖在端點開始之前就已過期，端點不會執行：請求會重播已儲存的回應，或在其 `wait_timeout` 結束之前重新取得這個鍵，否則以 `RequestInProgressException`（409）回應。一般 `def` 端點在取得工作執行緒時會再檢查一次，因為它可能等待過工作執行緒。
 - 如果請求在端點回傳之後、回應儲存之前被取消，`on_cache_error` 會和儲存錯誤時一樣適用。執行中被取消的 `async def` 端點會被中斷，鎖也會被釋放，因此重試會再次執行它。一般 `def` 端點無法在其工作執行緒中被中斷：請求會持有鎖，直到端點回傳，接著在時限內嘗試儲存其回應（請參閱下方「儲存失敗」），之後才讓取消生效。只有回應確實儲存了，重試才會重播它；如果無法確認是否儲存，即適用 `on_cache_error`。
@@ -178,7 +283,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 ### 日誌記錄
 
-idemptx 以 `idemptx` logger 及其下層 logger（`idemptx.decorator`、...）的警告與錯誤，回報需要注意的情況，例如 `Lost idempotency lock ...`，或無法儲存的回應。如果你的應用程式沒有設定 logging，Python 會透過它的最後備用處理器（last-resort handler）輸出這些訊息：只有訊息本身，沒有時間、等級或 logger 名稱。uvicorn 預設的 logging 設定只涵蓋 uvicorn 自己的 logger。以下是最簡單的設定，請在應用程式啟動時執行：
+idemptx 以 `idemptx` logger 及其下層 logger（`idemptx.decorator`、...）的警告與錯誤，回報需要注意的情況，例如 `Lost idempotency lock ...`、無法儲存的回應，或失敗的 `key_scope`。如果你的應用程式沒有設定 logging，Python 會透過它的最後備用處理器（last-resort handler）輸出這些訊息：只有訊息本身，沒有時間、等級或 logger 名稱。uvicorn 預設的 logging 設定只涵蓋 uvicorn 自己的 logger。以下是最簡單的設定，請在應用程式啟動時執行：
 
 ```python
 import logging
@@ -321,13 +426,13 @@ async def create_something(request: Request):
 - **重播的內容**：完全相同的主體位元組、狀態碼與標頭，並保持原本的順序（包括重複的標頭，例如多個 `Set-Cookie`）。只有 `Content-Length` 不會儲存：它會根據主體重新計算，並排在儲存的標頭之後。`StreamingResponse` 與 `FileResponse` 絕不會被快取：它們會直接傳遞，每個端點會記錄一次警告，因此重試會再次執行端點。拋出的例外（例如 `HTTPException`）也不會被快取。
 - **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。在回應沒有被快取、或端點拋出例外之後，重試會再次執行端點，因此會重複第一次嘗試在失敗前已經做過的事，例如一筆確認訊息遺失的扣款：若執行這類變更的服務支援冪等鍵，請把 `Idempotency-Key` 傳給它，或在記錄這項變更的地方去除重複。
 - **請求簽章**：HTTP 方法、路徑、查詢參數（依名稱排序）、原始主體，以及 `signature_headers` 列出的標頭（預設：`('authorization', 'cookie')`）。其他標頭（`User-Agent`、追蹤 ID 等）在重試之間可能改變。設定 `validate_signature=False` 時不計算簽章，新的回應也不會帶有 `X-Idempotency-Signature`。
-- **使用者之間的隔離**：快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效：
+- **使用者之間的隔離**：沒有 `key_scope` 時，快取鍵只由 HTTP 方法、路徑與 `Idempotency-Key` 組成，並不包含使用者。這時，兩個使用者送出相同的鍵時，防止某個使用者拿到另一個使用者的快取回應（包括主體與 `Set-Cookie`，皆原樣重播）的機制是簽章檢查，而它只有在憑證位於 `signature_headers` 中時才有效。使用 `key_scope` 時，範圍不同的請求絕不會共用快取的回應，以下內容只適用於範圍相同的請求（請參閱[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)）：
   - `Cookie` 列在預設值中，讓基於 cookie 的工作階段（session）和 `Authorization` 一樣受到隔離：其他使用者重複使用該鍵時，會得到 `ConflictRequestException`（搭配 `install_exception_handlers` 時為 422），而不是第一個使用者的回應。
-  - 代價是：`Cookie` 標頭有變動的重試（例如第一個回應設定了新的 cookie，或某個追蹤 cookie 改變了）也會得到 `ConflictRequestException`（422）。你可以縮減這個清單，例如 `signature_headers=('authorization',)`，但這樣你就必須確保 `Idempotency-Key` 絕不會在使用者之間共用（例如由用戶端產生隨機的鍵，且不重複使用）。
-  - `Authorization` 也有同樣的代價：用戶端若在同一個請求的兩次嘗試之間更新了存取權杖（access token），例如 OAuth 與 JWT 用戶端在權杖過期時就會這麼做，重試就會帶著另一個 `Authorization` 標頭送出，這個重試同樣會得到 `ConflictRequestException`（422），即使它來自同一個使用者。要避免這種情況，請在權杖仍有效時，以同一個權杖送出同一個請求的每一次嘗試，例如在第一次嘗試之前就更新即將過期的權杖，而不是在兩次嘗試之間更新。把 `authorization` 從 `signature_headers` 中拿掉也能避免，但這樣就和 `Cookie` 的情況一樣，你必須確保 `Idempotency-Key` 絕不會在使用者之間共用。
-  - 如果用戶端以其他標頭驗證身分（API 金鑰、租戶標頭等），請把它加入 `signature_headers`。空的清單或 `validate_signature=False` 完全不提供任何隔離。
-  - 用戶端應為每個操作產生一個隨機、無法預測的鍵，例如 UUID v4。可以預測的鍵（例如訂單編號）也可能被另一個用戶端以相同的 HTTP 方法與路徑使用。使用預設的 `wait_timeout=0` 時，在兩個使用相同鍵的請求中，第二個請求在第一個請求執行期間會得到 `409`。第一個請求的回應儲存後，在它過期（`key_ttl`）之前，若兩者的簽章不同且啟用了簽章驗證（`validate_signature`，預設啟用），第二個請求便會得到 `422`；否則會向它重播第一個請求已儲存的回應。無論哪種情況，第二個請求都不會執行。因此，搶先使用這個鍵的另一個用戶端會讓原本要使用這個鍵的請求無法執行，而較晚使用這個鍵的用戶端，若簽章相同，則可能收到該請求的回應，就和鍵在使用者之間共用時一樣。
-  - 不依賴簽章的完整隔離，需要讓快取鍵以使用者或租戶為範圍，這已規劃為另一項獨立的功能。
+  - 代價是：`Cookie` 標頭有變動的重試（例如第一個回應設定了新的 cookie，或某個追蹤 cookie 改變了）也會得到 `ConflictRequestException`（422）。你可以縮減這個清單，例如 `signature_headers=('authorization',)`，但這樣你就必須確保 `Idempotency-Key` 絕不會在使用者之間共用（例如由用戶端產生隨機的鍵，且不重複使用），或確保不同的使用者透過 `key_scope` 總是有不同的範圍。
+  - `Authorization` 也有同樣的代價：用戶端若在同一個請求的兩次嘗試之間更新了存取權杖（access token），例如 OAuth 與 JWT 用戶端在權杖過期時就會這麼做，重試就會帶著另一個 `Authorization` 標頭送出，這個重試同樣會得到 `ConflictRequestException`（422），即使它來自同一個使用者。要避免這種情況，請在權杖仍有效時，以同一個權杖送出同一個請求的每一次嘗試，例如在第一次嘗試之前就更新即將過期的權杖，而不是在兩次嘗試之間更新。把 `authorization` 從 `signature_headers` 中拿掉也能避免，但這樣就和 `Cookie` 的情況一樣，你必須確保 `Idempotency-Key` 絕不會在使用者之間共用。使用設定為已驗證使用者的 `key_scope` 時，不同的使用者絕不會共用鍵；如果已儲存的回應可以交給同一個使用者的每一個權杖與工作階段，你可以把 `authorization` 拿掉：重試收到的回應與儲存時完全相同，包括 `Set-Cookie`，不論它自己的權杖或工作階段有哪些權限（請參閱「搭配 `key_scope` 的 `signature_headers`」）。
+  - 如果用戶端以其他標頭驗證身分（API 金鑰、租戶標頭等），請把它加入 `signature_headers`。沒有 `key_scope` 時，空的清單或 `validate_signature=False` 完全不提供任何隔離。
+  - 用戶端應為每個操作產生一個隨機、無法預測的鍵，例如 UUID v4。可以預測的鍵（例如訂單編號）也可能被另一個用戶端以相同的 HTTP 方法與路徑使用。使用預設的 `wait_timeout=0` 時，在兩個使用相同鍵的請求中，第二個請求在第一個請求執行期間會得到 `409`。第一個請求的回應儲存後，在它過期（`key_ttl`）之前，若兩者的簽章不同且啟用了簽章驗證（`validate_signature`，預設啟用），第二個請求便會得到 `422`；否則會向它重播第一個請求已儲存的回應。無論哪種情況，第二個請求都不會執行。因此，搶先使用這個鍵的另一個用戶端會讓原本要使用這個鍵的請求無法執行，而較晚使用這個鍵的用戶端，若簽章相同，則可能收到該請求的回應，就和鍵在使用者之間共用時一樣。使用 `key_scope` 時，只有範圍相同的用戶端能這麼做：範圍不同的用戶端使用這個鍵時，會執行它自己的請求。
+  - 若要不依賴簽章的隔離，請把 `key_scope` 設為你的應用程式驗證過的身分，例如使用者或租戶：這樣範圍不同的請求絕不會共用鎖或快取的回應，即使 `signature_headers` 為空或 `validate_signature=False` 也一樣。
 - **從 0.2.x 升級**：0.3.0 不會讀取 0.2.x 儲存的回應與鎖，因此兩者絕不能同時處理相同的請求。請依照[變更記錄中的升級步驟](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)進行。
 
 ### 鎖的已知限制

@@ -56,10 +56,13 @@ example:
   [Known limitations of the lock](README.md#known-limitations-of-the-lock).
 - **A client gets the cached response of another client's request**, although the credentials it sends are in
   `signature_headers` and `validate_signature` is on (see *Isolation between users* under *Limitations* in the
-  README).
-- **Secrets leak**: the raw `Idempotency-Key`, or the value of a header in `signature_headers` such as
-  `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the Redis keys it writes, where
-  idemptx only puts hashes of them.
+  README), or although `key_scope` returns a different scope for the two requests, whatever `signature_headers` and
+  `validate_signature` say (see
+  [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope)).
+- **Secrets leak**: the raw `Idempotency-Key`, the scope that `key_scope` returns, or the value of a header in
+  `signature_headers` such as `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the
+  Redis keys it writes, where idemptx only puts hashes of them; or the message of an exception that `key_scope` raised,
+  or the request's path, appears in the error idemptx logs when `key_scope` fails.
 - **A dependency range allows a vulnerable version**: the requirements of idemptx allow a version of a dependency with
   a known vulnerability that affects idemptx, as redis-py's CVE-2023-28858 and CVE-2023-28859 did in 0.2.x.
 
@@ -68,7 +71,14 @@ Not vulnerabilities, so please open a normal issue if you think something should
 - **Documented limitations**: those in [Known limitations of the lock](README.md#known-limitations-of-the-lock), such
   as a retry running the endpoint again after the lock was lost, or side effects that the lock does not make happen
   exactly once, and those under *Limitations* in the README, such as no isolation between users when
-  `validate_signature=False` or `signature_headers` leaves out the header that carries their credentials.
+  `validate_signature=False` or `signature_headers` leaves out the header that carries their credentials, and
+  `key_scope` is not set.
+- **A `key_scope` that does not return what the README asks for**: idemptx keeps requests with different scopes
+  apart, but which requests get the same scope is up to the application. A scope taken from a header or a parameter
+  that the client chooses without the application verifying it, the same scope for different users (e.g. a fallback
+  such as `'anonymous'`), a scope that changes between the attempts of an operation, a change of `key_scope` while
+  requests are in progress, or authorization checks in the endpoint's body, which a replay does not run, are not
+  vulnerabilities in idemptx: the README warns against each of them.
 - **Unsupported setups**: those listed as not tested and not supported under
   [Redis Compatibility](README.md#-redis-compatibility) (Redis Cluster, Redis Sentinel, TLS, ...), and
   `InMemoryBackend` anywhere but in tests and local use.

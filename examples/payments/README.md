@@ -123,9 +123,10 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
   - `@app.post(...)` comes first and `@idempotent(...)` below it, right above the function, so that FastAPI
     registers the decorated endpoint. The endpoint has a `request: Request` parameter, which idemptx needs to read
     the key and the body; it also takes the validated `PaymentRequest`.
-  - Every option of `@idempotent` is set, each with a comment saying why: `key_ttl` is 24 hours, as the README
-    recommends for payments in [Choosing `key_ttl`](../../README.md#choosing-key_ttl), and the others keep their
-    defaults, which suit payments. idemptx renders the endpoint's `Payment` with the route's `status_code=201` the
+  - Every option of `@idempotent` but `key_scope` is set, each with a comment saying why: `key_ttl` is 24 hours, as
+    the README recommends for payments in [Choosing `key_ttl`](../../README.md#choosing-key_ttl), and the others keep
+    their defaults, which suit payments. `key_scope` is left out because the API has no authentication, so there is no
+    user to scope keys to. idemptx renders the endpoint's `Payment` with the route's `status_code=201` the
     way FastAPI does, and stores and replays exactly that response.
   - `logging.basicConfig` makes idemptx's warnings and errors show with their time, level and logger
     ([Logging](../../README.md#logging)).
@@ -181,7 +182,9 @@ under Limitations in [idemptx's README](../../README.md)).
 - **Real payments and authentication.** The provider is a fake that keeps its ledger in memory, and the API accepts
   any request. If your clients authenticate with a header other than `Authorization` or a cookie, add it to
   `signature_headers`, so that a client that reuses another client's key gets `422` instead of that client's response:
-  see *Isolation between users* under Limitations in [idemptx's README](../../README.md).
+  see *Isolation between users* under Limitations in [idemptx's README](../../README.md). Once your API authenticates
+  its users, `key_scope` can keep their keys apart entirely: see
+  [Isolating keys per user or tenant (`key_scope`)](../../README.md#isolating-keys-per-user-or-tenant-key_scope).
 - **A charge whose outcome is unknown.** idemptx replays only responses it stored, and it stores neither a `5xx`
   response (see `cache_status_codes`) nor anything when the endpoint raises. Say the provider charges the card but its
   reply is lost, and `charge()` raises: the client gets a `500`, the lock is released as usual, and a retry with the

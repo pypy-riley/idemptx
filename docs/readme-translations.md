@@ -124,6 +124,12 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | 取消範圍（cancel scope） |
 | time limit | 時限 |
 | serialize | 序列化 |
+| scope (`key_scope`) | 範圍（scope） |
+| identity / authenticate / authorize | 身分／驗證身分／授權 |
+| session | 工作階段（session） |
+| mount / sub-application | 掛載／子應用程式 |
+| path template (of a route) | 路徑範本 |
+| awaitable | 可等待物件（awaitable） |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -207,6 +213,12 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | 取消作用域（cancel scope） |
 | time limit | 时限 |
 | serialize | 序列化 |
+| scope (`key_scope`) | 范围（scope） |
+| identity / authenticate / authorize | 身份／认证／授权 |
+| session | 会话 |
+| mount / sub-application | 挂载／子应用 |
+| path template (of a route) | 路径模板 |
+| awaitable | 可等待对象（awaitable） |
 
 ### Español (`README.es.md`)
 
@@ -291,6 +303,12 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | ámbito de cancelación (cancel scope) |
 | time limit | tiempo límite |
 | serialize | serializar |
+| scope (`key_scope`) | ámbito (scope) |
+| identity / authenticate / authorize | identidad / autenticar / autorizar |
+| session | sesión |
+| mount / sub-application | montar / subaplicación |
+| path template (of a route) | plantilla de ruta |
+| awaitable | awaitable |
 
 ### 日本語 (`README.ja.md`)
 
@@ -377,6 +395,12 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | キャンセルスコープ（cancel scope） |
 | time limit | 制限時間 |
 | serialize | シリアライズ |
+| scope (`key_scope`) | スコープ |
+| identity / authenticate / authorize | アイデンティティ / 認証 / 認可 |
+| session | セッション |
+| mount / sub-application | マウント / サブアプリケーション |
+| path template (of a route) | パステンプレート |
+| awaitable | awaitable |
 
 ### 한국어 (`README.ko.md`)
 
@@ -463,6 +487,12 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | 취소 스코프(cancel scope) |
 | time limit | 제한 시간 |
 | serialize | 직렬화 |
+| scope (`key_scope`) | 스코프 |
+| identity / authenticate / authorize | 신원 / 인증 / 인가 |
+| session | 세션 |
+| mount / sub-application | 마운트 / 하위 애플리케이션 |
+| path template (of a route) | 경로 템플릿 |
+| awaitable | awaitable |
 
 ### Deutsch (`README.de.md`)
 
@@ -550,3 +580,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | cancel scope (anyio) | der Cancel-Scope |
 | time limit | die Frist |
 | serialize | serialisieren |
+| scope (`key_scope`) | Scope (der Scope) |
+| identity / authenticate / authorize | Identität / authentifizieren / autorisieren |
+| session | Session |
+| mount / sub-application | mounten / Unteranwendung |
+| path template (of a route) | Pfadvorlage |
+| awaitable | Awaitable |

@@ -28,6 +28,12 @@ processes of these versions share locks and responses, and responses that they s
 or removing `key_scope` on an endpoint changes its keys: read *Turning `key_scope` on, changing it or turning it off* in
 the README first.
 
+### Changed
+
+- README: *Isolation between users* under Limitations describes `key_scope`, and what it changes for
+  `signature_headers`, renewed access tokens and keys that other clients can guess. `SECURITY.md` says what a
+  `key_scope` guarantees and which mistakes in using it are not vulnerabilities in idemptx.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed
