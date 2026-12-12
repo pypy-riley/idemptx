@@ -19,7 +19,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   on; any other exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, fails the request
   with a `RuntimeError` (a `500`) and logs one error without the scope, the exception's message or the request's path.
   The decorator raises `TypeError` when `key_scope` is not a function of the request alone, e.g. `Depends(...)`, a
-  class, or a function with a FastAPI marker such as `Header()` among its parameters. See
+  class, or a function with a FastAPI marker such as `Header()`, `Depends(...)` or a pydantic `Field()` among its
+  parameters, also behind `functools.wraps`, in what a `partial` binds or in the `__call__` of an object, or with an
+  annotation that may hold one but cannot be resolved when the decorator is applied. See
   [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
 - `KeyScope`, the type of `key_scope`, exported from `idemptx`.
 

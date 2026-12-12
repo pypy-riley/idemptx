@@ -11,28 +11,53 @@ import hashlib
 import inspect
 import json
 import logging
+import re
+import sys
 import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
-from typing import Any
+from functools import partial, wraps
+from typing import Annotated, Any, Literal
+from unittest.mock import Mock
 
 import anyio.to_thread
 import idemptx
+import pydantic.fields
 import pytest
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Security
+from fastapi import (
+    APIRouter,
+    Body,
+    Cookie,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Security,
+    params,
+)
 from httpx import ASGITransport, AsyncClient
 from idemptx import KeyScope, idempotent, install_exception_handlers
+from idemptx import _key_scope_check as key_scope_check
 from idemptx import decorator as decorator_module
 from idemptx.backend import InMemoryBackend
+from pydantic import Field
 from starlette.authentication import AuthCredentials, AuthenticationBackend, SimpleUser
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.authentication import AuthenticationMiddleware
 
 from tests import key_scope_markers
+
+if sys.version_info >= (3, 14):
+    # Lazily evaluated annotations: on earlier versions, importing it raises NameError.
+    from tests import key_scope_deferred
 
 STEP_TIMEOUT = 5
 IDEMPOTENCY_KEY = 'key-scope-1'
@@ -874,11 +899,70 @@ async def test_mounted_app_does_not_get_the_dependencies_of_the_parent_app(spy, 
     assert events == []
     assert spy.backend_calls == []
     assert spy.signatures == 0
-    # The route's path template, with the path the sub-application is mounted at.
-    assert 'key_scope user_scope failed for POST /child/pay: raised (LookupError).' in caplog.text
+    # The route's own path template only: what the request matched before it (root_path) is never logged.
+    assert 'key_scope user_scope failed for POST /pay: raised (LookupError).' in caplog.text
+
+
+def scope_without_user(request: Request) -> str:
+    raise LookupError(f'no user for {request.url.path}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('mounts', 'path'),
+    [
+        (['/tenants/{tenant}'], f'/tenants/{SECRET_ID}/orders/{SECRET_ID}-order/pay'),
+        (['/regions/{region}', '/tenants/{tenant}'], f'/regions/{SECRET_ID}-region/tenants/{SECRET_ID}/orders/o-1/pay'),
+    ],
+    ids=['dynamic-mount', 'nested-dynamic-mounts'],
+)
+async def test_log_names_the_route_template_and_no_value_a_mount_matched(mounts, path, caplog):
+    """
+    Starlette appends the part of the path that a Mount matched, its parameters' values included, to root_path: the log
+    names the route's own template only, never root_path, so no tenant or region from the path reaches it.
+    """
+    innermost = FastAPI()
+
+    @innermost.post('/orders/{order_id}/pay')
+    @idempotent(InMemoryBackend(), key_scope=scope_without_user)
+    async def pay(request: Request, order_id: str):
+        raise AssertionError('the endpoint must not run')
+
+    app = innermost
+    for mount in reversed(mounts):
+        parent = FastAPI()
+        parent.mount(mount, app)
+        app = parent
+
+    with caplog.at_level(logging.ERROR, logger='idemptx'):
+        async with client_for(app, raise_app_exceptions=False) as http:
+            response = await http.post(path, headers=headers())
+
+    assert response.status_code == 500
+    records = [r.getMessage() for r in caplog.records if r.name.startswith('idemptx')]
+    assert len(records) == 1
+    assert records[0].startswith(
+        'key_scope scope_without_user failed for POST /orders/{order_id}/pay: raised (LookupError).'
+    )
+    assert SECRET_ID not in caplog.text
 
 
 # --------------------------------------------------------------------------- failures
+
+
+def started_coroutine_whose_cleanup_raises():
+    """A coroutine paused at its first await, whose finally clause raises when idemptx closes it."""
+
+    async def paused() -> str:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise ValueError(f'cleanup failed for {SECRET_ID}')
+        return SECRET_ID
+
+    coroutine = paused()
+    coroutine.send(None)
+    return coroutine
 
 
 def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
@@ -889,6 +973,9 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
             return SECRET_ID
 
         return inner()
+
+    async def returns_started_coroutine(request: Request):
+        return started_coroutine_whose_cleanup_raises()
 
     inner, outer = loop.create_future(), loop.create_future()
     inner.set_result(SECRET_ID)
@@ -908,6 +995,8 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
         return lambda request: value
 
     return {
+        'coroutine-whose-cleanup-raises': returns_started_coroutine,
+        'claims-to-be-str': returning(Mock(spec=str)),
         'missing-state': user_scope,
         'none': returning(None),
         'int': returning(42),
@@ -938,6 +1027,8 @@ FAILURES = {
     'raises-unicode-error': ('raised', 'UnicodeEncodeError'),
     'future-after-one-await': ('wrong type', 'Future'),
     'coroutine-after-one-await': ('wrong type', 'coroutine'),
+    'coroutine-whose-cleanup-raises': ('wrong type', 'coroutine'),
+    'claims-to-be-str': ('wrong type', 'Mock'),
 }
 
 
@@ -1003,6 +1094,42 @@ async def test_failing_scope_answers_500_before_the_signature_the_backend_or_the
     assert error.__cause__ is None and error.__context__ is None and error.__suppress_context__
     for text in (caplog.text, response.text, ''.join(traceback.format_exception(error))):
         assert SECRET_ID not in text
+
+
+@pytest.mark.asyncio
+async def test_result_whose_cleanup_raises_still_fails_with_the_fixed_error(caplog):
+    """Closing a returned coroutine runs its finally clause: what that raises is dropped, and the coroutine is closed."""
+    returned = []
+
+    async def scope(request: Request):
+        returned.append(started_coroutine_whose_cleanup_raises())
+        return returned[-1]
+
+    with caplog.at_level(logging.ERROR, logger='idemptx'), pytest.raises(RuntimeError) as raised:
+        await decorator_module._resolve_key_scope(scope, True, 'scope', direct_request())
+
+    error = raised.value
+    assert str(error) == decorator_module._KEY_SCOPE_FAILED
+    assert error.__cause__ is None and error.__context__ is None
+    assert inspect.getcoroutinestate(returned[0]) == inspect.CORO_CLOSED
+    assert 'cleanup failed' not in caplog.text and SECRET_ID not in caplog.text
+    assert 'cleanup failed' not in ''.join(traceback.format_exception(error))
+    assert 'key_scope scope failed for POST <unknown>: wrong type (coroutine).' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_check_of_the_result_that_raises_fails_with_the_fixed_error(monkeypatch, caplog):
+    def broken_check(scope: object) -> str | None:
+        raise TypeError(f'cannot check {SECRET_ID}')
+
+    monkeypatch.setattr(decorator_module, '_key_scope_problem', broken_check)
+
+    with caplog.at_level(logging.ERROR, logger='idemptx'), pytest.raises(RuntimeError) as raised:
+        await decorator_module._resolve_key_scope(lambda request: 'user-v1:42', False, 'scope', direct_request())
+
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    assert 'key_scope scope failed for POST <unknown>: invalid result (str).' in caplog.text
+    assert SECRET_ID not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1246,9 +1373,123 @@ class CallableWithMarker:
         return f'tenant-v1:{x_tenant_id}'
 
 
+class CallableWithAnnotatedMarker:
+    def __call__(self, request: Request, x_tenant_id: Annotated[str, Header()] = '') -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class UnreadableSignatureWithMarker:
+    """Its __signature__ cannot be read, which must not hide the marker of its __call__."""
+
+    __signature__ = 'not a signature'
+
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class SignatureClaimingTheRequest:
+    """Its __signature__ says it takes the Request; its __call__, which runs, takes nothing."""
+
+    __signature__ = inspect.Signature([inspect.Parameter('request', inspect.Parameter.POSITIONAL_ONLY)])
+
+    def __call__(self) -> str:
+        return 'user-v1:everyone'
+
+
+@wraps(user_scope)
+def wrapper_with_marker(request: Request, x_tenant_id: str = Header()) -> str:
+    """functools.wraps makes it look like user_scope; what runs is this function and its Header()."""
+    return f'tenant-v1:{x_tenant_id}'
+
+
+@wraps(scope_with_depends_default)
+def wrapper_of_function_with_marker(*args: Any, **kwargs: Any) -> str:
+    return scope_with_depends_default(*args, **kwargs)
+
+
+@wraps(user_scope)
+def wrapper_without_parameters() -> str:
+    """functools.wraps makes it look like user_scope, which takes the Request; this function takes nothing."""
+    return 'user-v1:everyone'
+
+
+def scope_with_marker_after_variadic(*args: Request, x_tenant_id: str = Header()) -> str:
+    return f'tenant-v1:{x_tenant_id}'
+
+
+def scope_taking_user_first(user: object, request: Request) -> str:
+    return f'user-v1:{user}'
+
+
+def scope_with_option(request: Request, option: object = None) -> str:
+    return f'user-v1:{option}'
+
+
+def scope_with_unreadable_signature(request: Request) -> str:
+    return user_scope(request)
+
+
+scope_with_unreadable_signature.__signature__ = 'not a signature'  # type: ignore[attr-defined]
+
+
+def scope_taking_one_argument(request: Request) -> str:
+    return user_scope(request)
+
+
+class ScopeMethods:
+    def scope(self, request: Request) -> str:
+        return user_scope(request)
+
+    def scope_with_marker(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+def wrapped_too_deep():
+    """user_scope under 70 layers of functools.wraps."""
+    scope = user_scope
+    for _ in range(70):
+        scope = wraps(scope)(lambda *args, _scope=scope: _scope(*args))
+    return scope
+
+
+def scope_wrapping_itself(request: Request) -> str:
+    return user_scope(request)
+
+
+scope_wrapping_itself.__wrapped__ = scope_wrapping_itself  # type: ignore[attr-defined]
+
+# A string annotation that names itself: following it never ends.
+SELF_REFERENCE = 'SELF_REFERENCE'
+
+
+def scope_with_self_referencing_annotation(request: Request, value: 'SELF_REFERENCE' = None) -> str:
+    return user_scope(request)
+
+
+def scope_with_forward_reference_inside(
+    request: Request,
+    names: Annotated['NotDefinedAnywhere', 'documentation'] = None,  # noqa: F821 - typing makes it a ForwardRef
+) -> str:
+    return user_scope(request)
+
+
+def scope_with_callable_annotation(request: Request, format_scope: Callable[[str], str] = str) -> str:
+    return format_scope(user_scope(request))
+
+
+def scope_with_literal_annotation(
+    request: Request, mode: Literal['ANNOTATED_ONLY_FOR_TYPE_CHECKING[str, Header()]', 'plain'] = 'plain'
+) -> str:
+    # Literal's arguments are values, not annotations: this one is a str that looks like one.
+    return user_scope(request)
+
+
 NOT_A_FUNCTION = 'got an object of type'
 NOT_ONE_ARGUMENT = 'can be called with the Request as its only argument'
 NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
+UNRESOLVED_ANNOTATED = 'an annotation that may be an Annotated[...] with a FastAPI parameter'
+TOO_DEEP = 'goes through more than 64 wrappers'
+NO_SIGNATURE = 'its signature cannot be read'
 
 
 @pytest.mark.parametrize(
@@ -1272,7 +1513,28 @@ NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
         (lambda: partial(scope_with_header_default), NOT_A_DEPENDENCY),
         (lambda: scope_with_unresolvable_annotation_and_marker, NOT_A_DEPENDENCY),
         (CallableWithMarker, NOT_A_DEPENDENCY),
+        (CallableWithAnnotatedMarker, NOT_A_DEPENDENCY),
+        (lambda: wrapper_with_marker, NOT_A_DEPENDENCY),
+        (lambda: wrapper_of_function_with_marker, NOT_A_DEPENDENCY),
+        (lambda: partial(scope_taking_user_first, Header()), NOT_A_DEPENDENCY),
+        (lambda: partial(scope_with_option, option=Header()), NOT_A_DEPENDENCY),
+        (lambda: partial(scope_taking_user_first, user=Header()), NOT_ONE_ARGUMENT),
+        (lambda: partial(partial(scope_taking_user_first, Depends(authenticate))), NOT_A_DEPENDENCY),
+        (UnreadableSignatureWithMarker, NOT_A_DEPENDENCY),
+        (lambda: scope_with_marker_after_variadic, NOT_A_DEPENDENCY),
+        (lambda: wrapper_without_parameters, NOT_ONE_ARGUMENT),
+        (lambda: partial(scope_taking_one_argument, 1, 2), NOT_ONE_ARGUMENT),
+        (SignatureClaimingTheRequest, NOT_ONE_ARGUMENT),
+        (lambda: scope_with_unreadable_signature, NO_SIGNATURE),
+        (lambda: partial(scope_with_unreadable_signature), NO_SIGNATURE),
+        (lambda: ScopeMethods().scope_with_marker, NOT_A_DEPENDENCY),
+        (wrapped_too_deep, TOO_DEEP),
+        (lambda: scope_with_self_referencing_annotation, UNRESOLVED_ANNOTATED),
         *[(lambda scope=scope: scope, NOT_A_DEPENDENCY) for scope in key_scope_markers.SCOPES_WITH_MARKERS.values()],
+        *[
+            (lambda scope=scope: scope, UNRESOLVED_ANNOTATED)
+            for scope in key_scope_markers.SCOPES_WITH_UNRESOLVED_ANNOTATED.values()
+        ],
     ],
     ids=[
         'depends',
@@ -1293,7 +1555,25 @@ NOT_A_DEPENDENCY = 'key_scope is not a FastAPI dependency'
         'partial-with-header-default',
         'unresolvable-annotation-with-header-default',
         'callable-object-with-header-default',
+        'callable-object-with-annotated-header',
+        'wraps-wrapper-with-header-default',
+        'wraps-wrapper-of-function-with-depends-default',
+        'partial-binding-header-positionally',
+        'partial-binding-header-by-keyword',
+        'partial-binding-the-first-parameter-by-keyword',
+        'nested-partials-binding-depends',
+        'unreadable-signature-with-header-default',
+        'header-default-after-variadic',
+        'wraps-wrapper-without-parameters',
+        'partial-binding-too-many-arguments',
+        'signature-claiming-the-request',
+        'function-with-unreadable-signature',
+        'partial-of-function-with-unreadable-signature',
+        'method-with-header-default',
+        'wrapped-too-deep',
+        'self-referencing-annotation',
         *[f'future-{name}' for name in key_scope_markers.SCOPES_WITH_MARKERS],
+        *[f'future-{name}' for name in key_scope_markers.SCOPES_WITH_UNRESOLVED_ANNOTATED],
     ],
 )
 def test_key_scope_that_is_not_a_function_of_the_request_is_refused_when_the_decorator_is_applied(
@@ -1314,7 +1594,7 @@ def test_key_scope_that_is_not_a_function_of_the_request_is_refused_when_the_dec
 
 
 class WithoutSignature:
-    """A callable whose signature inspect cannot read, as with some builtins: it is accepted as it is."""
+    """A callable object whose __signature__ cannot be read: idemptx reads that of its __call__, which runs."""
 
     __signature__ = 'not a signature'
 
@@ -1328,10 +1608,35 @@ class WithoutSignature:
     [
         lambda request, prefix='user-v1': f'{prefix}:{request.state.user.id}',
         key_scope_markers.annotated_plain_metadata,
+        key_scope_markers.unresolvable_annotations_without_markers,
         scope_with_unresolvable_annotation,
         WithoutSignature(),
+        partial(scope_with_two_parameters, arguments={'user': 'alice'}),
+        partial(lambda prefix, request: f'{prefix}:{request.state.user.id}', 'user-v1'),
+        lambda *args: user_scope(args[0]),
+        wraps(user_scope)(lambda *args, **kwargs: user_scope(*args, **kwargs)),
+        ScopeMethods().scope,
+        scope_wrapping_itself,
+        scope_with_forward_reference_inside,
+        scope_with_callable_annotation,
+        scope_with_literal_annotation,
     ],
-    ids=['optional-parameter', 'future-annotated-plain-metadata', 'unresolvable-annotation', 'no-signature'],
+    ids=[
+        'optional-parameter',
+        'future-annotated-plain-metadata',
+        'future-unresolvable-annotations-without-markers',
+        'unresolvable-annotation',
+        'unreadable-signature-of-callable-object',
+        'partial-binding-a-keyword',
+        'partial-binding-a-prefix',
+        'variadic',
+        'wraps-wrapper-forwarding-everything',
+        'method',
+        'function-wrapping-itself',
+        'forward-reference-inside-an-annotation',
+        'callable-annotation',
+        'literal-annotation',
+    ],
 )
 async def test_functions_that_take_the_request_alone_are_accepted(scope):
     app, runs = user_app(InMemoryBackend(), 'async', key_scope=scope)
@@ -1341,6 +1646,102 @@ async def test_functions_that_take_the_request_alone_are_accepted(scope):
 
     assert status(response) == 'new'
     assert runs == {'alice': 1}
+
+
+FASTAPI_MARKERS = {
+    'Path': Path,
+    'Query': Query,
+    'Header': Header,
+    'Cookie': Cookie,
+    'Body': Body,
+    'Form': Form,
+    'File': File,
+    'Field': Field,
+    'Depends': lambda: Depends(authenticate),
+    'Security': lambda: Security(authenticate),
+}
+
+
+def scope_with(marker, place: str):
+    """A key_scope with a parameter that has the marker as its default, or in its Annotated[...] metadata."""
+    if place == 'default':
+
+        def scope_with_marker_default(request: Request, value: str = marker) -> str:
+            return f'user-v1:{value}'
+
+        return scope_with_marker_default
+
+    def scope_with_annotated_marker(request: Request, value: Annotated[str, marker] = '') -> str:
+        return f'user-v1:{value}'
+
+    return scope_with_annotated_marker
+
+
+@pytest.mark.parametrize('place', ['default', 'annotated'])
+@pytest.mark.parametrize('marker', list(FASTAPI_MARKERS))
+def test_every_fastapi_parameter_marker_is_refused(marker, place):
+    """Path, Query, Header, Cookie, Body, Form, File, a bare pydantic Field(), Depends and Security, in both places."""
+    with pytest.raises(TypeError, match=NOT_A_DEPENDENCY):
+        idempotent(InMemoryBackend(), key_scope=scope_with(FASTAPI_MARKERS[marker](), place))
+
+
+def test_markers_idemptx_refuses_are_the_classes_fastapi_resolves():
+    """
+    FastAPI resolves a parameter whose default or Annotated[...] metadata is a FieldInfo (the class of Path, Query,
+    Header, Cookie, Body, Form and File, and of pydantic's Field()) or a Depends (Security included). fastapi.params
+    re-exports pydantic's FieldInfo: if a FastAPI release changed that, this test says so.
+    """
+    assert key_scope_check.FASTAPI_MARKERS == (params.Depends, params.FieldInfo)
+    assert params.FieldInfo is pydantic.fields.FieldInfo
+    assert issubclass(params.Param, params.FieldInfo) and issubclass(params.Body, params.FieldInfo)
+    assert issubclass(params.Security, params.Depends)
+    for name, make_marker in FASTAPI_MARKERS.items():
+        assert isinstance(make_marker(), key_scope_check.FASTAPI_MARKERS), name
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='annotations are evaluated lazily from Python 3.14')
+def test_lazily_evaluated_annotations_that_cannot_be_resolved_hide_no_marker():
+    """
+    On Python 3.14+, annotations without `from __future__ import annotations` are evaluated when asked for, and
+    inspect.signature() raises NameError for a name that cannot be resolved: idemptx reads them without evaluating them.
+    """
+    cases = [
+        *[(scope, NOT_A_DEPENDENCY) for scope in key_scope_deferred.SCOPES_WITH_MARKERS.values()],
+        *[(scope, UNRESOLVED_ANNOTATED) for scope in key_scope_deferred.SCOPES_WITH_UNRESOLVED_ANNOTATED.values()],
+    ]
+    assert len(cases) == 7
+    for scope, message_part in cases:
+        with pytest.raises(TypeError, match=re.escape(message_part)):
+            idempotent(InMemoryBackend(), key_scope=scope)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='annotations are evaluated lazily from Python 3.14')
+@pytest.mark.asyncio
+async def test_lazily_evaluated_annotations_without_markers_are_accepted():
+    app, runs = user_app(
+        InMemoryBackend(), 'async', key_scope=key_scope_deferred.unresolvable_annotations_without_markers
+    )
+
+    async with client_for(app) as http:
+        response = await http.post('/pay', headers=headers('alice'))
+
+    assert status(response) == 'new'
+    assert runs == {'alice': 1}
+
+
+def test_builtin_without_a_signature_is_accepted():
+    """inspect cannot read the signature of some builtins: idemptx calls them as they are, as before."""
+    builtins_without_signature = []
+    for builtin in (min, max, iter, next, getattr, vars, dir):
+        try:
+            inspect.signature(builtin)
+        except ValueError:
+            builtins_without_signature.append(builtin)
+    if not builtins_without_signature:
+        pytest.skip('every candidate builtin has a signature in this Python version')
+
+    for builtin in builtins_without_signature:
+        assert idempotent(InMemoryBackend(), key_scope=builtin) is not None
 
 
 def test_key_scope_type_alias_is_exported():
