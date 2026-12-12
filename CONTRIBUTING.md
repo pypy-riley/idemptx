@@ -1,5 +1,8 @@
 # Contributing
 
+Report bugs and propose features with the issue forms (**Issues → New issue**). Don't report a security
+vulnerability in a public issue: see [SECURITY.md](SECURITY.md).
+
 ## Development
 
 ```bash
@@ -189,6 +192,8 @@ build!: fix package metadata, add HTTP error handlers, CI and PyPI release workf
 Open pull requests against `main`, with a title in the same Conventional Commits form. Merge them with
 **Squash and merge**, and before confirming make sure the squash commit title is the pull request title: for a pull
 request with a single commit, GitHub may fill in that commit's title instead. Delete the branch once it is merged.
+The checklist in `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub puts in every new pull request, restates these
+rules: when you change one of them, change the checklist too.
 
 A pull request with a user-visible change (behavior, public API, options, dependencies, supported versions) adds an
 entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the same pull request. Use the
@@ -212,7 +217,8 @@ Releases are published by `.github/workflows/release.yml` when a `v*` tag is pus
 
    In `CHANGELOG.md`, rename `## [Unreleased]` to `## [0.3.0] - YYYY-MM-DD` (the release date), add a new, empty
    `## [Unreleased]` above it, and update the links at the bottom: `[Unreleased]` compares the new tag with `HEAD`,
-   and `[0.3.0]` compares the previous tag with the new one.
+   and `[0.3.0]` compares the previous tag with the new one. A release that starts a new release line (0.4.0, or its
+   first pre-release) also updates *Supported versions* in [SECURITY.md](SECURITY.md).
 
 2. Tag the merged commit on `main` with `v` followed by exactly the version in `pyproject.toml`, and push the tag:
 

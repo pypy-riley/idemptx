@@ -1,0 +1,30 @@
+name: Feature request
+description: Propose a new feature or a change to idemptx's behavior or API.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion. Please describe the problem first: it helps to weigh solutions other than the one you have in mind.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what in idemptx gets in the way or is missing.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API
+      description: >-
+        How you would like to use it: a new option of `@idempotent`, a backend method, ... A code example of the call
+        site helps most.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other solutions or workarounds you tried or considered, and why they fall short.

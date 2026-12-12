@@ -1,0 +1,104 @@
+name: Bug report
+description: Something in idemptx does not work as the README says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        **Don't report a security vulnerability here**: report it privately, as [SECURITY.md](https://github.com/pypy-riley/idemptx/blob/main/SECURITY.md) describes.
+
+        Please check first whether the behavior is one of the [Known limitations of the lock](https://github.com/pypy-riley/idemptx#known-limitations-of-the-lock) or the *Limitations* in the README. This prints the versions asked for below:
+
+        ```bash
+        python -c "import sys, importlib.metadata as md; print('Python', sys.version.split()[0]); [print(name, md.version(name)) for name in ('idemptx', 'fastapi', 'redis')]"
+        ```
+  - type: input
+    id: idemptx-version
+    attributes:
+      label: idemptx version
+      placeholder: '0.3.0'
+    validations:
+      required: true
+  - type: input
+    id: python-version
+    attributes:
+      label: Python version
+      placeholder: '3.12.7'
+    validations:
+      required: true
+  - type: input
+    id: fastapi-version
+    attributes:
+      label: FastAPI version
+      placeholder: '0.115.6'
+    validations:
+      required: true
+  - type: input
+    id: redis-py-version
+    attributes:
+      label: redis-py version
+      description: The version of the `redis` package, installed with idemptx even if you don't use Redis.
+      placeholder: '5.2.1'
+    validations:
+      required: true
+  - type: input
+    id: redis-server
+    attributes:
+      label: Redis server version and deployment
+      description: >-
+        The server version (`redis-cli INFO server` shows it as `redis_version`) and how it runs: a single server, with
+        replicas, behind Sentinel, a managed service (which one), ... Write "none" if you use `InMemoryBackend` only.
+      placeholder: Redis 7.4.1, a single server in Docker
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Backend
+      options:
+        - RedisBackend
+        - AsyncRedisBackend
+        - InMemoryBackend
+        - My own backend (a subclass of StorageBackend or AsyncStorageBackend)
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: >-
+        The smallest application that shows the bug, with the options passed to `@idempotent`, and the requests to send
+        to it (e.g. as `curl` commands or a test with `TestClient`).
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead, with the status codes and the `X-Idempotency-Status` headers of the responses.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or traceback
+      description: >-
+        The traceback, and the messages of the `idemptx` loggers (see Logging in the README). Remove credentials,
+        `Idempotency-Key` values and personal data first. Write "none" if nothing was logged.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that may matter, such as how the application runs (number of processes, server).

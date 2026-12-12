@@ -26,6 +26,9 @@ with the same key.
 - The Python badge at the top of `README.md` is static, not read from PyPI: it lists the Python versions the test
   jobs of `ci.yml` run. When those change, change the badge too, as is in every `README.<language>.md` (badges are not
   translated), and update their hashes.
+- Community files: `SECURITY.md` (supported versions, private vulnerability reporting, scope), the issue forms in
+  `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md`. The pull request checklist restates rules of
+  this file and CONTRIBUTING.md: a change to one of those rules updates it too.
 
 ## Commands
 
