@@ -14,6 +14,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -896,6 +897,90 @@ async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transac
     assert await storage.release_lock('k', token='a') is released
     assert interfered == [lock_key]
     assert (await client.get(lock_key) is None) is released
+
+
+# --------------------------------------------------------------------------- sync backends stay off the event loop
+
+
+class StallingMemoryBackend(InMemoryBackend):
+    """Sync backend whose first GET for one key blocks the calling thread until the test releases it."""
+
+    def __init__(self, stall_key: str):
+        super().__init__()
+        self.stall_key = stall_key
+        self.stalled = threading.Event()
+        self.resume = threading.Event()
+        self.refreshed_twice_during_stall = threading.Event()
+        self.refreshes = 0
+        self.refreshes_at_stall = None
+        self.refreshes_during_stall = None
+
+    def get(self, key):
+        if key == self.stall_key and not self.stalled.is_set():
+            self.refreshes_at_stall = self.refreshes
+            self.stalled.set()
+            self.resume.wait(STEP_TIMEOUT)
+            self.refreshes_during_stall = self.refreshes - self.refreshes_at_stall
+        return super().get(key)
+
+    def refresh_lock(self, key, ttl, token):
+        result = super().refresh_lock(key, ttl, token)
+        self.refreshes += 1
+        if self.refreshes_at_stall is not None and self.refreshes - self.refreshes_at_stall >= 2:
+            self.refreshed_twice_during_stall.set()
+        return result
+
+
+@pytest.mark.asyncio
+async def test_stalled_sync_backend_call_does_not_stop_other_heartbeats():
+    storage = StallingMemoryBackend(stall_key=decorator_module._storage_key('POST', '/pay', 'unrelated'))
+    handler = Handler()
+    gate = handler.block(1)
+
+    async with client_for(build_app(storage, handler, lock_ttl=0.3)) as client:
+        task_a = asyncio.create_task(send(client, 'long-running'))
+        await wait_for(handler.started[1])
+        task_c = asyncio.create_task(send(client, 'unrelated'))  # its sync GET stalls on the same event loop
+        assert await asyncio.to_thread(storage.stalled.wait, STEP_TIMEOUT)
+        assert await asyncio.to_thread(storage.refreshed_twice_during_stall.wait, STEP_TIMEOUT)
+        storage.resume.set()
+        gate.set()
+        resp_a = await task_a
+        resp_c = await task_c
+
+    assert storage.refreshes_during_stall >= 2  # A's heartbeat kept renewing while C's GET was stuck
+    assert status(resp_a) == 'new'
+    assert status(resp_c) == 'new'
+    assert handler.calls == 2
+
+
+def record_calling_threads(storage) -> list:
+    threads = []
+    for name in ('get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result'):
+        method = getattr(storage, name, None)
+        if method is None:
+            continue
+
+        def recording(*args, _method=method, **kwargs):
+            threads.append(threading.get_ident())
+            return _method(*args, **kwargs)
+
+        setattr(storage, name, recording)
+    return threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('make_backend', [InMemoryBackend, lambda: RedisBackend(fakeredis.FakeRedis())])
+async def test_sync_backend_methods_run_off_the_event_loop_thread(make_backend):
+    storage = make_backend()
+    threads = record_calling_threads(storage)
+
+    async with client_for(build_app(storage, Handler())) as client:
+        assert status(await send(client, 'threads')) == 'new'
+        assert status(await send(client, 'threads')) == 'hit'
+
+    assert threads
+    assert threading.get_ident() not in threads
 
 
 # --------------------------------------------------------------------------- 8. in-memory backend

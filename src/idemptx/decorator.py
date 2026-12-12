@@ -12,6 +12,9 @@ from functools import partial, wraps
 from operator import itemgetter
 from typing import Annotated, Any, Literal, TypeVar
 
+import anyio
+import anyio.to_thread
+from anyio.lowlevel import RunVar
 from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -37,6 +40,10 @@ _ON_CACHE_ERROR_CHOICES = ('hold_lock', 'release_lock')
 _WAIT_POLL_INTERVAL = 0.1
 # The lock is refreshed every lock_ttl / _HEARTBEAT_DIVISOR seconds while the handler runs.
 _HEARTBEAT_DIVISOR = 3
+# Worker threads available per event loop to synchronous backend calls. Kept apart from AnyIO's default
+# limiter, which Starlette also uses for sync endpoints, so busy endpoints cannot starve lock heartbeats.
+_BACKEND_THREAD_LIMIT = 40
+_backend_thread_limiter: RunVar[anyio.CapacityLimiter] = RunVar('idemptx_backend_thread_limiter')
 
 
 # Headers included in the request signature by default: the usual credentials, so that a reused Idempotency-Key
@@ -84,6 +91,31 @@ async def _maybe_await(result: Any) -> Any:
     return result
 
 
+def _backend_limiter() -> anyio.CapacityLimiter:
+    try:
+        return _backend_thread_limiter.get()
+    except LookupError:
+        limiter = anyio.CapacityLimiter(_BACKEND_THREAD_LIMIT)
+        _backend_thread_limiter.set(limiter)
+        return limiter
+
+
+async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, method: str, *args, **kwargs) -> Any:
+    """
+    Calls a storage backend method without blocking the event loop.
+
+    Coroutine methods are awaited directly. Synchronous methods (RedisBackend, InMemoryBackend or a custom
+    sync backend) run in a worker thread, so a slow or stalled backend call never stops other requests on
+    this loop, including their lock heartbeats, from running. This is separate from _call_endpoint, which
+    runs plain-function endpoints in Starlette's threadpool.
+    """
+    bound = getattr(storage_backend, method)
+    if inspect.iscoroutinefunction(bound):
+        return await bound(*args, **kwargs)
+    result = await anyio.to_thread.run_sync(partial(bound, *args, **kwargs), limiter=_backend_limiter())
+    return await _maybe_await(result)
+
+
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
     """
     Calls the endpoint: coroutine functions on the event loop, plain functions in the threadpool.
@@ -99,7 +131,7 @@ async def _get_cached_response(
     Internal helper to get cache and validate signature.
     Returns the replayed Response if valid cache exists, else None.
     """
-    cached = await _maybe_await(storage_backend.get(cache_key))
+    cached = await _call_backend(storage_backend, 'get', cache_key)
     if not cached:
         return None
 
@@ -170,7 +202,7 @@ async def _replay_or_acquire_lock(
         if cached_response:
             return cached_response
 
-        if await _maybe_await(storage_backend.acquire_lock(cache_key, ttl=lock_ttl, token=lock_token)):
+        if await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lock_ttl, token=lock_token):
             return None
 
         remaining = deadline - clock()
@@ -191,7 +223,9 @@ async def _keep_lock_alive(
     while True:
         await asyncio.sleep(interval)
         try:
-            still_owner = await _maybe_await(storage_backend.refresh_lock(cache_key, ttl=lock_ttl, token=lock_token))
+            still_owner = await _call_backend(
+                storage_backend, 'refresh_lock', cache_key, ttl=lock_ttl, token=lock_token
+            )
         except Exception:
             logger.exception('Failed to refresh idempotency lock %s; retrying in %.3fs.', cache_key, interval)
             continue
@@ -215,7 +249,7 @@ async def _release_lock(storage_backend: StorageBackend | AsyncStorageBackend, c
     Releases the lock without letting a backend failure replace the handler's result or exception.
     """
     try:
-        released = await _maybe_await(storage_backend.release_lock(cache_key, token=lock_token))
+        released = await _call_backend(storage_backend, 'release_lock', cache_key, token=lock_token)
     except Exception:
         logger.exception('Failed to release idempotency lock %s; it will expire after lock_ttl.', cache_key)
         return
@@ -234,7 +268,7 @@ async def _hold_lock(
     RequestInProgressException rather than running the handler again.
     """
     try:
-        await _maybe_await(storage_backend.refresh_lock(cache_key, ttl=lock_ttl, token=lock_token))
+        await _call_backend(storage_backend, 'refresh_lock', cache_key, ttl=lock_ttl, token=lock_token)
     except Exception:
         logger.exception('Failed to extend idempotency lock %s after a cache write failure.', cache_key)
 
@@ -348,7 +382,7 @@ def idempotent(  # noqa: C901
                 try:
                     record = response_capture.capture(response, req_signature)
                     if record is not None:
-                        await _maybe_await(storage_backend.set(cache_key, record, ttl=key_ttl))
+                        await _call_backend(storage_backend, 'set', cache_key, record, ttl=key_ttl)
                 except Exception:
                     hold_lock = on_cache_error == 'hold_lock'
                     logger.exception(
