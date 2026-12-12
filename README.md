@@ -75,7 +75,11 @@ Without it, FastAPI treats them as unhandled errors and the client gets a `500 I
 The body has FastAPI's usual error shape, e.g. `{"detail": "Missing Idempotency-Key"}`. Every exception also exposes
 `status_code`, `detail` and `headers`, so you can build your own response from them.
 
-> ⚠️ Behavior change: a reused key with a different request is now a **422**. Earlier versions shipped no handler, and
+A request is compared with the response stored for its key, so a different request sent while the first one with
+that key is still running gets `409` (or waits, with `wait_timeout`), not `422`. It gets `422` once the first response
+is stored; if that response is not cached (see `cache_status_codes`), it runs as a new request instead.
+
+> ⚠️ Behavior change in 0.3.0: a reused key with a different request is a **422**. 0.2.x shipped no handler, and
 > this project's own tests mapped it to 409. To keep 409, register your own handler for `ConflictRequestException`.
 
 A handler you register yourself for one of these exceptions takes precedence over the one from
@@ -123,10 +127,12 @@ The example lists every option in the order of `idempotent()`'s parameters.
   (> 0). The lock is refreshed every `lock_ttl / 3` seconds for as long as the request works on it, so the endpoint
   may run longer than `lock_ttl`; `lock_ttl` only bounds how long a crashed or stalled process keeps the key blocked.
   After that, a retry with the same key runs the endpoint again.
-- `on_cache_error` (default `'hold_lock'`): What happens to the lock when the endpoint succeeded but its response
-  could not be stored (see *Storage failures* below). `'hold_lock'` keeps the lock until `lock_ttl` expires, so
-  retries in that window get `RequestInProgressException` (409) instead of running the endpoint again.
-  `'release_lock'` releases it at once (fail-open: a retry runs the endpoint again).
+- `on_cache_error` (default `'hold_lock'`): What happens to the lock when the endpoint returned a response to cache
+  but storing it was not confirmed, because the backend raised or the request was cancelled meanwhile (see *Storage
+  failures* below). `'hold_lock'` tries to keep the lock until `lock_ttl` expires, so retries in that window get
+  `RequestInProgressException` (409) instead of running the endpoint again. `'release_lock'` tries to release it at
+  once (fail-open: unless the response did get stored, a retry runs the endpoint again). Either one only acts on a
+  lock that this request still holds.
 - `required` (default `True`): With `False`, a request without an `Idempotency-Key` header runs the endpoint
   normally, with no lock and no caching, instead of raising `MissingKeyException` (400).
 
@@ -144,22 +150,32 @@ The example lists every option in the order of `idempotent()`'s parameters.
   applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
   released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
   keeps the lock until the endpoint returns and stores its response, and only then lets the cancellation through.
+- A client that disconnects does not cancel the request under uvicorn: the endpoint runs to the end and its response
+  is stored, so the client's retry gets `409` while the endpoint runs and the replayed response afterwards.
+- The lock is a lease, not a guarantee that the endpoint's side effects happen exactly once: see
+  [Known limitations of the lock](#known-limitations-of-the-lock).
 
 ### Storage failures
 
-This is what happens when the storage backend raises (e.g. Redis is unreachable):
+This is what happens when the storage backend raises (e.g. Redis is unreachable). A call that raised may still have
+taken effect: the connection can break after Redis ran the command but before its reply arrived. So idemptx treats
+the outcome of such a call as unknown, not as failed:
 
 - If reading the cache or taking the lock fails, the exception propagates (a `500`) and the endpoint does not run.
-  When taking the lock fails, the request also releases it, in case the backend took it before the error (for
-  example when the connection broke before the reply arrived).
+  When taking the lock fails, the request also tries to release it with its own token, in case the backend took it
+  before the error; this cannot release a lock that another request holds.
 - If storing the response fails, the error is logged with its traceback and the client still gets the response with
-  `X-Idempotency-Status: new`, but nothing is cached. With `on_cache_error='hold_lock'` (the default), the lock is
-  kept until `lock_ttl` expires, so retries in that window get `RequestInProgressException` (409); after that, or
-  right away with `'release_lock'`, a retry with the same key runs the endpoint again.
+  `X-Idempotency-Status: new`. Whether the response was stored is not confirmed: it may have been, and then retries
+  replay it. If it was not, then with `on_cache_error='hold_lock'` (the default) the request tries to keep its lock
+  until `lock_ttl` expires, so retries in that window get `RequestInProgressException` (409); after that, or right
+  away with `'release_lock'`, which tries to release the lock instead, a retry with the same key runs the endpoint
+  again. Holding or releasing only acts on a lock that this request still holds.
 - A response that is not cached anyway (its status is not in `cache_status_codes`, or it is a streaming or file
   response) is never written to the backend, and the lock is released normally.
 - If refreshing the lock fails, the error is logged and the refresh is retried. If releasing the lock fails, the
-  error is logged, the response is returned as usual, and the lock expires after `lock_ttl`.
+  error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
+- Settling the lock when a request ends (releasing or holding it) is given at most 5 seconds; after that the request
+  goes on, and a lock that is still held expires after `lock_ttl`.
 
 ---
 
@@ -257,11 +273,14 @@ async def create_something(request: Request):
 
 ## 🔐 Response Headers
 
-| Header                    | Description                                                                       |
-|---------------------------|-----------------------------------------------------------------------------------|
-| `Idempotency-Key`         | Echoed back to client                                                             |
-| `X-Idempotency-Signature` | Hash of request for conflict detection (not sent when `validate_signature=False`) |
-| `X-Idempotency-Status`    | `"hit"` (replayed from cache) or `"new"`                                          |
+| Header                    | Description                                                                        |
+|---------------------------|------------------------------------------------------------------------------------|
+| `Idempotency-Key`         | Echoed back to client                                                              |
+| `X-Idempotency-Signature` | Hash of request for conflict detection (not added when `validate_signature=False`) |
+| `X-Idempotency-Status`    | `"hit"` (replayed from cache) or `"new"`                                           |
+
+A replayed response has the headers it was stored with, so it can carry `X-Idempotency-Signature` if it was stored
+before `validate_signature` was turned off.
 
 ---
 
@@ -269,15 +288,49 @@ async def create_something(request: Request):
 
 - **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
 - **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. If the decorated function is called outside its own route, the value is rendered as plain JSON.
-- **What is replayed**: the exact body bytes, status code and headers (repeated headers such as several `Set-Cookie` included). `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
+- **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
-- **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and `X-Idempotency-Signature` is not sent.
+- **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.
 - **Isolation between users**: the cache key is only the method, the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is the signature check, which only works if the credentials are in `signature_headers`:
   - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
   - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them).
   - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. An empty list or `validate_signature=False` gives no isolation at all.
   - Complete isolation, independent of the signature, needs the cache key to be scoped per user or tenant, which is planned as a separate feature.
 - **Upgrading from 0.2.x**: cached responses and locks are stored under a new key format, so this version never reads what 0.2.x wrote (old entries are left to expire after their `key_ttl`). After the switch, a retry of a request that 0.2.x already handled runs the handler again, and a request still running on 0.2.x does not stop a retry on the new version. Old and new versions must not serve the same requests at the same time; see the release notes for the full upgrade steps.
+
+### Known limitations of the lock
+
+The lock is a lease: it lives for `lock_ttl` unless the request that holds it refreshes it in time. idemptx starts the
+endpoint only while its request's lease is valid, but a lease cannot make the endpoint's side effects happen exactly
+once. If something must never happen twice (charging a card, shipping an order), enforce it also in the system that
+stores that side effect, for example with a unique constraint on the idempotency key in the same database
+transaction, or with fencing tokens checked by that system.
+
+- **A lost lock lets a second request run.** If the lock disappears while the endpoint runs, a retry with the same
+  key runs the endpoint again, at the same time. This happens when Redis loses the lock (a restart without
+  persistence, a failover to a replica that had not received it, eviction under `maxmemory`), when Redis is
+  unreachable for longer than the lock has left to live, when something else deletes the lock, or when the process
+  stalls (a long pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
+  idemptx logs the lost lock (`Lost idempotency lock ...`), and the request that lost it does not store its response
+  while another request holds the lock or has stored one.
+- **The last check before the endpoint starts is local.** A request confirms its lock with the backend before it
+  starts the endpoint. A plain `def` endpoint that then waits for a worker thread is checked again when it gets one,
+  but only against what the request knows itself: when its last refresh succeeded, and whether a refresh found the
+  lock gone. A lock deleted from Redis in between is not noticed there.
+- **`wait_timeout=0` (the default) never claims a key a second time.** If the lease is lost before the endpoint
+  starts, the request replays a stored response or answers `409`. `wait_timeout` only bounds how long a request waits
+  for another one; it does not cut a backend call short (see *Retries and timeouts* under
+  [Redis Compatibility](#-redis-compatibility)).
+- **A lost reply leaves the outcome unknown.** A cache write or a release that raises, or that reports it changed
+  nothing, does not prove that nothing was changed: the response may be stored, or the lock released, by the command
+  whose reply was lost. Releasing or holding the lock when a request ends is best effort and takes at most 5 seconds.
+- **`key_ttl` counts from the last successful write.** If a Redis client retries a cache write whose reply was lost,
+  and the entry that the first attempt stored has expired by then (possible only with a very short `key_ttl`), the
+  retry can store the response again, for a full `key_ttl`.
+- **Custom backends** must follow the lock contract in `src/idemptx/backend/base.py`: compare the owner token
+  atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
+  it. Otherwise a request whose `acquire_lock` command was retried after its reply was lost gets `409` for its own
+  lock.
 
 ---
 
