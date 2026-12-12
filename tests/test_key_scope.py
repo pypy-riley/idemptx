@@ -1526,10 +1526,24 @@ class TakesTheRequest:
         return user_scope(request)
 
 
+class TakesTheRequestAndAnOption:
+    def __call__(self, request: Request, option: object = None) -> str:
+        return f'user-v1:{option}'
+
+
+# A __call__ that is not a plain function: Python 3.10's inspect.signature() says that each of these takes nothing.
+# idemptx goes by their code there, as on every version: those that take the Request alone are accepted, and those
+# that take an option too are refused, on every version.
 class CallIsAClassMethod:
     @classmethod
     def __call__(cls, request: Request) -> str:
         return user_scope(request)
+
+
+class CallIsAClassMethodWithAnOption:
+    @classmethod
+    def __call__(cls, request: Request, option: object = None) -> str:
+        return f'user-v1:{option}'
 
 
 class CallIsAClassMethodWithMarker:
@@ -1560,6 +1574,12 @@ class CallIsAStaticMethod:
         return user_scope(request)
 
 
+class CallIsAStaticMethodWithAnOption:
+    @staticmethod
+    def __call__(request: Request, option: object = None) -> str:
+        return f'user-v1:{option}'
+
+
 class CallIsAStaticMethodWithMarker:
     @staticmethod
     def __call__(request: Request, x_tenant_id: str = Header()) -> str:
@@ -1581,6 +1601,10 @@ class CallIsAStaticPartial:
     __call__ = staticmethod(partial(user_scope))
 
 
+class CallIsAStaticPartialWithAnOption:
+    __call__ = staticmethod(partial(scope_with_option))
+
+
 class CallIsAPartialWithMarker:
     __call__ = partial(scope_with_header_default)
 
@@ -1591,6 +1615,18 @@ class CallIsAPartialBindingAMarker:
 
 class CallIsACallableObject:
     __call__ = TakesTheRequest()
+
+
+class CallIsACallableObjectWithAnOption:
+    __call__ = TakesTheRequestAndAnOption()
+
+
+class CallIsABoundMethod:
+    __call__ = ScopeMethods().scope
+
+
+class CallIsABoundMethodTakingAnotherParameter:
+    __call__ = types.MethodType(scope_after_two_prefixes, 'user-v1')
 
 
 class CallIsACallableObjectWithMarker:
@@ -1681,13 +1717,6 @@ ONE_PARAMETER = 'key_scope must take the Request as its only parameter'
 BINDS_A_MARKER = 'key_scope is not a FastAPI dependency'
 TOO_DEEP = 'goes through more than 64'
 
-ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING = pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason=(
-        'inspect.signature() on Python 3.10 drops the first parameter of a __call__ that is not a plain function, such '
-        'as a classmethod, a staticmethod or a callable object'
-    ),
-)
 # Python 3.13 warns that a partial used as __call__ will be bound to the instance, as it is from Python 3.14.
 PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial will be a method descriptor:FutureWarning')
 
@@ -1776,6 +1805,16 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
             id='call-is-classmethod-with-marker-and-unreadable-signature',
         ),
         pytest.param(CallIsAStaticMethodWithMarker, ONE_PARAMETER, id='call-is-staticmethod-with-marker'),
+        pytest.param(CallIsAClassMethodWithAnOption, ONE_PARAMETER, id='call-is-classmethod-with-an-option'),
+        pytest.param(CallIsAStaticMethodWithAnOption, ONE_PARAMETER, id='call-is-staticmethod-with-an-option'),
+        pytest.param(CallIsAStaticPartialWithAnOption, ONE_PARAMETER, id='call-is-static-partial-with-an-option'),
+        pytest.param(CallIsACallableObjectWithAnOption, ONE_PARAMETER, id='call-is-callable-object-with-an-option'),
+        pytest.param(
+            CallIsABoundMethodTakingAnotherParameter, ONE_PARAMETER, id='call-is-bound-method-taking-another-parameter'
+        ),
+        pytest.param(
+            lambda: partial(CallIsAStaticMethodWithAnOption()), ONE_PARAMETER, id='partial-of-call-with-an-option'
+        ),
         pytest.param(CallIsAPartial, ONE_PARAMETER, id='call-is-partial', marks=PARTIAL_AS_CALL_WARNS),
         pytest.param(
             CallIsAPartialWithMarker, ONE_PARAMETER, id='call-is-partial-with-marker', marks=PARTIAL_AS_CALL_WARNS
@@ -1888,18 +1927,13 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(WithoutSignature(), id='callable-object-with-unreadable-signature'),
         pytest.param(WrappedCannotBeRead(), id='callable-object-whose-wrapped-cannot-be-read'),
         pytest.param(DecoratedCall(), id='call-decorated'),
-        pytest.param(
-            CallIsACallableObject(), id='call-is-callable-object', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
-        ),
-        pytest.param(
-            CallIsAClassMethod(), id='call-is-classmethod', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
-        ),
-        pytest.param(
-            CallIsAStaticMethod(), id='call-is-staticmethod', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
-        ),
-        pytest.param(
-            CallIsAStaticPartial(), id='call-is-static-partial', marks=ON_PYTHON_3_10_INSPECT_SAYS_IT_TAKES_NOTHING
-        ),
+        pytest.param(CallIsACallableObject(), id='call-is-callable-object'),
+        pytest.param(CallIsAClassMethod(), id='call-is-classmethod'),
+        pytest.param(CallIsAStaticMethod(), id='call-is-staticmethod'),
+        pytest.param(CallIsAStaticPartial(), id='call-is-static-partial'),
+        pytest.param(CallIsABoundMethod(), id='call-is-bound-method'),
+        pytest.param(partial(CallIsAStaticMethod()), id='partial-of-call-is-staticmethod'),
+        pytest.param(forwarding(CallIsAClassMethod()), id='decorator-forwarding-to-call-is-classmethod'),
         pytest.param(scope_with_unreadable_signature, id='function-with-unreadable-signature'),
         pytest.param(partial(scope_with_unreadable_signature), id='partial-of-function-with-unreadable-signature'),
         pytest.param(scope_wrapping_itself, id='function-wrapping-itself'),
@@ -1917,16 +1951,6 @@ async def test_functions_that_take_the_request_alone_are_accepted(scope):
 
     assert status(response) == 'new'
     assert runs == {'alice': 1}
-
-
-@pytest.mark.skipif(sys.version_info >= (3, 11), reason='only Python 3.10 has this inspect.signature() behavior')
-@pytest.mark.parametrize(
-    'scope_class', [CallIsAClassMethod, CallIsAStaticMethod, CallIsAStaticPartial, CallIsACallableObject]
-)
-def test_call_that_is_not_a_plain_function_is_refused_on_python_3_10(scope_class):
-    """inspect.signature() says these take nothing on Python 3.10, and what it says must fit too."""
-    with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
-        idempotent(InMemoryBackend(), key_scope=scope_class())
 
 
 def test_builtin_without_a_signature_is_accepted():

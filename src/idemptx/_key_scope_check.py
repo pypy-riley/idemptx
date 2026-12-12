@@ -11,7 +11,9 @@ looks at the code that runs, not only at what a signature claims, and each of th
 positional argument, with no other named parameter (*args and **kwargs are fine):
 
 - the signature inspect reads for key_scope, as it is and as functools.wraps describes it, without evaluating
-  annotations, when inspect can read it;
+  annotations, when inspect can read it, and unless a callable object on the way has a `__call__` that is not a plain
+  function (a classmethod, a staticmethod, a partial, another callable object...): inspect on Python 3.10 reads such a
+  `__call__` without its first parameter, and the code alone decides for it then, on every version of Python;
 - the signature that the code of each function behind key_scope declares (not its `__signature__`), with what is bound
   on the way: through partials and what they bind, bound methods, the `__call__` of callable objects in its every form,
   and each function of a `__wrapped__` chain.
@@ -97,7 +99,8 @@ def check_key_scope(key_scope: object) -> None:
         raise TypeError(_BINDS_A_MARKER)
     if code.calls_a_class:
         raise TypeError(_NOT_A_CLASS)
-    signatures = [*_claimed_signatures(key_scope), *code.signatures]
+    claims = [] if code.has_a_call_inspect_may_misread else _claimed_signatures(key_scope)
+    signatures = [*claims, *code.signatures]
     if not all(signature is not None and _takes_the_request_alone(signature) for signature in signatures):
         raise TypeError(_ONE_PARAMETER)
 
@@ -147,6 +150,9 @@ class _CodeBehind:
         self.signatures: list[inspect.Signature | None] = []
         self.bound_values: list[object] = []
         self.calls_a_class = False
+        # Whether a callable object on the way has a __call__ that is not a plain function: Python 3.10's
+        # inspect.signature() drops its first parameter, the Request, and would refuse it there alone.
+        self.has_a_call_inspect_may_misread = False
         self._followed: list[_Call] = []  # kept alive while following, so that no id in _seen is reused
         self._seen: set[tuple[object, ...]] = set()
         self._pending = [_Call(key_scope, (), {})]
@@ -175,8 +181,13 @@ class _CodeBehind:
         if inspect.isfunction(target):
             self.signatures.append(_code_signature(target, args, kwargs))
         else:
+            attribute = _call_attribute(target)
+            if attribute is not _MISSING and not isinstance(
+                attribute, types.FunctionType | types.WrapperDescriptorType
+            ):
+                self.has_a_call_inspect_may_misread = True
             try:
-                calls = _calls_of(target)
+                calls = _calls_of(target, attribute)
             except Exception:  # binding its __call__ raises, and so would calling it
                 self.signatures.append(None)
                 calls = []
@@ -214,15 +225,21 @@ def _code_signature(
         return None
 
 
-def _calls_of(obj: Callable[..., Any]) -> list[object] | None:
+def _call_attribute(obj: object) -> object:
     """
-    What calling obj runs: the `__call__` that its class defines, bound as Python binds it (a method to obj, a
-    classmethod to its class, a staticmethod not at all), or None if its class is written in C. A partial binds like a
-    method only from Python 3.14, where it became a method descriptor: it is followed both bound and not, so that the
+    The `__call__` that the class of obj defines, looked up on the class as Python looks up special methods (`__call__
+    = None` is found too, and is not callable), or _MISSING.
+    """
+    return next((vars(cls)['__call__'] for cls in type(obj).__mro__ if '__call__' in vars(cls)), _MISSING)
+
+
+def _calls_of(obj: object, attribute: object) -> list[object] | None:
+    """
+    What calling obj runs: attribute, the `__call__` that its class defines, bound as Python binds it (a method to obj,
+    a classmethod to its class, a staticmethod not at all), or None if its class is written in C. A partial binds like
+    a method only from Python 3.14, where it became a method descriptor: it is followed both bound and not, so that the
     same key_scope is accepted or refused on every version of Python.
     """
-    # Looked up on the class, as Python looks up special methods; `__call__ = None` is found too, and is not callable.
-    attribute = next((vars(cls)['__call__'] for cls in type(obj).__mro__ if '__call__' in vars(cls)), _MISSING)
     if attribute is _MISSING or isinstance(attribute, types.WrapperDescriptorType):
         return None
     if isinstance(attribute, partial):
