@@ -73,7 +73,7 @@ jobs:
       - name: Test
         run: make test
       - name: Point out a passing redis-py that the supported range excludes
-        # packaging comes with pytest.
+        # packaging is a dev dependency in pyproject.toml.
         run: |
           poetry run python -I -c "
           import importlib.metadata as md
