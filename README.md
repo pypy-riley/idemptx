@@ -225,6 +225,14 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
   applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
   released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
   keeps the lock until the endpoint returns and stores its response, and only then lets the cancellation through.
+  Storing that response is given at most 5 seconds; after that, `on_cache_error` applies.
+- Besides the server, which cancels a request once (e.g. when it shuts down), an anyio cancel scope around the
+  request can cancel it: a request-timeout middleware built on one, or Starlette's `BaseHTTPMiddleware` when its
+  `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising `TimeoutError`).
+  anyio does not interrupt what runs in a worker thread, `run_in_threadpool` included, so an `async def` endpoint
+  waiting there runs to its end, and its response is stored as a `def` endpoint's is. Such a middleware sends its
+  timeout response only once the endpoint has returned and its response is stored; FastAPI, too, waits for the
+  thread of a `def` endpoint.
 - A client that disconnects does not cancel the request under uvicorn: the endpoint runs to the end and its response
   is stored, so the client's retry gets `409` while the endpoint runs and the replayed response afterwards.
 - The lock is a lease, not a guarantee that the endpoint's side effects happen exactly once: see

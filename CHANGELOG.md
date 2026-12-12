@@ -9,6 +9,27 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Fixed
+
+- The response of a plain `def` endpoint was not stored when an anyio cancel scope cancelled its request while the
+  endpoint ran: a request-timeout middleware built on `anyio.CancelScope`, or Starlette's `BaseHTTPMiddleware` when
+  its `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising
+  `TimeoutError`). The endpoint ran to its end, but a retry with the same key got `409` until `lock_ttl` expired and
+  then ran the endpoint again (`on_cache_error='hold_lock'`, the default), or ran it again at once
+  (`'release_lock'`). anyio cancels a request again at every await for as long as it is in the cancelled scope, and
+  that interrupted storing the response; the server cancels a request once (e.g. when it shuts down), and its
+  cancellation did not.
+  - The request now stores the response before the cancellation goes through, whatever cancelled it, and a retry
+    replays it. The same goes for an `async def` endpoint that runs to its end although its request was cancelled by
+    an anyio cancel scope, as one waiting in `run_in_threadpool` does.
+  - Storing that response is given at most 5 seconds; if the backend has not answered by then, `on_cache_error`
+    applies. A timeout middleware therefore answers a little later than before once the endpoint has returned: a
+    few milliseconds later with a local Redis, and at most 5 seconds later with a backend that does not answer. A
+    request cancelled by the server used to wait for that write without limit.
+  - While a `def` endpoint kept running after such a cancellation, its request woke up on every iteration of the
+    event loop, keeping it busy. With anyio 4, a `def` endpoint that raised after the cancellation let a new
+    `CancelledError` escape the cancel scope, so a timeout middleware sent no timeout response. Both are fixed.
+
 ## [0.3.0] - 2026-12-12
 
 0.3.0 changes how responses are cached and how the lock works, and it does not read the data that 0.2.x stored: read

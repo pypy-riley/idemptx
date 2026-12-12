@@ -11,11 +11,11 @@ import uuid
 from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Sequence
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, ParamSpec, overload
+from typing import Annotated, Any, Literal, NoReturn, ParamSpec, overload
 
 import anyio
 import anyio.to_thread
-from anyio.lowlevel import RunVar
+from anyio.lowlevel import RunVar, checkpoint_if_cancelled
 from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -135,9 +135,46 @@ class _LeaseLostBeforeStart(Exception):
     """Raised instead of starting an endpoint whose lease was lost before it could start."""
 
 
+async def _wait_shielded(task: asyncio.Future) -> BaseException | None:
+    """
+    Waits until `task`, which runs apart from this request, is done, even if the request is cancelled meanwhile.
+    Returns the first cancellation that arrived while waiting, for the caller to re-raise, or None.
+
+    The wait is shielded from anyio cancel scopes, such as a timeout middleware's or the task group in which Starlette's
+    BaseHTTPMiddleware runs the app: anyio cancels a task again at every await for as long as it is in a cancelled
+    scope, so a wait that only caught the cancellation would wake up on every iteration of the event loop. A
+    cancellation of the scope is delivered again at the first await after the shield. A native Task.cancel() is not
+    held back by the shield: it is caught here, and returned.
+    """
+    cancellation: BaseException | None = None
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                if cancellation is None:
+                    cancellation = exc
+    return cancellation
+
+
+async def _take_pending_cancellation() -> BaseException | None:
+    """
+    Returns the cancellation of an anyio cancel scope that the request is in, delivered here, if one was cancelled.
+
+    anyio delivers a cancellation at an await, and not inside work it shields, such as run_in_threadpool, so an async
+    endpoint can run to its end although its request was cancelled meanwhile. Taking the cancellation right after the
+    endpoint returned lets its response be stored first. A native Task.cancel() would have interrupted the endpoint.
+    """
+    try:
+        await checkpoint_if_cancelled()
+    except asyncio.CancelledError as exc:
+        return exc
+    return None
+
+
 async def _call_endpoint_to_completion(
     func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any], may_start: Callable[[], bool]
-) -> tuple[Any, bool]:
+) -> tuple[Any, BaseException | None]:
     """
     Calls the endpoint like _call_endpoint, but only while `may_start()` holds when it starts, and does not let a
     cancellation abandon a plain-function endpoint that is already running.
@@ -149,17 +186,22 @@ async def _call_endpoint_to_completion(
 
     A worker thread cannot be interrupted: cancelling the call would only stop waiting for it, and the endpoint
     would keep running while its request gives up the idempotency key. So once the endpoint has started in its
-    thread, a cancellation is noted and the call is waited for. A cancellation that arrives before the thread
-    starts (e.g. while it waits for a free worker) cancels the call as usual, and the endpoint never runs.
+    thread, a cancellation is noted and the call is waited for (see _wait_shielded). A cancellation that arrives
+    before the thread starts (e.g. while it waits for a free worker) cancels the call as usual, and the endpoint
+    never runs.
 
-    Returns the endpoint's result and whether the request was cancelled while waiting for it; the caller re-raises
-    the cancellation once it has dealt with the result. If the endpoint raised after such a cancellation,
-    CancelledError is raised from its exception.
+    Returns the endpoint's result and the cancellation that the request received while the endpoint ran to its end,
+    or None: for a plain-function endpoint, the first cancellation received after its thread started; for either
+    kind, one that an anyio cancel scope has pending when the endpoint returns (see _take_pending_cancellation). The
+    caller re-raises it, the same exception, once it has dealt with the result: anyio only lets the cancel scope it
+    came from catch its own CancelledError, so a new one would not end there (no 504 from a timeout middleware). If
+    the endpoint raised after such a cancellation, the cancellation is raised from its exception.
     """
     if is_async:
         if not may_start():
             raise _LeaseLostBeforeStart
-        return await _call_endpoint(func, is_async, args, kwargs), False
+        result = await _call_endpoint(func, is_async, args, kwargs)
+        return result, await _take_pending_cancellation()
 
     guard = threading.Lock()
     state = {'started': False, 'cancelled': False}
@@ -174,20 +216,24 @@ async def _call_endpoint_to_completion(
         return func(*args, **kwargs)
 
     call = asyncio.ensure_future(_call_endpoint(run_unless_cancelled, False, (), {}))
-    cancelled = False
-    while not call.done():
-        try:
-            await asyncio.wait({call})
-        except asyncio.CancelledError:
-            with guard:
-                state['cancelled'] = not state['started']
-            if state['cancelled']:
-                call.cancel()
-                raise
-            cancelled = True
-    if cancelled and not call.cancelled() and call.exception() is not None:
-        raise asyncio.CancelledError from call.exception()
-    return call.result(), cancelled
+    cancellation: BaseException | None
+    try:
+        await asyncio.wait({call})
+    except asyncio.CancelledError as exc:
+        with guard:
+            state['cancelled'] = not state['started']
+        if state['cancelled']:
+            call.cancel()
+            raise
+        cancellation = exc
+        await _wait_shielded(call)  # a later cancellation adds nothing: this one is re-raised
+    else:
+        # anyio does not cancel a task whose wait is already over: a cancel scope cancelled just as the endpoint
+        # returned reaches the request only at its next await.
+        cancellation = await _take_pending_cancellation()
+    if cancellation is not None and not call.cancelled() and call.exception() is not None:
+        raise cancellation from call.exception()
+    return call.result(), cancellation
 
 
 async def _get_cached_response(
@@ -237,7 +283,8 @@ def _validate_options(key_ttl: Any, lock_ttl: Any, wait_timeout: Any, on_cache_e
 async def _run_cleanup(cleanup: Awaitable[None]) -> None:
     """
     Runs lock cleanup to completion even if the request is cancelled meanwhile, for at most _CLEANUP_TIMEOUT
-    seconds. A cancellation that arrives during the cleanup is re-raised once the cleanup has finished.
+    seconds. A cancellation that arrives during the cleanup goes on once the cleanup has finished: a native one is
+    re-raised, and an anyio cancel scope delivers its own at the next await (see _wait_shielded).
     """
 
     async def bounded() -> None:
@@ -251,15 +298,9 @@ async def _run_cleanup(cleanup: Awaitable[None]) -> None:
         except Exception:
             logger.exception('Idempotency lock cleanup failed; the lock will expire after lock_ttl.')
 
-    task = asyncio.ensure_future(bounded())
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
+    cancellation = await _wait_shielded(asyncio.ensure_future(bounded()))
+    if cancellation is not None:
+        raise cancellation
 
 
 async def _release_lock(storage_backend: StorageBackend | AsyncStorageBackend, key: str, token: str) -> bool | None:
@@ -459,10 +500,69 @@ async def _settle_lock(heartbeat: asyncio.Task, lease: _Lease, lock_action: str)
         await lease.release()
 
 
+async def _commit_response(lease: _Lease, record: dict[str, Any], key_ttl: float) -> None:
+    """
+    Stores the response record with the backend's commit_result, which releases the lock in the same step, and logs
+    what it cannot confirm. Raises if the backend raises.
+    """
+    if not lease.valid:
+        logger.warning(
+            'Idempotency lock %s was lost while the handler ran; its response is stored only if no '
+            'other request holds the lock and no response is stored for the key.',
+            lease.key,
+        )
+    stored = await _call_backend(
+        lease.storage_backend, 'commit_result', lease.key, record, ttl=key_ttl, token=lease.token
+    )
+    if not stored:
+        logger.warning(
+            'Could not confirm that the response for %s was stored: the backend found a response already '
+            'stored or the key locked by another request, and changed nothing. The stored response may '
+            'be this one (e.g. if the command was retried after its reply was lost), or another request '
+            'may own the key.',
+            lease.key,
+        )
+
+
+def _lock_settling(lock_action: str) -> str:
+    """Says, for a log message, what is done with the lock once its request ends (see _settle_lock)."""
+    if lock_action == 'hold':
+        return 'attempting to hold the lock until lock_ttl expires, if this request still holds it'
+    return 'attempting to release the lock, if this request still holds it'
+
+
+async def _store_after_cancellation(
+    store: Awaitable[Response], cancellation: BaseException, cache_key: str, lock_settling: Callable[[], str]
+) -> NoReturn:
+    """
+    Stores the response of an endpoint that ran to its end although its request was cancelled, then re-raises that
+    cancellation (the same exception, see _call_endpoint_to_completion).
+
+    `store` renders and stores the response. It runs in a task of its own, which neither this cancellation nor a later
+    one interrupts (see _wait_shielded), for at most _CLEANUP_TIMEOUT seconds: if it has not finished by then, it is
+    cancelled, and `lock_settling()` says, for the log, what happens to the lock instead. If it raises, the
+    cancellation is raised from its exception.
+    """
+    storing = asyncio.ensure_future(asyncio.wait_for(store, _CLEANUP_TIMEOUT))
+    await _wait_shielded(storing)  # a later cancellation adds nothing: this one is re-raised
+    error = None if storing.cancelled() else storing.exception()
+    if isinstance(error, asyncio.TimeoutError):
+        logger.error(
+            'Could not store the response for %s within %.1fs after its request was cancelled; %s.',
+            cache_key,
+            _CLEANUP_TIMEOUT,
+            lock_settling(),
+        )
+    elif error is not None:
+        raise cancellation from error
+    raise cancellation
+
+
 async def _run_under_lease(
     lease: _Lease,
-    call: Callable[[Callable[[], bool]], Awaitable[tuple[Response, bool]]],
+    call: Callable[[Callable[[], bool]], Awaitable[tuple[Any, BaseException | None]]],
     *,
+    render: Callable[[Any], Awaitable[Response]],
     response_capture: ResponseCapture,
     idempotency_key: str,
     req_signature: str | None,
@@ -473,10 +573,10 @@ async def _run_under_lease(
     """
     Runs the endpoint while holding `lease` and caches its response.
 
-    `call(may_start)` runs the endpoint and renders its return value into the final Response. It returns that
-    response and whether the request was cancelled while a plain-function endpoint kept running in its worker
-    thread. It starts the endpoint only if `may_start()` (here: the lease is still valid) holds at that moment,
-    and raises _LeaseLostBeforeStart otherwise.
+    `call(may_start)` runs the endpoint, starting it only if `may_start()` (here: the lease is still valid) holds at
+    that moment, and raises _LeaseLostBeforeStart otherwise. It returns the endpoint's return value and the
+    cancellation that the request received while the endpoint ran to its end anyway, or None (see
+    _call_endpoint_to_completion). `render(result)` turns the return value into the final Response.
 
     The response is stored with the backend's commit_result, which checks the lock token atomically, so a
     request whose lease ran out never overwrites the response of a request that claimed the key after it.
@@ -488,8 +588,12 @@ async def _run_under_lease(
     endpoint is still running, the endpoint is interrupted, its outcome is unknown and nothing can be stored, so
     the lock is released and a retry may run the endpoint again. A plain-function endpoint cannot be interrupted
     in its worker thread: the request keeps the lock (and its heartbeat) until the endpoint returns, handles its
-    response like any other, and only then re-raises CancelledError. Either way the lock is settled (bounded by
-    _CLEANUP_TIMEOUT, even if cancelled again meanwhile) before CancelledError propagates.
+    response like any other, and only then re-raises the cancellation. So does an async endpoint that returns
+    although an anyio cancel scope cancelled its request, which anyio does not deliver inside work it shields, such
+    as run_in_threadpool. Such a response is rendered and stored in a task that no further cancellation interrupts,
+    for at most _CLEANUP_TIMEOUT seconds; if that runs out, the lock is treated as `on_cache_error` says. Either way
+    the lock is settled (bounded by _CLEANUP_TIMEOUT, even if cancelled again meanwhile) before the cancellation
+    propagates.
 
     Returns None, without running the endpoint, if the lease turns out to be lost before it could start: when it is
     confirmed with the backend after the cache re-check, or, for a plain-function endpoint, when its worker thread
@@ -500,6 +604,39 @@ async def _run_under_lease(
     # What to do with the lock on the way out: 'release' it, 'hold' it until lock_ttl, or 'none' when
     # commit_result already released it (or it belongs to another request by now).
     lock_action = 'release'
+
+    async def store(result: Any) -> Response:
+        """Renders the endpoint's return value and stores the response, setting lock_action for the way out."""
+        nonlocal lock_action
+        response = await render(result)
+        response.headers['Idempotency-Key'] = idempotency_key
+        if req_signature is not None:
+            response.headers['X-Idempotency-Signature'] = req_signature
+
+        # From here the endpoint has had its effects: until its response is confirmed stored, any way out
+        # (storage error or cancellation) treats the lock as on_cache_error says. A response that is not
+        # cached at all (record is None) releases the lock normally.
+        lock_action = 'hold' if on_cache_error == 'hold_lock' else 'release'
+        try:
+            record = response_capture.capture(response, req_signature)
+            if record is None:
+                lock_action = 'release'
+            else:
+                await _commit_response(lease, record, key_ttl)
+                lock_action = 'none'
+        except Exception:
+            # The write may have gone through although it raised (e.g. the connection broke before the reply
+            # arrived), so this is logged as unconfirmed, and the lock is settled only if it is still ours.
+            logger.exception(
+                'Could not confirm storing the response for %s: the backend raised, so it may or may not be '
+                'stored; %s.',
+                cache_key,
+                _lock_settling(lock_action),
+            )
+
+        response.headers['X-Idempotency-Status'] = 'new'
+        return response
+
     try:
         # Another request may have cached its response between our first check and acquiring the lock.
         cached_response = await _get_cached_response(storage_backend, cache_key, req_signature, validate=validate)
@@ -515,59 +652,15 @@ async def _run_under_lease(
             return None
 
         try:
-            response, cancelled = await call(lambda: lease.valid)
+            result, cancellation = await call(lambda: lease.valid)
         except _LeaseLostBeforeStart:
             logger.warning(
                 'Idempotency lock %s was lost while the handler waited to start; the handler did not run.', cache_key
             )
             return None
-        response.headers['Idempotency-Key'] = idempotency_key
-        if req_signature is not None:
-            response.headers['X-Idempotency-Signature'] = req_signature
-
-        # From here the endpoint has had its effects: until its response is confirmed stored, any way out
-        # (storage error or cancellation) treats the lock as on_cache_error says. A response that is not
-        # cached at all (record is None) releases the lock normally.
-        lock_action = 'hold' if on_cache_error == 'hold_lock' else 'release'
-        try:
-            record = response_capture.capture(response, req_signature)
-            if record is None:
-                lock_action = 'release'
-            else:
-                if not lease.valid:
-                    logger.warning(
-                        'Idempotency lock %s was lost while the handler ran; its response is stored only if no '
-                        'other request holds the lock and no response is stored for the key.',
-                        cache_key,
-                    )
-                stored = await _call_backend(
-                    storage_backend, 'commit_result', cache_key, record, ttl=key_ttl, token=lease.token
-                )
-                lock_action = 'none'
-                if not stored:
-                    logger.warning(
-                        'Could not confirm that the response for %s was stored: the backend found a response already '
-                        'stored or the key locked by another request, and changed nothing. The stored response may '
-                        'be this one (e.g. if the command was retried after its reply was lost), or another request '
-                        'may own the key.',
-                        cache_key,
-                    )
-        except Exception:
-            # The write may have gone through although it raised (e.g. the connection broke before the reply
-            # arrived), so this is logged as unconfirmed, and the lock is settled only if it is still ours.
-            logger.exception(
-                'Could not confirm storing the response for %s: the backend raised, so it may or may not be '
-                'stored; %s.',
-                cache_key,
-                'attempting to hold the lock until lock_ttl expires, if this request still holds it'
-                if lock_action == 'hold'
-                else 'attempting to release the lock, if this request still holds it',
-            )
-
-        response.headers['X-Idempotency-Status'] = 'new'
-        if cancelled:
-            raise asyncio.CancelledError
-        return response
+        if cancellation is None:
+            return await store(result)
+        await _store_after_cancellation(store(result), cancellation, cache_key, lambda: _lock_settling(lock_action))
 
     finally:
         await _run_cleanup(_settle_lock(heartbeat, lease, lock_action))
@@ -604,7 +697,7 @@ def idempotent(
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
 
 
-def idempotent(  # noqa: C901
+def idempotent(
     storage_backend: Annotated[
         StorageBackend | AsyncStorageBackend, 'Implements the idempotency storage logic (e.g., RedisBackend)'
     ],
@@ -684,11 +777,6 @@ def idempotent(  # noqa: C901
             )
             cache_key = _storage_key(request.method, request.url.path, idempotency_key)
 
-            async def call_endpoint(may_start: Callable[[], bool]) -> tuple[Response, bool]:
-                result, cancelled = await _call_endpoint_to_completion(func, is_async, args, kwargs, may_start)
-                response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
-                return response, cancelled
-
             # One deadline for the whole request, however often it has to claim the key again.
             deadline = time.monotonic() + wait_timeout
             for attempt in range(_MAX_CLAIM_ATTEMPTS):
@@ -709,7 +797,8 @@ def idempotent(  # noqa: C901
 
                 response = await _run_under_lease(
                     lease,
-                    call_endpoint,
+                    partial(_call_endpoint_to_completion, func, is_async, args, kwargs),
+                    render=partial(render_response, request=request, endpoint=wrapper, sub_response=sub_response),
                     response_capture=response_capture,
                     idempotency_key=idempotency_key,
                     req_signature=req_signature,

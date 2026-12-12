@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:8212db155ebb55a4a27847166b0fc73faecb79e2b6a13bc58b4f1e7533b9cffb -->
+<!-- source: README.md sha256:f8abf8a53c20aff668fef596d1a0ae951069fa8dac85be1da69b710ef8d8892b -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -161,7 +161,8 @@ memory ≈ responses cached per second × memory per response × key_ttl
 - 请求在执行端点之前，先获取其键（HTTP 方法、路径和 `Idempotency-Key`）的锁，获取之后再检查一次缓存，因此如果在此期间已经存储了响应，就会改为重放该响应。
 - 锁属于获取它的那个请求：锁已过期的请求，无法释放或续期接管了这个键的请求所持有的锁，也绝不会覆盖那个请求存储的响应。
 - 如果发现锁在端点开始之前就已过期，端点不会执行：请求会重放已存储的响应，或者在其 `wait_timeout` 结束之前重新获取这个键，否则以 `RequestInProgressException`（409）响应。普通 `def` 端点在获得工作线程时会再检查一次，因为它可能等待过工作线程。
-- 如果请求在端点返回之后、响应存储之前被取消，`on_cache_error` 与存储出错时一样适用。执行中被取消的 `async def` 端点会被中断，锁也会被释放，因此重试会再次执行它。普通 `def` 端点无法在其工作线程中被中断：请求会持有锁，直到端点返回并存储其响应，之后才让取消生效。
+- 如果请求在端点返回之后、响应存储之前被取消，`on_cache_error` 与存储出错时一样适用。执行中被取消的 `async def` 端点会被中断，锁也会被释放，因此重试会再次执行它。普通 `def` 端点无法在其工作线程中被中断：请求会持有锁，直到端点返回并存储其响应，之后才让取消生效。存储该响应最多以 5 秒为限；超过之后即适用 `on_cache_error`。
+- 除了服务器会取消请求一次（例如在其关闭时），包住请求的 anyio 取消作用域（cancel scope）也可能取消请求：基于取消作用域实现的请求超时中间件（middleware），或者 Starlette 的 `BaseHTTPMiddleware` 在其 `dispatch` 放弃 `call_next` 时（例如 `asyncio.wait_for(call_next(request), timeout)` 抛出 `TimeoutError`）。anyio 不会中断在工作线程中运行的工作，`run_in_threadpool` 也不例外，因此在其中等待的 `async def` 端点会执行到结束，其响应也会和 `def` 端点的响应一样被存储。这类中间件要等到端点返回、响应存储之后才会发送超时响应；FastAPI 本身同样会等待 `def` 端点的线程。
 - 在 uvicorn 下，客户端断开连接不会取消请求：端点会执行到结束，其响应也会被存储，因此客户端的重试在端点执行期间会得到 `409`，之后则得到重放的响应。
 - 锁是一种租约（lease），并不保证端点的副作用恰好只发生一次：参见[锁的已知限制](#锁的已知限制)。
 
