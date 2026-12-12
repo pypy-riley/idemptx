@@ -55,10 +55,15 @@ class StorageBackend(ABC):
         """
         Atomically acquire the lock for ``key`` if nobody holds it (or the holder's lock expired).
 
+        If the lock is already held by ``token``, return True and leave its expiration unchanged: a client that
+        retries a command whose reply was lost (e.g. redis-py with ``retry_on_timeout=True`` or ``retry=...``)
+        finds the lock that its first attempt took. Only a caller that passes the same ``token`` gets this result,
+        so every caller must use its own token. Errors of the backend propagate.
+
         :param key: The key to lock (same key as the cache entry it protects)
         :param ttl: Lock expiration time in seconds
         :param token: Unique token identifying the caller; required to release or refresh the lock
-        :return: True if the lock was acquired, False otherwise
+        :return: True if the lock is held by ``token`` (acquired now or already), False if another token holds it
         """
         pass
 
@@ -154,10 +159,15 @@ class AsyncStorageBackend(ABC):
         """
         Atomically acquire the lock for ``key`` if nobody holds it (or the holder's lock expired).
 
+        If the lock is already held by ``token``, return True and leave its expiration unchanged: a client that
+        retries a command whose reply was lost (e.g. redis-py with ``retry_on_timeout=True`` or ``retry=...``)
+        finds the lock that its first attempt took. Only a caller that passes the same ``token`` gets this result,
+        so every caller must use its own token. Errors of the backend propagate.
+
         :param key: The key to lock (same key as the cache entry it protects)
         :param ttl: Lock expiration time in seconds
         :param token: Unique token identifying the caller; required to release or refresh the lock
-        :return: True if the lock was acquired, False otherwise
+        :return: True if the lock is held by ``token`` (acquired now or already), False if another token holds it
         """
         pass
 

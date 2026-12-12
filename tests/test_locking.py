@@ -254,31 +254,57 @@ def redis_server_url():
         process.wait(STEP_TIMEOUT)
 
 
-@pytest_asyncio.fixture(params=['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'])
-async def lock_backend(request):
-    """Every backend implementation; the 'real-redis' variants run the Lua scripts on a real server."""
-    kind = request.param
+@contextlib.asynccontextmanager
+async def backend_of_kind(request, kind: str):
+    """
+    A fresh backend: 'memory', 'fakeredis', 'fakeredis-async', 'real-redis' or 'real-redis-async'. A '-str' suffix
+    gives a Redis client that decodes replies to str (decode_responses=True) instead of returning bytes.
+    """
+    decode_responses = kind.endswith('-str')
+    kind = kind.removesuffix('-str')
     if kind == 'memory':
         yield InMemoryBackend()
     elif kind == 'fakeredis':
-        yield RedisBackend(fakeredis.FakeRedis())
+        yield RedisBackend(fakeredis.FakeRedis(decode_responses=decode_responses))
     elif kind == 'fakeredis-async':
-        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
+        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis(decode_responses=decode_responses))
     else:
         url = request.getfixturevalue('redis_server_url')
         prefix = f'idemptx-test:{uuid.uuid4().hex}:'
-        if kind == 'real-redis':
-            client = redis.Redis.from_url(url)
-            yield RedisBackend(client, prefix=prefix)
-            client.close()
-        else:
-            client = aioredis.Redis.from_url(url)
-            yield AsyncRedisBackend(client, prefix=prefix)
-            await client.aclose()
-        # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
-        with redis.Redis.from_url(url) as cleanup_client:
-            for key in cleanup_client.scan_iter(match=f'{prefix}*'):
-                cleanup_client.delete(key)
+        try:
+            if kind == 'real-redis':
+                client = redis.Redis.from_url(url, decode_responses=decode_responses)
+                try:
+                    yield RedisBackend(client, prefix=prefix)
+                finally:
+                    client.close()
+            else:
+                client = aioredis.Redis.from_url(url, decode_responses=decode_responses)
+                try:
+                    yield AsyncRedisBackend(client, prefix=prefix)
+                finally:
+                    await client.aclose()
+        finally:
+            # IDEMPTX_TEST_REDIS_URL may point at a shared server: leave nothing behind, like conftest.py does.
+            with redis.Redis.from_url(url) as cleanup_client:
+                for key in cleanup_client.scan_iter(match=f'{prefix}*'):
+                    cleanup_client.delete(key)
+
+
+@pytest_asyncio.fixture(params=['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async'])
+async def lock_backend(request):
+    """Every backend implementation; the 'real-redis' variants run the Lua scripts on a real server."""
+    async with backend_of_kind(request, request.param) as storage:
+        yield storage
+
+
+@pytest_asyncio.fixture(
+    params=['fakeredis', 'fakeredis-str', 'fakeredis-async', 'fakeredis-async-str', 'real-redis', 'real-redis-async']
+)
+async def redis_lock_backend(request):
+    """Every Redis backend, with clients that return bytes and, for fakeredis, str."""
+    async with backend_of_kind(request, request.param) as storage:
+        yield storage
 
 
 async def force_expire_lock(storage, key: str) -> None:
@@ -287,6 +313,44 @@ async def force_expire_lock(storage, key: str) -> None:
         del storage._locks[key]
     else:
         await resolve(storage.redis.delete(storage._lock_key(key)))
+
+
+async def lock_seconds_left(storage, key: str) -> float:
+    """How long the lock on `key` has left before it expires, as the backend sees it."""
+    if isinstance(storage, InMemoryBackend):
+        return storage._locks[key][0] - storage._now()
+    return await resolve(storage.redis.pttl(storage._lock_key(key))) / 1000
+
+
+def lose_set_nx_reply_and_retry(storage) -> list:
+    """
+    Makes the backend's Redis client act like redis-py with retries enabled (retry_on_timeout=True, retry=..., or
+    the defaults of redis-py 6+) when the reply to a SET NX is lost: the command has run on the server, but the
+    client never sees the reply, so it sends the command again and returns the reply to that retry.
+
+    Returns the list of keys this happened for.
+    """
+    send = storage.redis.set
+    retried = []
+
+    if isinstance(storage, AsyncRedisBackend):
+
+        async def set_with_lost_reply(name, *args, **kwargs):
+            if kwargs.get('nx'):
+                await send(name, *args, **kwargs)  # runs on the server; its reply never arrives
+                retried.append(name)
+            return await send(name, *args, **kwargs)
+
+    else:
+
+        def set_with_lost_reply(name, *args, **kwargs):
+            if kwargs.get('nx'):
+                send(name, *args, **kwargs)  # runs on the server; its reply never arrives
+                retried.append(name)
+            return send(name, *args, **kwargs)
+
+    storage.redis.set = set_with_lost_reply
+    return retried
 
 
 # --------------------------------------------------------------------------- 1. re-check cache under the lock
@@ -518,6 +582,67 @@ async def test_key_is_claimed_again_only_before_the_wait_deadline(monkeypatch, w
 async def test_acquire_lock_returns_bool(lock_backend):
     assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
     assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is False
+
+
+@pytest.mark.asyncio
+async def test_acquire_lock_again_with_the_owner_token_succeeds_without_extending_it(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+
+    assert await resolve(lock_backend.acquire_lock('k', ttl=1000, token='a')) is True  # already ours
+    assert await resolve(lock_backend.acquire_lock('k', ttl=1000, token='b')) is False
+    assert 0 < await lock_seconds_left(lock_backend, 'k') <= 10  # neither call changed its expiry
+
+    assert await resolve(lock_backend.release_lock('k', token='a')) is True
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='b')) is True
+
+
+@pytest.mark.asyncio
+async def test_acquire_retried_after_a_lost_reply_finds_its_own_lock(redis_lock_backend):
+    retried = lose_set_nx_reply_and_retry(redis_lock_backend)
+
+    assert await resolve(redis_lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    assert await resolve(redis_lock_backend.acquire_lock('k', ttl=10, token='b')) is False  # retried too: still 'a's
+    assert len(retried) == 2
+
+    assert await resolve(redis_lock_backend.release_lock('k', token='a')) is True
+
+
+@pytest.mark.asyncio
+async def test_lease_of_a_retried_acquire_counts_from_when_it_was_first_sent():
+    clock = FakeClock(start=0.0)
+    inner = ClockedMemoryBackend(clock)
+    hooked = HookedBackend(inner)
+
+    async def first_attempt_runs_but_its_reply_is_lost(info):
+        assert inner.acquire_lock(*info.args, **info.kwargs)  # took the lock at t=0
+        clock.advance(20)  # the client gives up waiting for the reply and retries the command
+
+    hooked.before['acquire_lock'] = first_attempt_runs_but_its_reply_is_lost
+    lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
+
+    result = await decorator_module._replay_or_acquire_lock(
+        hooked, 'k', lease.token, 30, None, validate=False, timeout=0, clock=clock, on_acquired=lease.renewed
+    )
+
+    assert result is None  # the retry found the lock its first attempt took
+    assert lease.valid
+    clock.advance(7)  # t=27: lock_ttl after the first attempt was sent, minus the safety margin
+    assert not lease.valid  # not trusted for a whole lock_ttl from the reply at t=20
+
+
+@pytest.mark.asyncio
+async def test_request_whose_lock_reply_was_lost_and_retried_runs_once(redis_lock_backend):
+    lose_set_nx_reply_and_retry(redis_lock_backend)
+    handler = Handler()
+
+    async with client_for(build_app(redis_lock_backend, handler)) as client:
+        first = await send(client, 'lost-reply')
+        retry = await send(client, 'lost-reply')
+
+    assert status(first) == 'new'  # not RequestInProgressException for a lock that is its own
+    assert status(retry) == 'hit'
+    assert retry.json() == first.json() == {'call': 1}
+    assert handler.calls == 1
 
 
 @pytest.mark.asyncio

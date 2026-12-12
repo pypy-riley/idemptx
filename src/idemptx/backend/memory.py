@@ -67,8 +67,9 @@ class InMemoryBackend(StorageBackend):
     def acquire_lock(self, key: Annotated[str, 'Lock key'], ttl: float, token: str) -> bool:
         with self._lock:
             now = self._tick()
-            if self._live_lock(key, now) is not None:
-                return False
+            entry = self._live_lock(key, now)
+            if entry is not None:
+                return entry[1] == token  # already ours: keep its expiry, like the Redis backends
             self._locks[key] = (now + ttl, token)
             return True
 

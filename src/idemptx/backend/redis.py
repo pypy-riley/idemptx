@@ -126,7 +126,12 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
 
     def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
-        return bool(self.redis.set(self._lock_key(key), token, nx=True, px=_ttl_ms(ttl)))
+        lock_key = self._lock_key(key)
+        if self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)):
+            return True
+        # A client that retries commands may have sent this SET NX twice: the first one took the lock but its reply
+        # was lost, so the retry found the lock taken. Check whether it is ours (its expiry is left as it is).
+        return self._token_matches(self.redis.get(lock_key), token)
 
     def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
@@ -218,7 +223,12 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         await self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
 
     async def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
-        return bool(await self.redis.set(self._lock_key(key), token, nx=True, px=_ttl_ms(ttl)))
+        lock_key = self._lock_key(key)
+        if await self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)):
+            return True
+        # A client that retries commands may have sent this SET NX twice: the first one took the lock but its reply
+        # was lost, so the retry found the lock taken. Check whether it is ours (its expiry is left as it is).
+        return self._token_matches(await self.redis.get(lock_key), token)
 
     async def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
