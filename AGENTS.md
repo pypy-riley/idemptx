@@ -1,0 +1,84 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in this repository. Human contributors: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Project
+
+idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per `Idempotency-Key` and route
+path, stores the response in a pluggable storage backend (Redis or in-memory), and replays it for retries with the
+same key.
+
+- `src/idemptx/decorator.py`: the `@idempotent` decorator (key and request signature, lock, cache, waiting).
+- `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
+  (`StorageBackend`, `RedisBackend`, `InMemoryBackend`) and async (`AsyncStorageBackend`, `AsyncRedisBackend`).
+  Keep them symmetric: a change to an interface or behavior on one side needs the matching change on the other.
+  `src/idemptx/backend/base.py` is the source of truth for the backend interface; read it rather than relying on a
+  summary.
+- `src/idemptx/exceptions.py`: the exception hierarchy, each with its HTTP status code, and
+  `install_exception_handlers`.
+- Public API: the names in `__all__` of `src/idemptx/__init__.py` and `src/idemptx/backend/__init__.py`. The CI wheel
+  smoke test imports some of them.
+
+## Commands
+
+Requires Poetry. Use the `Makefile` targets; `test`, `test-cov`, `lint` and `format` stop with "dev dependencies are
+not installed" until `make install` has run.
+
+```bash
+make install    # poetry install (runtime + dev dependencies)
+make test       # pytest tests/
+make test-cov   # pytest with a coverage report of missing lines (what CI runs)
+make lint       # ruff check src tests
+make format     # ruff format src tests
+make build      # poetry build
+```
+
+Tests use `InMemoryBackend` and fakeredis by default. Set `IDEMPTX_TEST_REDIS_URL` to also run every backend test
+against a real Redis server, as CI does (`.github/workflows/ci.yml`); each test uses its own key prefix and deletes
+its keys afterwards:
+
+```bash
+IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
+```
+
+## Core invariant
+
+The handler must never run twice for the same idempotency key. Any change to the lock, cache reads or writes, the
+wait-for-result logic, or a backend must come with tests that prove it under concurrency:
+
+- Make every race deterministic: order the steps with `asyncio.Event`, injected hooks or a fake clock. Never rely on
+  `sleep` timing to make a race happen or not happen.
+- Test both sync and async backends. The `backend` fixture in `tests/conftest.py` parametrizes a test over the
+  in-memory, fakeredis sync and fakeredis async backends (plus real Redis when `IDEMPTX_TEST_REDIS_URL` is set).
+- `test_request_in_progress_returns_409_with_retry_after` in `tests/test_exception_handlers.py` shows how to hold the
+  first request inside the handler with `asyncio.Event`.
+- pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
+
+## Code style
+
+- Put all imports at the top of the file, unless a circular import or another specific, justified reason requires
+  otherwise.
+- Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.10.
+  Run `make format` and `make lint` before committing.
+- Code must run on Python 3.10 (CI tests 3.10–3.13): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
+  `asyncio.TaskGroup` in `src/` or `tests/`.
+- Don't upgrade the ruff version in `pyproject.toml` or the ruff hook `rev` in `.pre-commit-config.yaml` on your own.
+- `poetry.lock` is git-ignored; don't commit it.
+
+## Branches, commits and pull requests
+
+Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-requests).
+
+- Branch names: `<type>/<kebab-case-description>`, e.g. `feat/in-memory-backend`.
+- Commit messages: English, [Conventional Commits](https://www.conventionalcommits.org/); mark breaking changes with
+  `!` (`build!: ...`).
+- Pull request titles: Conventional Commits as well. Pull requests are squash-merged, so the title becomes the commit
+  message on `main`.
+
+## Don'ts
+
+- Don't push `v*` tags or publish releases, and don't run `make publish`. Pushing a `v*` tag triggers
+  `.github/workflows/release.yml`, which publishes to PyPI; see "Releasing" in CONTRIBUTING.md.
+- Don't change the PyPI Trusted Publisher or the GitHub `pypi` environment settings.
+- Don't import a new third-party package without declaring it in `pyproject.toml`: packages used in `src/` go in
+  `[tool.poetry.dependencies]`, test and tooling packages in `[tool.poetry.group.dev.dependencies]`.

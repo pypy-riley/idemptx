@@ -20,6 +20,25 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
 CI (`.github/workflows/ci.yml`) runs lint, the tests on Python 3.10–3.13 against a real Redis service, and a build
 whose wheel is installed into a clean virtualenv and imported.
 
+## Branches, commits and pull requests
+
+Name branches `<type>/<kebab-case-description>`. The type is the
+[Conventional Commits](https://www.conventionalcommits.org/) type of the change: `feat`, `fix`, `docs`, `build`, `ci`,
+`test`, `refactor` or `chore`, plus `release` for a branch that bumps the version for a release. For example:
+`feat/in-memory-backend`, `docs/clarify-response-model-limitation`, `release/0.2.2`.
+
+Write commit messages in English following Conventional Commits, with an optional scope. Mark a breaking change with
+`!` after the type or scope:
+
+```text
+feat(redis): allow passing redis instance into RedisBackend and AsyncRedisBackend
+docs: clarify limitation with response_model in README
+build!: fix package metadata, add HTTP error handlers, CI and PyPI release workflow
+```
+
+Open pull requests against `main`. They are squash-merged, so the pull request title becomes the commit message on
+`main`: write it in the same Conventional Commits form. Delete the branch once it is merged.
+
 ## Releasing
 
 Releases are published by `.github/workflows/release.yml` when a `v*` tag is pushed. It uses
