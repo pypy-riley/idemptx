@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
+<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -80,7 +80,7 @@ async def create_order(request: Request):
 
 > ⚠️ 0.3.0 での動作の変更：異なるリクエストで再利用されたキーは **422** になります。0.2.x にはハンドラーがなく、このプロジェクト自身のテストではこれを 409 に対応付けていました。409 のままにするには、`ConflictRequestException` 用のハンドラーを自分で登録してください。
 
-これらの例外のいずれかに対して自分で登録したハンドラーは、`install_exception_handlers` が登録するハンドラーより優先されます。`Retry-After` の値を変えるには、`RequestInProgressException.default_retry_after`（秒単位）を設定してください。
+これらの例外のいずれかに対して自分で登録したハンドラーは、`install_exception_handlers` が登録するハンドラーより優先されます。それらの基底クラスである `IdempotencyException` のハンドラーが優先されるのは、`install_exception_handlers(app)` を呼び出した後に登録した場合だけです。先に登録すると置き換えられます。`Retry-After` の値を変えるには、`RequestInProgressException.default_retry_after`（秒単位）を設定してください。
 
 ---
 
@@ -165,6 +165,16 @@ memory ≈ responses cached per second × memory per response × key_ttl
 - そもそもキャッシュされないレスポンス（ステータスが `cache_status_codes` に含まれないもの、またはストリーミングレスポンスやファイルレスポンス）は、バックエンドに書き込まれることはなく、ロックは通常どおり解放されます。
 - ロックの更新に失敗した場合、エラーはログに記録され、更新がリトライされます。ロックの解放に失敗した場合、エラーはログに記録され、レスポンスは通常どおり返されます。保持されたままのロックは `lock_ttl` の後に期限切れになります。
 - リクエストの終了時にロックを処理する（解放または保持する）ための時間は最大 5 秒です。それを過ぎるとリクエストは先に進み、保持されたままのロックは `lock_ttl` の後に期限切れになります。
+
+### ログ出力
+
+idemptx は、`Lost idempotency lock ...` や保存できなかったレスポンスのように注意が必要なことを、`idemptx` ロガーとその配下のロガー（`idemptx.decorator`、...）の警告とエラーとして報告します。アプリケーションが logging を設定していない場合、Python はそれらを最終手段のハンドラー（last-resort handler）で出力します。出力されるのはメッセージだけで、時刻、レベル、ロガー名は含まれません。uvicorn のデフォルトの logging 設定は、uvicorn 自身のロガーにしか適用されません。アプリケーションの起動時に実行する最小限の設定は次のとおりです。
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -295,7 +305,7 @@ async def create_something(request: Request):
 ## ❗️制限事項
 
 - **Request 引数**：エンドポイントには `Request` 型の注釈が付いた引数が必要です。名前は問いません。`async def` と通常の `def` のどちらのエンドポイントもサポートしています（通常の関数は、FastAPI と同様にスレッドプールで実行されます）。
-- **戻り値**：返した `Response` はそのままキャッシュされます。それ以外の値（dict、list、Pydantic モデル）は、デコレーターが FastAPI と同じ方法で、ルートの `response_model`（とその `response_model_include` / `exclude` / `by_alias` / `exclude_*` オプション）、`response_class`、`status_code` を使ってシリアライズします。エンドポイント（`response: Response`）やその依存関係が FastAPI の一時的な `Response` に設定したステータスコード、ヘッダー、Cookie は、FastAPI とまったく同じように適用され、そこで設定された 5xx はキャッシュされません。エンドポイントがそのレスポンスを宣言していなくても取得できるよう、デコレーターは FastAPI が検査する関数シグネチャに、隠しのキーワード専用引数（`_idemptx_response`。エンドポイントに同名の引数がすでにある場合は数字の接尾辞付き）を追加します。この引数は OpenAPI スキーマには現れません。FastAPI と同様に、エンドポイントが自分で `Response` を返した場合、その一時的なレスポンスへの変更は無視されます。デコレートされた関数をそのルート以外から呼び出した場合、値は素の JSON としてレンダリングされます。
+- **戻り値**：返した `Response` はそのままキャッシュされます。それ以外の値（dict、list、Pydantic モデル）は、デコレーターが FastAPI と同じ方法で、ルートの `response_model`（とその `response_model_include` / `exclude` / `by_alias` / `exclude_*` オプション）、`response_class`、`status_code` を使ってシリアライズします。エンドポイント（`response: Response`）やその依存関係が FastAPI の一時的な `Response` に設定したステータスコード、ヘッダー、Cookie は、FastAPI とまったく同じように適用され、そこで設定された 5xx はキャッシュされません。エンドポイントがそのレスポンスを宣言していなくても取得できるよう、デコレーターは FastAPI が検査する関数シグネチャに、隠しのキーワード専用引数（`_idemptx_response`。エンドポイントに同名の引数がすでにある場合は数字の接尾辞付き）を追加します。この引数は OpenAPI スキーマには現れません。FastAPI と同様に、エンドポイントが自分で `Response` を返した場合、その一時的なレスポンスへの変更は無視されます。デコレートされた関数をそのルート以外から呼び出した場合、値は素の JSON としてレンダリングされます。デコレートされた関数は、エンドポイントが通常の `def` であっても、常にコルーチン関数です。直接呼び出すとコルーチンが返され、それを await すると `Response` が得られます。
 - **リプレイされる内容**：ボディのバイト列、ステータスコード、ヘッダーがそのまま、元の順序で再現されます（複数の `Set-Cookie` のような重複したヘッダーも含みます）。`Content-Length` だけは保存されず、ボディから再計算されて、保存されたヘッダーの後に付けられます。`StreamingResponse` と `FileResponse` はキャッシュされることがなく、そのまま通過させたうえでエンドポイントごとに一度だけ警告がログに記録されるため、リトライではエンドポイントが再度実行されます。送出された例外（例：`HTTPException`）もキャッシュされません。
 - **ステータスコード**：デフォルトでは 5xx レスポンスはキャッシュされないため、リトライは再度実行されます。何をキャッシュするかは `cache_status_codes` で選べます。たとえば `cache_status_codes=range(200, 300)`、すべてをキャッシュするなら `range(100, 600)` です。
 - **リクエストシグネチャ**：メソッド、パス、クエリパラメーター（名前順にソート）、生のボディ、`signature_headers` に挙げたヘッダー（デフォルト：`('authorization', 'cookie')`）が対象です。そのほかのヘッダー（`User-Agent`、トレース ID など）は、リトライのたびに変わることがあります。`validate_signature=False` の場合、シグネチャは計算されず、新しいレスポンスには `X-Idempotency-Signature` が付きません。

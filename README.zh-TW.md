@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
+<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -80,7 +80,7 @@ async def create_order(request: Request):
 
 > ⚠️ 0.3.0 的行為變更：以不同的請求重複使用鍵，會得到 **422**。0.2.x 沒有提供處理器，而本專案自己的測試把這種情況對應為 409。若要維持 409，請為 `ConflictRequestException` 註冊你自己的處理器。
 
-你自己為其中某個例外註冊的處理器，優先於 `install_exception_handlers` 註冊的處理器。若要更改 `Retry-After` 的值，請設定 `RequestInProgressException.default_retry_after`（單位為秒）。
+你自己為其中某個例外註冊的處理器，優先於 `install_exception_handlers` 註冊的處理器。為它們的基底類別 `IdempotencyException` 註冊的處理器，只有在呼叫 `install_exception_handlers(app)` 之後註冊時才會優先：若在之前註冊，它會被取代。若要更改 `Retry-After` 的值，請設定 `RequestInProgressException.default_retry_after`（單位為秒）。
 
 ---
 
@@ -165,6 +165,16 @@ memory ≈ responses cached per second × memory per response × key_ttl
 - 本來就不會被快取的回應（其狀態碼不在 `cache_status_codes` 內，或是串流或檔案回應）絕不會寫入後端，鎖也會照常釋放。
 - 如果續期鎖失敗，錯誤會記錄到日誌，並重試續期。如果釋放鎖失敗，錯誤會記錄到日誌，回應照常回傳；仍被持有的鎖會在 `lock_ttl` 之後過期。
 - 請求結束時處置鎖（釋放或保留）最多只花 5 秒；超過之後請求會繼續進行，仍被持有的鎖會在 `lock_ttl` 之後過期。
+
+### 日誌記錄
+
+idemptx 以 `idemptx` logger 及其下層 logger（`idemptx.decorator`、...）的警告與錯誤，回報需要注意的情況，例如 `Lost idempotency lock ...`，或無法儲存的回應。如果你的應用程式沒有設定 logging，Python 會透過它的最後備用處理器（last-resort handler）輸出這些訊息：只有訊息本身，沒有時間、等級或 logger 名稱。uvicorn 預設的 logging 設定只涵蓋 uvicorn 自己的 logger。以下是最簡單的設定，請在應用程式啟動時執行：
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -295,7 +305,7 @@ async def create_something(request: Request):
 ## ❗️限制
 
 - **Request 參數**：端點需要一個型別註記為 `Request` 的參數，名稱不拘。`async def` 與一般 `def` 端點都支援（一般函式和在 FastAPI 中一樣，在執行緒池中執行）。
-- **回傳值**：你回傳的 `Response` 會原樣快取。其他任何值（dict、list、Pydantic 模型）會由裝飾器以 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 選項）、`response_class` 與 `status_code`。由端點（`response: Response`）或其相依項目在 FastAPI 的暫時 `Response` 上設定的狀態碼、標頭與 cookie，會完全依照 FastAPI 的方式套用，而且在那裡設定的 5xx 不會被快取。為了在端點沒有宣告那個回應時也能取得它，裝飾器會在 FastAPI 檢查的函式簽章中加入一個隱藏的僅限關鍵字參數（`_idemptx_response`，如果端點已經有同名的參數，則加上數字後綴）；它不會出現在 OpenAPI schema 中。和 FastAPI 一樣，當端點自己回傳 `Response` 時，對那個暫時回應所做的變更會被忽略。如果在被裝飾的函式自己的路由之外呼叫它，回傳值會以一般 JSON 輸出。
+- **回傳值**：你回傳的 `Response` 會原樣快取。其他任何值（dict、list、Pydantic 模型）會由裝飾器以 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 選項）、`response_class` 與 `status_code`。由端點（`response: Response`）或其相依項目在 FastAPI 的暫時 `Response` 上設定的狀態碼、標頭與 cookie，會完全依照 FastAPI 的方式套用，而且在那裡設定的 5xx 不會被快取。為了在端點沒有宣告那個回應時也能取得它，裝飾器會在 FastAPI 檢查的函式簽章中加入一個隱藏的僅限關鍵字參數（`_idemptx_response`，如果端點已經有同名的參數，則加上數字後綴）；它不會出現在 OpenAPI schema 中。和 FastAPI 一樣，當端點自己回傳 `Response` 時，對那個暫時回應所做的變更會被忽略。如果在被裝飾的函式自己的路由之外呼叫它，回傳值會以一般 JSON 輸出。被裝飾的函式一律是協程函式（coroutine function），端點是一般 `def` 時也一樣：直接呼叫它會回傳一個協程，而 await 這個協程會得到 `Response`。
 - **重播的內容**：完全相同的主體位元組、狀態碼與標頭，並保持原本的順序（包括重複的標頭，例如多個 `Set-Cookie`）。只有 `Content-Length` 不會儲存：它會根據主體重新計算，並排在儲存的標頭之後。`StreamingResponse` 與 `FileResponse` 絕不會被快取：它們會直接傳遞，每個端點會記錄一次警告，因此重試會再次執行端點。拋出的例外（例如 `HTTPException`）也不會被快取。
 - **狀態碼**：預設不快取 5xx 回應，因此重試會再次執行。請用 `cache_status_codes` 選擇要快取哪些回應，例如 `cache_status_codes=range(200, 300)`，或用 `range(100, 600)` 快取全部。
 - **請求簽章**：HTTP 方法、路徑、查詢參數（依名稱排序）、原始主體，以及 `signature_headers` 列出的標頭（預設：`('authorization', 'cookie')`）。其他標頭（`User-Agent`、追蹤 ID 等）在重試之間可能改變。設定 `validate_signature=False` 時不計算簽章，新的回應也不會帶有 `X-Idempotency-Signature`。

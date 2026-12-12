@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
+<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -80,7 +80,7 @@ Una solicitud se compara con la respuesta almacenada para su clave, de modo que 
 
 > ⚠️ Cambio de comportamiento en 0.3.0: una clave reutilizada con una solicitud distinta es un **422**. La 0.2.x no incluía ningún manejador, y las propias pruebas de este proyecto lo asignaban a 409. Para mantener el 409, registre su propio manejador para `ConflictRequestException`.
 
-Un manejador que usted mismo registre para una de estas excepciones tiene prioridad sobre el de `install_exception_handlers`. Para cambiar el valor de `Retry-After`, establezca `RequestInProgressException.default_retry_after` (en segundos).
+Un manejador que usted mismo registre para una de estas excepciones tiene prioridad sobre el de `install_exception_handlers`. Un manejador para su clase base, `IdempotencyException`, solo tiene prioridad si lo registra después de llamar a `install_exception_handlers(app)`: si lo registra antes, queda reemplazado. Para cambiar el valor de `Retry-After`, establezca `RequestInProgressException.default_retry_after` (en segundos).
 
 ---
 
@@ -165,6 +165,16 @@ Esto es lo que ocurre cuando el backend de almacenamiento lanza una excepción (
 - Una respuesta que de todos modos no se almacena en caché (su estado no está en `cache_status_codes`, o es una respuesta en streaming o de archivo) nunca se escribe en el backend, y el bloqueo se libera con normalidad.
 - Si falla la renovación del bloqueo, el error se registra y la renovación se reintenta. Si falla la liberación del bloqueo, el error se registra y la respuesta se devuelve como de costumbre; un bloqueo que siga activo expira tras `lock_ttl`.
 - Resolver el bloqueo cuando termina una solicitud (liberarlo o mantenerlo) dispone como máximo de 5 segundos; pasado ese tiempo, la solicitud continúa, y un bloqueo que siga activo expira tras `lock_ttl`.
+
+### Registro
+
+idemptx informa de lo que requiere atención, como `Lost idempotency lock ...` o una respuesta que no pudo almacenar, mediante advertencias y errores del logger `idemptx` y de los loggers que cuelgan de él (`idemptx.decorator`, ...). Si su aplicación no configura el registro (logging), Python los imprime mediante su manejador de último recurso (last-resort handler): solo el mensaje, sin hora, nivel ni nombre del logger. La configuración de registro por defecto de uvicorn solo abarca los loggers propios de uvicorn. Una configuración mínima, que se ejecuta al iniciar su aplicación:
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -295,7 +305,7 @@ Una respuesta reproducida lleva los encabezados con los que se almacenó, por lo
 ## ❗️Limitaciones
 
 - **Parámetro Request**: el endpoint necesita un parámetro anotado como `Request`; su nombre no importa. Se admiten tanto endpoints `async def` como `def` normales (las funciones normales se ejecutan en el pool de hilos, como en FastAPI).
-- **Valores de retorno**: un `Response` que usted devuelva se almacena en caché tal cual. Cualquier otro valor (dict, list, modelo de Pydantic) lo serializa el decorador como lo haría FastAPI, usando el `response_model` de la ruta (con sus opciones `response_model_include` / `exclude` / `by_alias` / `exclude_*`), `response_class` y `status_code`. El código de estado, los encabezados y las cookies establecidos en el `Response` temporal de FastAPI, por el endpoint (`response: Response`) o por sus dependencias, se aplican exactamente como lo hace FastAPI, y un 5xx establecido ahí no se almacena en caché. Para obtener esa respuesta aunque el endpoint no la declare, el decorador añade un parámetro oculto de solo palabra clave (`_idemptx_response`, con un sufijo numérico si el endpoint ya tiene un parámetro con ese nombre) a la firma que inspecciona FastAPI; no aparece en el esquema de OpenAPI. Como en FastAPI, los cambios hechos en esa respuesta temporal se ignoran cuando el endpoint devuelve él mismo un `Response`. Si la función decorada se llama fuera de su propia ruta, el valor se renderiza como JSON simple.
+- **Valores de retorno**: un `Response` que usted devuelva se almacena en caché tal cual. Cualquier otro valor (dict, list, modelo de Pydantic) lo serializa el decorador como lo haría FastAPI, usando el `response_model` de la ruta (con sus opciones `response_model_include` / `exclude` / `by_alias` / `exclude_*`), `response_class` y `status_code`. El código de estado, los encabezados y las cookies establecidos en el `Response` temporal de FastAPI, por el endpoint (`response: Response`) o por sus dependencias, se aplican exactamente como lo hace FastAPI, y un 5xx establecido ahí no se almacena en caché. Para obtener esa respuesta aunque el endpoint no la declare, el decorador añade un parámetro oculto de solo palabra clave (`_idemptx_response`, con un sufijo numérico si el endpoint ya tiene un parámetro con ese nombre) a la firma que inspecciona FastAPI; no aparece en el esquema de OpenAPI. Como en FastAPI, los cambios hechos en esa respuesta temporal se ignoran cuando el endpoint devuelve él mismo un `Response`. Si la función decorada se llama fuera de su propia ruta, el valor se renderiza como JSON simple. La función decorada es siempre una función de corrutina (coroutine function), también cuando el endpoint es un `def` normal: llamarla directamente devuelve una corrutina, y esperarla con await da el `Response`.
 - **Qué se reproduce**: los bytes exactos del cuerpo, el código de estado y los encabezados, en su orden original (incluidos los encabezados repetidos, como varios `Set-Cookie`). Solo `Content-Length` no se almacena: se vuelve a calcular a partir del cuerpo y va después de los encabezados almacenados. `StreamingResponse` y `FileResponse` nunca se almacenan en caché: se dejan pasar y se registra una advertencia una vez por endpoint, de modo que los reintentos vuelven a ejecutar el endpoint. Las excepciones lanzadas (p. ej., `HTTPException`) tampoco se almacenan en caché.
 - **Códigos de estado**: las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento se ejecuta de nuevo. Use `cache_status_codes` para elegir qué se almacena en caché, p. ej., `cache_status_codes=range(200, 300)`, o `range(100, 600)` para almacenarlo todo.
 - **Firma de la solicitud**: el método, la ruta, los parámetros de consulta (ordenados por nombre), el cuerpo sin procesar y los encabezados enumerados en `signature_headers` (por defecto: `('authorization', 'cookie')`). Otros encabezados (`User-Agent`, IDs de trazas, ...) pueden cambiar entre reintentos. Con `validate_signature=False` no se calcula ninguna firma y las respuestas nuevas no llevan `X-Idempotency-Signature`.

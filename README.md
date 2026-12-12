@@ -89,8 +89,9 @@ is stored; if that response is not cached (see `cache_status_codes`), it runs as
 > this project's own tests mapped it to 409. To keep 409, register your own handler for `ConflictRequestException`.
 
 A handler you register yourself for one of these exceptions takes precedence over the one from
-`install_exception_handlers`. To change the `Retry-After` value, set `RequestInProgressException.default_retry_after`
-(in seconds).
+`install_exception_handlers`. A handler for their base class, `IdempotencyException`, does so only if you register it
+after calling `install_exception_handlers(app)`: registered before, it is replaced. To change the `Retry-After` value,
+set `RequestInProgressException.default_retry_after` (in seconds).
 
 ---
 
@@ -235,6 +236,20 @@ the outcome of such a call as unknown, not as failed:
   error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
 - Settling the lock when a request ends (releasing or holding it) is given at most 5 seconds; after that the request
   goes on, and a lock that is still held expires after `lock_ttl`.
+
+### Logging
+
+idemptx reports what needs attention, such as `Lost idempotency lock ...` or a response it could not store, as
+warnings and errors of the `idemptx` logger and the loggers below it (`idemptx.decorator`, ...). If your application
+does not configure logging, Python prints them through its last-resort handler: the message alone, without time,
+level or logger name. uvicorn's default logging setup only covers uvicorn's own loggers. A minimal setup, run when your
+application starts:
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -436,7 +451,7 @@ before `validate_signature` was turned off.
 ## ❗️Limitations
 
 - **Request parameter**: the endpoint needs a parameter annotated as `Request`; its name does not matter. Both `async def` and plain `def` endpoints are supported (plain functions run in the threadpool, as in FastAPI).
-- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. If the decorated function is called outside its own route, the value is rendered as plain JSON.
+- **Return values**: a `Response` you return is cached as is. Any other value (dict, list, Pydantic model) is serialized by the decorator the way FastAPI would, using the route's `response_model` (with its `response_model_include` / `exclude` / `by_alias` / `exclude_*` options), `response_class` and `status_code`. Status code, headers and cookies set on FastAPI's temporary `Response`, by the endpoint (`response: Response`) or by its dependencies, are applied exactly as FastAPI does, and a 5xx set there is not cached. To get that response even when the endpoint does not declare it, the decorator adds a hidden keyword-only parameter (`_idemptx_response`, with a numeric suffix if the endpoint already has a parameter of that name) to the signature FastAPI inspects; it does not appear in the OpenAPI schema. As in FastAPI, changes made to that temporary response are ignored when the endpoint returns a `Response` itself. If the decorated function is called outside its own route, the value is rendered as plain JSON. The decorated function is always a coroutine function, also when the endpoint is a plain `def`: calling it directly returns a coroutine, and awaiting that gives the `Response`.
 - **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
 - **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything.
 - **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.

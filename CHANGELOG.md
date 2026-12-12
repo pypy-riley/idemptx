@@ -47,6 +47,9 @@ These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the note
   over can fail, and that request gets a `500` (the endpoint does not run). *Retries and timeouts* under Redis
   Compatibility now shows a retry setting for the sync and the async client that avoids it, tested with redis-py 4.5.5
   to 8.2.
+- README: a handler for `IdempotencyException` itself must be registered after `install_exception_handlers(app)`;
+  the decorated function is always a coroutine function, a plain `def` endpoint included; and *Logging*, on
+  configuring logging so that idemptx's warnings and errors show their time, level and logger.
 
 ### Changed
 

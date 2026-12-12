@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
+<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -80,7 +80,7 @@ Ein Request wird mit der Response verglichen, die für seinen Schlüssel gespeic
 
 > ⚠️ Verhaltensänderung in 0.3.0: Ein Schlüssel, der mit einem anderen Request wiederverwendet wird, ergibt eine **422**. 0.2.x brachte keinen Handler mit, und die eigenen Tests dieses Projekts bildeten den Fall auf 409 ab. Um bei 409 zu bleiben, registrieren Sie einen eigenen Handler für `ConflictRequestException`.
 
-Ein Handler, den Sie selbst für eine dieser Exceptions registrieren, hat Vorrang vor dem aus `install_exception_handlers`. Um den Wert von `Retry-After` zu ändern, setzen Sie `RequestInProgressException.default_retry_after` (in Sekunden).
+Ein Handler, den Sie selbst für eine dieser Exceptions registrieren, hat Vorrang vor dem aus `install_exception_handlers`. Ein Handler für ihre Basisklasse `IdempotencyException` hat nur dann Vorrang, wenn Sie ihn nach dem Aufruf von `install_exception_handlers(app)` registrieren: Vorher registriert, wird er ersetzt. Um den Wert von `Retry-After` zu ändern, setzen Sie `RequestInProgressException.default_retry_after` (in Sekunden).
 
 ---
 
@@ -165,6 +165,16 @@ Folgendes passiert, wenn das Storage-Backend eine Exception auslöst (z. B. weil
 - Eine Response, die ohnehin nicht gecacht wird (ihr Status liegt nicht in `cache_status_codes`, oder sie ist eine Streaming- oder File-Response), wird nie ins Backend geschrieben, und der Lock wird normal freigegeben.
 - Schlägt das Erneuern des Locks fehl, wird der Fehler protokolliert und das Erneuern wiederholt. Schlägt das Freigeben des Locks fehl, wird der Fehler protokolliert und die Response wie gewohnt zurückgegeben; ein Lock, der noch gehalten wird, läuft nach `lock_ttl` ab.
 - Für das Abschließen des Locks am Ende eines Requests (Freigeben oder Halten) stehen höchstens 5 Sekunden zur Verfügung; danach macht der Request weiter, und ein Lock, der noch gehalten wird, läuft nach `lock_ttl` ab.
+
+### Logging
+
+idemptx meldet, was Aufmerksamkeit braucht, etwa `Lost idempotency lock ...` oder eine Response, die es nicht speichern konnte, als Warnungen und Fehler des Loggers `idemptx` und der Logger darunter (`idemptx.decorator`, ...). Wenn Ihre Anwendung das Logging nicht konfiguriert, gibt Python sie über seinen Last-Resort-Handler aus: nur die Meldung, ohne Zeit, Level oder Logger-Namen. Die Standard-Logging-Konfiguration von uvicorn erfasst nur die eigenen Logger von uvicorn. Eine minimale Konfiguration, die beim Start Ihrer Anwendung ausgeführt wird:
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -295,7 +305,7 @@ Eine aus dem Cache ausgelieferte Response hat die Header, mit denen sie gespeich
 ## ❗️Einschränkungen
 
 - **Request-Parameter**: Der Endpoint braucht einen Parameter mit der Annotation `Request`; sein Name spielt keine Rolle. Sowohl `async def`- als auch einfache `def`-Endpoints werden unterstützt (einfache Funktionen laufen im Threadpool, wie in FastAPI).
-- **Rückgabewerte**: Eine `Response`, die Sie zurückgeben, wird unverändert gecacht. Jeden anderen Wert (dict, list, Pydantic-Modell) serialisiert der Dekorator so, wie FastAPI es tun würde, mit dem `response_model` der Route (samt seinen Optionen `response_model_include` / `exclude` / `by_alias` / `exclude_*`), `response_class` und `status_code`. Statuscode, Header und Cookies, die auf der temporären `Response` von FastAPI gesetzt werden, vom Endpoint (`response: Response`) oder von seinen Abhängigkeiten, werden genau so angewendet, wie FastAPI es tut, und ein dort gesetzter 5xx wird nicht gecacht. Um diese Response auch dann zu bekommen, wenn der Endpoint sie nicht deklariert, fügt der Dekorator der Signatur, die FastAPI auswertet, einen versteckten Keyword-only-Parameter hinzu (`_idemptx_response`, mit einem numerischen Suffix, falls der Endpoint schon einen Parameter dieses Namens hat); im OpenAPI-Schema erscheint er nicht. Wie in FastAPI werden Änderungen an dieser temporären Response ignoriert, wenn der Endpoint selbst eine `Response` zurückgibt. Wird die dekorierte Funktion außerhalb ihrer eigenen Route aufgerufen, wird der Wert als einfaches JSON gerendert.
+- **Rückgabewerte**: Eine `Response`, die Sie zurückgeben, wird unverändert gecacht. Jeden anderen Wert (dict, list, Pydantic-Modell) serialisiert der Dekorator so, wie FastAPI es tun würde, mit dem `response_model` der Route (samt seinen Optionen `response_model_include` / `exclude` / `by_alias` / `exclude_*`), `response_class` und `status_code`. Statuscode, Header und Cookies, die auf der temporären `Response` von FastAPI gesetzt werden, vom Endpoint (`response: Response`) oder von seinen Abhängigkeiten, werden genau so angewendet, wie FastAPI es tut, und ein dort gesetzter 5xx wird nicht gecacht. Um diese Response auch dann zu bekommen, wenn der Endpoint sie nicht deklariert, fügt der Dekorator der Signatur, die FastAPI auswertet, einen versteckten Keyword-only-Parameter hinzu (`_idemptx_response`, mit einem numerischen Suffix, falls der Endpoint schon einen Parameter dieses Namens hat); im OpenAPI-Schema erscheint er nicht. Wie in FastAPI werden Änderungen an dieser temporären Response ignoriert, wenn der Endpoint selbst eine `Response` zurückgibt. Wird die dekorierte Funktion außerhalb ihrer eigenen Route aufgerufen, wird der Wert als einfaches JSON gerendert. Die dekorierte Funktion ist immer eine Coroutine-Funktion, auch wenn der Endpoint ein einfaches `def` ist: Ein direkter Aufruf gibt eine Coroutine zurück, und deren `await` liefert die `Response`.
 - **Was ausgeliefert wird**: die exakten Body-Bytes, der Statuscode und die Header, in ihrer ursprünglichen Reihenfolge (auch wiederholte Header wie mehrere `Set-Cookie`). Nur `Content-Length` wird nicht gespeichert: Er wird aus dem Body neu berechnet und folgt auf die gespeicherten Header. `StreamingResponse` und `FileResponse` werden nie gecacht: Sie werden durchgereicht, und pro Endpoint wird einmal eine Warnung protokolliert, sodass Retries den Endpoint erneut ausführen. Ausgelöste Exceptions (z. B. `HTTPException`) werden ebenfalls nicht gecacht.
 - **Statuscodes**: 5xx-Responses werden standardmäßig nicht gecacht, sodass ein Retry erneut läuft. Mit `cache_status_codes` wählen Sie, was gecacht wird, z. B. `cache_status_codes=range(200, 300)` oder `range(100, 600)`, um alles zu cachen.
 - **Request-Signatur**: die Methode, der Pfad, die Query-Parameter (nach Namen sortiert), der rohe Body und die in `signature_headers` aufgeführten Header (Standard: `('authorization', 'cookie')`). Andere Header (`User-Agent`, Tracing-IDs, ...) können sich zwischen Retries ändern. Mit `validate_signature=False` wird keine Signatur berechnet, und neue Responses erhalten keinen `X-Idempotency-Signature`-Header.

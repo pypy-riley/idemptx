@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
+<!-- source: README.md sha256:09210afacae87d0cbe91e636597cbfaf15dabd11f923e8717bf0b0ba4aa930ff -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -80,7 +80,7 @@ async def create_order(request: Request):
 
 > ⚠️ 0.3.0의 동작 변경: 다른 요청에 재사용된 키는 **422**가 됩니다. 0.2.x에는 핸들러가 없었고, 이 프로젝트의 자체 테스트는 이를 409로 매핑했습니다. 409를 유지하려면 `ConflictRequestException`에 대한 핸들러를 직접 등록하십시오.
 
-이 예외들 중 하나에 대해 직접 등록한 핸들러는 `install_exception_handlers`가 등록한 핸들러보다 우선합니다. `Retry-After` 값을 바꾸려면 `RequestInProgressException.default_retry_after`(초 단위)를 설정하십시오.
+이 예외들 중 하나에 대해 직접 등록한 핸들러는 `install_exception_handlers`가 등록한 핸들러보다 우선합니다. 이 예외들의 기본 클래스인 `IdempotencyException`에 대한 핸들러는 `install_exception_handlers(app)` 함수를 호출한 뒤에 등록한 경우에만 우선합니다. 그 전에 등록하면 대체됩니다. `Retry-After` 값을 바꾸려면 `RequestInProgressException.default_retry_after`(초 단위)를 설정하십시오.
 
 ---
 
@@ -165,6 +165,16 @@ memory ≈ responses cached per second × memory per response × key_ttl
 - 애초에 캐시되지 않는 응답(상태가 `cache_status_codes`에 없거나, 스트리밍 응답 또는 파일 응답인 경우)은 백엔드에 절대 기록되지 않으며, 락은 평소대로 해제됩니다.
 - 락 갱신이 실패하면 오류가 로그에 기록되고 갱신을 재시도합니다. 락 해제가 실패하면 오류가 로그에 기록되고 응답은 평소대로 반환됩니다. 여전히 보유된 락은 `lock_ttl` 후에 만료됩니다.
 - 요청이 끝날 때 락을 정리하는 데(해제하거나 유지하는 데) 주어지는 시간은 최대 5초입니다. 그 뒤에는 요청이 계속 진행되며, 여전히 보유된 락은 `lock_ttl` 후에 만료됩니다.
+
+### 로깅
+
+idemptx는 `Lost idempotency lock ...`이나 저장하지 못한 응답처럼 주의가 필요한 일을 `idemptx` 로거와 그 하위 로거(`idemptx.decorator`, ...)의 경고와 오류로 알립니다. 애플리케이션이 로깅을 설정하지 않으면, Python은 이를 최후 수단 핸들러(last-resort handler)로 출력합니다. 메시지만 출력되고 시각, 레벨, 로거 이름은 없습니다. uvicorn의 기본 로깅 설정은 uvicorn 자신의 로거에만 적용됩니다. 애플리케이션이 시작될 때 실행하는 최소한의 설정은 다음과 같습니다.
+
+```python
+import logging
+
+logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+```
 
 ---
 
@@ -295,7 +305,7 @@ async def create_something(request: Request):
 ## ❗️제한 사항
 
 - **Request 매개변수**: 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요하며, 이름은 상관없습니다. `async def`와 일반 `def` 엔드포인트를 모두 지원합니다(일반 함수는 FastAPI에서처럼 스레드 풀에서 실행됩니다).
-- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수를 자신의 라우트 밖에서 호출하면, 값은 일반 JSON으로 렌더링됩니다.
+- **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수를 자신의 라우트 밖에서 호출하면, 값은 일반 JSON으로 렌더링됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수입니다. 직접 호출하면 코루틴이 반환되고, 이를 await하면 `Response`를 얻습니다.
 - **재생되는 내용**: 정확히 같은 본문 바이트, 상태 코드, 헤더가 원래 순서대로 재생됩니다(여러 개의 `Set-Cookie`처럼 반복되는 헤더도 포함). `Content-Length`만은 저장되지 않으며, 본문으로부터 다시 계산되어 저장된 헤더 뒤에 붙습니다. `StreamingResponse`와 `FileResponse`는 절대 캐시되지 않습니다. 그대로 통과시키고 엔드포인트마다 한 번 경고를 로그에 기록하므로, 재시도하면 엔드포인트가 다시 실행됩니다. 발생한 예외(예: `HTTPException`)도 캐시되지 않습니다.
 - **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다.
 - **요청 시그니처**: 메서드, 경로, 쿼리 매개변수(이름순 정렬), 원시 본문, `signature_headers`에 나열된 헤더(기본값: `('authorization', 'cookie')`)입니다. 그 밖의 헤더(`User-Agent`, 추적 ID 등)는 재시도 사이에 바뀔 수 있습니다. `validate_signature=False`이면 시그니처를 계산하지 않으며, 새 응답에는 `X-Idempotency-Signature`가 붙지 않습니다.
