@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
+<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -200,6 +200,8 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
   ```
 
   在不支援 Lua 腳本的伺服器上，備援方案會執行 `WATCH`、`MULTI`、`EXEC` 與 `UNWATCH`，而不是腳本，因此需要以 `+watch +multi +exec +unwatch` 取代 `+evalsha +script|load`。這些是 idemptx 本身的指令。redis-py 建立連線不需要其他權限（`AUTH` 與 `HELLO` 不需要任何權限）。redis-py 5 以後的版本還會送出 `CLIENT SETINFO`，被拒絕時會忽略；此時 Redis 會把這次拒絕記錄在 `ACL LOG` 中，加上 `+client|setinfo` 即可避免。以 0 以外的資料庫、`client_name` 或 `health_check_interval` 建立的用戶端，還分別需要 `+select`、`+client|setname` 或 `+ping`。你的應用程式以同一個用戶端所做的其他任何操作，都需要各自的權限。
+
+  缺少權限不一定會以錯誤回應的形式出現。沒有 `EVALSHA`（或在伺服器沒有載入任何腳本時，例如重新啟動之後，沒有 `SCRIPT LOAD`）時，請求會取得鎖，但既無法續期也無法釋放它：請求會在端點執行之前以 `500` 失敗，以同一個鍵重試會得到 `409`，直到 `lock_ttl` 到期，之後又會得到 `500`。沒有 `DEL` 時，回應會照常儲存與重播，但每次儲存都會將一筆錯誤記錄到日誌（`Could not confirm storing the response ...`），而它的鎖會一直留到 `lock_ttl` 到期。
 - **不支援 `HELLO` 的伺服器與代理**：redis-py 8 預設使用 RESP3，每條連線一開始都會送出 `HELLO`。Redis 6 以前的版本，以及部分代理和與 Redis 相容的服務不支援它：這時 redis-py 8.2 會發出警告並退回使用 RESP2，但 8.0 與 8.1 會以 `unknown command 'HELLO'` 失敗，而 8.1 正是 pip 在 Python 3.10 上會安裝的版本（8.2 需要 Python 3.11）。面對這類伺服器，請以 `protocol=2` 建立用戶端：`redis.Redis(host='localhost', port=6379, protocol=2)`（redis-py 5 以上）。
 - **redis-py 8 的連線數上限**：redis-py 8 的用戶端最多開啟 100 條連線（`max_connections`；更早的版本沒有上限），需要再多一條連線的指令會立即以 `MaxConnectionsError` 失敗，這對 idemptx 來說是儲存失敗（請參閱「儲存失敗」）。`AsyncRedisBackend` 不限制同時使用該用戶端的請求數量（`RedisBackend` 在每個事件迴圈中最多以 40 個工作執行緒執行其呼叫）。如果單一用戶端上可能同時有超過 100 個指令在執行（包括你的應用程式自己的指令），請調高 `max_connections`，或使用 `BlockingConnectionPool`，讓多出來的指令等待連線，並設定 `timeout`，以免它們無限期等待：
 

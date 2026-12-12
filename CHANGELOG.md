@@ -9,6 +9,20 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Upgrading from 0.2.x: additions to the notes of 0.3.0rc1
+
+These complete [Upgrading from 0.2.x](#upgrading-from-02x) of 0.3.0rc1; the notes of 0.3.0 will include them.
+
+- **Code that calls a backend itself** (under *1. Changes your code may need*): code that reads an entry with
+  0.2.x's keys, e.g. `backend.get('idempotency:/orders:<key>')`, does not fail on 0.3.0: it gets `None`, because
+  0.3.0 stores its entries under other keys. 0.3.0 has no public API to look up or delete the entry of a given
+  `Idempotency-Key`. If you need one, please [open an issue](https://github.com/pypy-riley/idemptx/issues).
+- **Redis permissions** (under *3. Deploying*): without `EVALSHA`, or without `SCRIPT LOAD` while the server has not
+  loaded the scripts, a request that took the lock cannot release it either. After that request fails with a `500`,
+  retries with the same key get `409` until `lock_ttl` expires (30 s by default), and then `500` again. Without
+  `DEL`, responses are stored and replayed, but storing each one logs an error and leaves its lock in place until
+  `lock_ttl` expires.
+
 ### Breaking changes
 
 - `key_ttl` defaults to 3600 seconds instead of 300. Before upgrading, make sure Redis has room for up to 12 times as

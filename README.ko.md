@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
+<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -200,6 +200,8 @@ idemptx는 전달받은 클라이언트를 있는 그대로 사용합니다. 프
   ```
 
   Lua 스크립트를 지원하지 않는 서버에서는 폴백이 스크립트 대신 `WATCH`, `MULTI`, `EXEC`, `UNWATCH`를 실행하므로, `+evalsha +script|load` 대신 `+watch +multi +exec +unwatch`가 필요합니다. 이것들이 idemptx 자체가 사용하는 명령입니다. 연결하는 데 redis-py는 추가 권한이 필요하지 않습니다(`AUTH`와 `HELLO`에는 권한이 필요 없습니다). redis-py 5 이상은 `CLIENT SETINFO`도 보내고, 거부되면 무시합니다. 이때 Redis는 그 거부를 `ACL LOG`에 기록하는데, `+client|setinfo`를 부여하면 이를 피할 수 있습니다. 0이 아닌 데이터베이스, `client_name` 또는 `health_check_interval`로 생성한 클라이언트에는 각각 `+select`, `+client|setname`, `+ping`도 필요합니다. 애플리케이션이 같은 클라이언트로 하는 그 밖의 작업에는 각각 필요한 권한이 따로 있어야 합니다.
+
+  권한이 없다고 해서 항상 오류 응답으로 드러나지는 않습니다. `EVALSHA`가 없으면(또는 재시작 후처럼 서버에 스크립트가 로드되어 있지 않을 때 `SCRIPT LOAD`가 없으면), 요청은 락을 획득하지만 갱신하지도 해제하지도 못합니다. 그 요청은 엔드포인트가 실행되기 전에 `500`으로 실패하고, 같은 키로 한 재시도는 `lock_ttl`이 만료될 때까지 `409`를 받으며, 그 뒤에는 다시 `500`을 받습니다. `DEL`이 없으면 응답은 평소처럼 저장되고 재생되지만, 저장할 때마다 오류가 로그에 기록되고(`Could not confirm storing the response ...`), 그 락은 `lock_ttl`이 만료될 때까지 남습니다.
 - **`HELLO`를 지원하지 않는 서버와 프록시**: redis-py 8은 기본적으로 RESP3을 사용하며, 모든 연결을 `HELLO`로 시작합니다. Redis 6 이전 버전과 일부 프록시 및 Redis 호환 서비스는 이를 지원하지 않습니다. 이 경우 redis-py 8.2는 경고와 함께 RESP2로 폴백하지만, 8.0과 8.1은 `unknown command 'HELLO'`로 실패하며, Python 3.10에서 pip이 설치하는 버전이 바로 8.1입니다(8.2는 Python 3.11이 필요합니다). 이런 서버에는 `protocol=2`로 클라이언트를 생성하십시오: `redis.Redis(host='localhost', port=6379, protocol=2)`(redis-py 5 이상).
 - **redis-py 8의 연결 수 제한**: redis-py 8 클라이언트는 최대 100개의 연결을 엽니다(`max_connections`, 이전 버전에는 제한이 없음). 연결이 하나 더 필요한 명령은 `MaxConnectionsError`로 즉시 실패하며, 이는 idemptx에게 스토리지 장애입니다(‘스토리지 장애’ 참고). `AsyncRedisBackend`는 동시에 클라이언트를 사용하는 요청의 수를 제한하지 않습니다(`RedisBackend`는 이벤트 루프당 최대 40개의 워커 스레드에서 호출을 실행합니다). 하나의 클라이언트에서 애플리케이션 자체의 명령을 포함해 100개가 넘는 명령이 동시에 진행될 수 있다면, `max_connections`를 늘리거나 `BlockingConnectionPool`을 사용해 추가 명령이 연결을 기다리게 하고, 무한정 기다리지 않도록 `timeout`을 지정하십시오:
 

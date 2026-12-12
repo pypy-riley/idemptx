@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
+<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -200,6 +200,8 @@ idemptx は、渡されたクライアントをそのまま使います。プロ
   ```
 
   Lua スクリプトを使えないサーバーでは、フォールバックがスクリプトの代わりに `WATCH`、`MULTI`、`EXEC`、`UNWATCH` を実行するため、`+evalsha +script|load` の代わりに `+watch +multi +exec +unwatch` が必要です。これらは idemptx 自体が使うコマンドです。接続のために redis-py がそれ以上の権限を必要とすることはありません（`AUTH` と `HELLO` には権限が不要です）。redis-py 5 以降は `CLIENT SETINFO` も送信し、拒否された場合は無視します。このとき Redis は拒否を `ACL LOG` に記録しますが、`+client|setinfo` を付ければこれを避けられます。0 以外のデータベース、`client_name` または `health_check_interval` を指定して作成したクライアントには、それぞれ `+select`、`+client|setname`、`+ping` も必要です。アプリケーションが同じクライアントで行うその他の操作には、それぞれに必要な権限が別途必要です。
+
+  権限が足りなくても、必ずしもエラーレスポンスとして現れるとは限りません。`EVALSHA` がない場合（または、再起動後などサーバーにスクリプトが読み込まれていないときに `SCRIPT LOAD` がない場合）、リクエストはロックを取得しますが、それを更新することも解放することもできません。そのリクエストはエンドポイントの実行前に `500` で失敗し、同じキーでのリトライは `lock_ttl` の期限が切れるまで `409` を受け取り、その後は再び `500` を受け取ります。`DEL` がない場合、レスポンスは通常どおり保存されてリプレイされますが、保存のたびにエラーがログに記録され（`Could not confirm storing the response ...`）、そのロックは `lock_ttl` の期限が切れるまで残ります。
 - **`HELLO` をサポートしないサーバーとプロキシ**：redis-py 8 はデフォルトで RESP3 を使い、すべての接続を `HELLO` で開始します。Redis 6 より前のバージョンや、一部のプロキシ、Redis 互換サービスはこれをサポートしていません。その場合、redis-py 8.2 は警告を出して RESP2 にフォールバックしますが、8.0 と 8.1 は `unknown command 'HELLO'` で失敗します。そして、Python 3.10 で pip がインストールするのは 8.1 です（8.2 には Python 3.11 が必要です）。このようなサーバーには、`protocol=2` を指定してクライアントを作成してください：`redis.Redis(host='localhost', port=6379, protocol=2)`（redis-py 5 以降）。
 - **redis-py 8 の接続数の上限**：redis-py 8 のクライアントが開く接続は最大 100 本です（`max_connections`。それより前のバージョンには上限がありません）。さらに 1 本を必要とするコマンドは `MaxConnectionsError` でただちに失敗し、これは idemptx にとってストレージ障害です（「ストレージ障害」を参照）。`AsyncRedisBackend` は、同時にクライアントを使うリクエストの数を制限しません（`RedisBackend` は、イベントループごとに最大 40 のワーカースレッドで呼び出しを実行します）。1 つのクライアントで、アプリケーション自身のものも含めて 100 を超えるコマンドが同時に実行されうる場合は、`max_connections` を引き上げるか、`BlockingConnectionPool` を使って余分なコマンドが接続を待つようにしてください。その際は、無期限に待たないよう `timeout` を指定します：
 

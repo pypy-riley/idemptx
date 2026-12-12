@@ -289,6 +289,12 @@ follows is what those settings mean for it.
   which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
   `health_check_interval` needs `+select`, `+client|setname` or `+ping` as well. Anything else your application
   does with the same client needs its own permissions.
+
+  A missing permission does not always show as an error response. Without `EVALSHA` (or `SCRIPT LOAD`, once the
+  server has no scripts loaded, e.g. after a restart), a request takes the lock but can neither refresh nor release
+  it: it fails with a `500` before the endpoint runs, retries with the same key get `409` until `lock_ttl` expires,
+  and then `500` again. Without `DEL`, responses are stored and replayed as usual, but storing each one logs an error
+  (`Could not confirm storing the response ...`) and its lock stays until `lock_ttl` expires.
 - **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
   `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
   back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:3fe4d7c3efade38fbaa3ebbd4e61b283225075bdd4aae54d2cefcdd8d6e4843d -->
+<!-- source: README.md sha256:7315f1e693b2c4871034d0fab7d0e1a3e9f786db43037ea7a9b0c489e995965f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -200,6 +200,8 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
   ```
 
   在不支持 Lua 脚本的服务器上，回退方案会执行 `WATCH`、`MULTI`、`EXEC` 和 `UNWATCH`，而不是脚本，因此需要用 `+watch +multi +exec +unwatch` 代替 `+evalsha +script|load`。这些是 idemptx 自身的命令。redis-py 建立连接不需要其他权限（`AUTH` 和 `HELLO` 不需要任何权限）。redis-py 5 及更高版本还会发送 `CLIENT SETINFO`，被拒绝时会忽略；此时 Redis 会把这次拒绝记录在 `ACL LOG` 中，加上 `+client|setinfo` 即可避免。使用 0 以外的数据库、`client_name` 或 `health_check_interval` 创建的客户端，还分别需要 `+select`、`+client|setname` 或 `+ping`。你的应用通过同一个客户端执行的其他任何操作，都需要各自的权限。
+
+  缺少权限不一定表现为错误响应。没有 `EVALSHA`（或者在服务器没有加载任何脚本时，例如重启之后，没有 `SCRIPT LOAD`）时，请求会获取锁，但既不能续期也不能释放它：请求会在端点执行之前以 `500` 失败，用同一个键重试会得到 `409`，直到 `lock_ttl` 到期，之后又会得到 `500`。没有 `DEL` 时，响应会照常存储和重放，但每次存储都会把一条错误记录到日志（`Could not confirm storing the response ...`），而它的锁会一直保留到 `lock_ttl` 到期。
 - **不支持 `HELLO` 的服务器和代理**：redis-py 8 默认使用 RESP3，每个连接一开始都会发送 `HELLO`。Redis 6 之前的版本，以及部分代理和兼容 Redis 的服务不支持它：此时 redis-py 8.2 会发出警告并回退到 RESP2，但 8.0 和 8.1 会以 `unknown command 'HELLO'` 失败，而 8.1 正是 pip 在 Python 3.10 上安装的版本（8.2 需要 Python 3.11）。对于这类服务器，请使用 `protocol=2` 创建客户端：`redis.Redis(host='localhost', port=6379, protocol=2)`（redis-py 5 及以上）。
 - **redis-py 8 的连接数上限**：redis-py 8 的客户端最多打开 100 个连接（`max_connections`；更早的版本没有上限），需要再多一个连接的命令会立即以 `MaxConnectionsError` 失败，对 idemptx 来说这属于存储失败（参见“存储失败”）。`AsyncRedisBackend` 不限制同时使用该客户端的请求数量（`RedisBackend` 在每个事件循环中最多用 40 个工作线程执行其调用）。如果一个客户端上可能同时有超过 100 个命令在执行（包括你的应用自己的命令），请调高 `max_connections`，或者使用 `BlockingConnectionPool`，让多出来的命令等待连接，并设置 `timeout`，以免它们无限期等待：
 
