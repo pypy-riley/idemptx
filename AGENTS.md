@@ -78,6 +78,11 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   in-memory, fakeredis sync and fakeredis async backends (plus real Redis when `IDEMPTX_TEST_REDIS_URL` is set).
 - `test_request_in_progress_returns_409_with_retry_after` in `tests/test_exception_handlers.py` shows how to hold the
   first request inside the handler with `asyncio.Event`.
+- Test cancellation both ways a request gets cancelled: by the server's `Task.cancel()`, delivered once, and by an
+  anyio cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which
+  cancels again at every await until the request leaves the scope. `CANCEL_SOURCES` in `tests/test_locking.py`
+  provides both. Code that keeps going after catching a cancellation must wait inside `anyio.CancelScope(shield=True)`
+  and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does not let its scope catch.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 ## Code style
