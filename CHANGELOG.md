@@ -12,7 +12,7 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 ### Added
 
 - CI tests Python 3.14 and 3.15, which the package's classifiers already listed, with the lowest and the newest
-  supported redis-py and FastAPI.
+  supported redis-py and FastAPI (#12).
 
 ## [0.3.0rc1] - 2026-12-12
 
