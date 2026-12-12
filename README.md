@@ -39,10 +39,6 @@ pip install idemptx
 Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
 supported Redis servers and the client settings that matter.
 
-pip installs a pre-release, such as a release candidate of 0.3.0, only when the requirement names one:
-`pip install "idemptx>=0.3.0rc2"`. Don't use `pip install --pre idemptx` for this: `--pre` also lets pip install
-pre-releases of the dependencies, such as a beta of redis-py.
-
 ---
 
 ## 🚀 Quick Start
@@ -211,9 +207,9 @@ With 2 KB bodies, counted as 4 KB each (1 KB = 1024 bytes, 1 MB = 1024 KB, 1 GB 
 Locks add little: one small key for each request in progress. Give Redis room to spare above the estimate, and keep it
 from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compatibility](#-redis-compatibility).
 
-> ⚠️ Behavior change in 0.3.0: 0.2.x and 0.3.0rc1 kept responses for 300 seconds by default. With the new default,
-> Redis holds up to 12 times as many cached responses, within an hour of the upgrade. Make sure it has room for them,
-> or pass `key_ttl=300` to keep the old default.
+> ⚠️ Behavior change in 0.3.0: 0.2.x kept responses for 300 seconds by default, as did the first release candidate,
+> 0.3.0rc1. With the new default, Redis holds up to 12 times as many cached responses, within an hour of the upgrade.
+> Make sure it has room for them, or pass `key_ttl=300` to keep the old default.
 
 ### Lock and concurrency
 

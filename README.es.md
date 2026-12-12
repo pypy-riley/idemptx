@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
+<!-- source: README.md sha256:03e956fd027107a2d7ed1aa283bf0930d813405fd76f9feda3b615eddb831c15 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -39,8 +39,6 @@ pip install idemptx
 ```
 
 Requiere Python 3.10 o posterior e instala redis-py `>=4.5.5,<9`. Consulte [Compatibilidad con Redis](#-compatibilidad-con-redis) para ver los servidores Redis compatibles y la configuración del cliente que importa.
-
-pip solo instala una versión preliminar, como una versión candidata de 0.3.0, cuando el requisito la nombra: `pip install "idemptx>=0.3.0rc2"`. No use `pip install --pre idemptx` para esto: `--pre` también permite que pip instale versiones preliminares de las dependencias, como una beta de redis-py.
 
 ---
 
@@ -156,7 +154,7 @@ Con cuerpos de 2 KB, contados como 4 KB cada uno (1 KB = 1024 bytes, 1 MB = 1024
 
 Los bloqueos añaden poco: una clave pequeña por cada solicitud en curso. Deje a Redis margen de sobra por encima de la estimación y evite que desaloje las claves de idemptx: véase *Límite de memoria y desalojo* en [Compatibilidad con Redis](#-compatibilidad-con-redis).
 
-> ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x y 0.3.0rc1 conservaban las respuestas durante 300 segundos por defecto. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
+> ⚠️ Cambio de comportamiento en 0.3.0: 0.2.x conservaba las respuestas durante 300 segundos por defecto, al igual que la primera versión candidata, 0.3.0rc1. Con el nuevo valor por defecto, Redis guarda hasta 12 veces más respuestas en caché, a más tardar una hora después de la actualización. Asegúrese de que tenga espacio para ellas, o pase `key_ttl=300` para mantener el valor por defecto anterior.
 
 ### Bloqueo y concurrencia
 

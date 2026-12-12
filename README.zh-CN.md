@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
+<!-- source: README.md sha256:03e956fd027107a2d7ed1aa283bf0930d813405fd76f9feda3b615eddb831c15 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -39,8 +39,6 @@ pip install idemptx
 ```
 
 需要 Python 3.10 及以上版本，并会安装 redis-py `>=4.5.5,<9`。支持哪些 Redis 服务器、哪些客户端配置需要注意，请参阅 [Redis 兼容性](#-redis-兼容性)。
-
-pip 只有在需求（requirement）中明确指定了预发布版本时才会安装它，例如 0.3.0 的候选版本：`pip install "idemptx>=0.3.0rc2"`。请不要为此使用 `pip install --pre idemptx`：`--pre` 还会让 pip 安装依赖包的预发布版本，例如 redis-py 的 beta 版。
 
 ---
 
@@ -156,7 +154,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 锁占用的内存很少：每个处理中的请求一个小键。请在估算值之上为 Redis 留出充足的余量，并防止它淘汰 idemptx 的键：参见 [Redis 兼容性](#-redis-兼容性)中的“内存上限与淘汰”。
 
-> ⚠️ 0.3.0 的行为变更：0.2.x 和 0.3.0rc1 默认将响应保留 300 秒。采用新的默认值后，在升级后一小时内，Redis 保存的缓存响应最多会变为原来的 12 倍。请确保它有足够的空间，或者传入 `key_ttl=300` 以保留旧的默认值。
+> ⚠️ 0.3.0 的行为变更：0.2.x 默认将响应保留 300 秒，第一个候选版本 0.3.0rc1 也是如此。采用新的默认值后，在升级后一小时内，Redis 保存的缓存响应最多会变为原来的 12 倍。请确保它有足够的空间，或者传入 `key_ttl=300` 以保留旧的默认值。
 
 ### 锁与并发
 

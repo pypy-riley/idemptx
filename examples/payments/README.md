@@ -146,12 +146,10 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
 Install idemptx from PyPI, and a server to run the app:
 
 ```bash
-pip install "idemptx>=0.3.0rc1" uvicorn
+pip install "idemptx>=0.3.0" uvicorn
 ```
 
-The example needs idemptx 0.3.0. Until 0.3.0 is released, name the release candidate as above: pip installs a
-pre-release only when the requirement names one (see [Installation](../../README.md#-installation)). Once it is
-released, `pip install idemptx uvicorn` is enough.
+The example needs idemptx 0.3.0 or later.
 
 Then take `app.py` as a starting point: replace `FakePaymentProvider` with your payment provider, pass the request's
 `Idempotency-Key` on to it if it accepts one (see *A charge whose outcome is unknown* below), and point `REDIS_URL` at
@@ -160,7 +158,7 @@ your own, next to `app.py`, a `Dockerfile` that installs it from PyPI is enough:
 
 ```dockerfile
 FROM python:3.13-slim
-RUN pip install --no-cache-dir "idemptx>=0.3.0rc1" uvicorn
+RUN pip install --no-cache-dir "idemptx>=0.3.0" uvicorn
 WORKDIR /app
 COPY app.py ./
 RUN useradd --system --no-create-home app

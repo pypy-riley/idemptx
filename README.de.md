@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
+<!-- source: README.md sha256:03e956fd027107a2d7ed1aa283bf0930d813405fd76f9feda3b615eddb831c15 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -39,8 +39,6 @@ pip install idemptx
 ```
 
 Erfordert Python 3.10 oder neuer und installiert redis-py `>=4.5.5,<9`. Welche Redis-Server unterstützt werden und auf welche Client-Einstellungen es ankommt, steht unter [Redis-Kompatibilität](#-redis-kompatibilität).
-
-pip installiert eine Vorabversion, etwa einen Release Candidate von 0.3.0, nur dann, wenn die Anforderung eine nennt: `pip install "idemptx>=0.3.0rc2"`. Verwenden Sie dafür nicht `pip install --pre idemptx`: `--pre` erlaubt pip auch, Vorabversionen der Abhängigkeiten zu installieren, etwa eine Beta von redis-py.
 
 ---
 
@@ -156,7 +154,7 @@ Mit Bodys von 2 KB, gezählt als je 4 KB (1 KB = 1024 Byte, 1 MB = 1024 KB, 1 GB
 
 Locks fügen wenig hinzu: einen kleinen Schlüssel für jeden laufenden Request. Geben Sie Redis reichlich Spielraum über der Schätzung und verhindern Sie, dass es die Schlüssel von idemptx verdrängt: siehe *Speicherlimit und Verdrängung* unter [Redis-Kompatibilität](#-redis-kompatibilität).
 
-> ⚠️ Verhaltensänderung in 0.3.0: 0.2.x und 0.3.0rc1 haben Responses standardmäßig 300 Sekunden lang aufbewahrt. Mit dem neuen Standard hält Redis innerhalb einer Stunde nach dem Upgrade bis zu 12-mal so viele gecachte Responses. Stellen Sie sicher, dass Redis Platz dafür hat, oder übergeben Sie `key_ttl=300`, um den alten Standard beizubehalten.
+> ⚠️ Verhaltensänderung in 0.3.0: 0.2.x hat Responses standardmäßig 300 Sekunden lang aufbewahrt, ebenso der erste Release Candidate, 0.3.0rc1. Mit dem neuen Standard hält Redis innerhalb einer Stunde nach dem Upgrade bis zu 12-mal so viele gecachte Responses. Stellen Sie sicher, dass Redis Platz dafür hat, oder übergeben Sie `key_ttl=300`, um den alten Standard beizubehalten.
 
 ### Lock und Nebenläufigkeit
 

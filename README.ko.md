@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:805a63b3ebde27c53e0b9b1f76f7e9d4b0bc737160bd299b5c67d802a5fa7fb3 -->
+<!-- source: README.md sha256:03e956fd027107a2d7ed1aa283bf0930d813405fd76f9feda3b615eddb831c15 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -39,8 +39,6 @@ pip install idemptx
 ```
 
 Python 3.10 이상이 필요하며, redis-py `>=4.5.5,<9`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
-
-pip은 요구 사항(requirement)에 사전 릴리스를 지정한 경우에만 0.3.0의 릴리스 후보와 같은 사전 릴리스를 설치합니다. 예: `pip install "idemptx>=0.3.0rc2"`. 이를 위해 `pip install --pre idemptx`를 사용하지 마십시오. `--pre`를 쓰면 pip이 redis-py의 베타 버전 같은 의존성 패키지의 사전 릴리스도 설치할 수 있게 됩니다.
 
 ---
 
@@ -156,7 +154,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 락이 더하는 메모리는 적습니다. 처리 중인 요청마다 작은 키 하나입니다. 추정치보다 넉넉한 여유를 Redis에 두고, Redis가 idemptx의 키를 축출하지 않게 하십시오. [Redis 호환성](#-redis-호환성)의 ‘메모리 한도와 축출’을 참고하십시오.
 
-> ⚠️ 0.3.0의 동작 변경: 0.2.x와 0.3.0rc1은 기본적으로 응답을 300초 동안 보관했습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
+> ⚠️ 0.3.0의 동작 변경: 0.2.x는 기본적으로 응답을 300초 동안 보관했으며, 첫 번째 릴리스 후보인 0.3.0rc1도 마찬가지였습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
 
 ### 락과 동시성
 
