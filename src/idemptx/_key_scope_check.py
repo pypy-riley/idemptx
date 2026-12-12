@@ -35,8 +35,10 @@ if sys.version_info >= (3, 14):
 
 # What FastAPI resolves for a dependency's parameters: Depends and Security (a subclass of Depends), and FieldInfo, the
 # class of Path, Query, Header, Cookie, Body, Form and File (through params.Param and params.Body) and of a bare
-# pydantic Field(). fastapi.params imports FieldInfo from pydantic, which idemptx does not depend on directly.
-FASTAPI_MARKERS: tuple[type, ...] = (params.Depends, params.FieldInfo)
+# pydantic Field(). fastapi.params uses pydantic's FieldInfo without exporting it, hence the ignore for type checkers,
+# and idemptx does not depend on pydantic directly: test_markers_idemptx_refuses_are_the_classes_fastapi_resolves checks
+# that fastapi.params still has it, and that it is still pydantic's.
+FASTAPI_MARKERS: tuple[type, ...] = (params.Depends, params.FieldInfo)  # type: ignore[attr-defined]
 
 # Wrappers, partials, functions and nested annotations followed at most, against cycles.
 _MAX_STEPS = 64

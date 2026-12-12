@@ -556,8 +556,9 @@ def _storage_key(method: str, path: str, idempotency_key: str, *, scope: str | N
 
 def _key_scope_problem(scope: object) -> str | None:
     """Returns what is wrong with a value returned by key_scope, as a fixed category, or None if it is a valid scope."""
-    # The actual type, not isinstance(): an object can claim to be a str through __class__ (Mock(spec=str), say).
-    if not issubclass(type(scope), str):
+    # The actual type as well: an object can claim to be a str through __class__ (Mock(spec=str), say), which fools
+    # isinstance(), the check that lets type checkers know that scope is a str below.
+    if not (isinstance(scope, str) and issubclass(type(scope), str)):
         return 'wrong type'
     # The methods of str itself, not those a subclass may override.
     if not str.strip(scope):
