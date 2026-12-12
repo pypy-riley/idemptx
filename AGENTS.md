@@ -90,7 +90,11 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   makes a backend call that does not give in to being cancelled. A task that nothing waits for any more stays
   referenced until it ends (`_keep_until_done`). Call backends through `_call_backend`: a sync call keeps its worker
   thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
-  that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs.
+  that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs. The tokens come from
+  `_BackendLimiter`, first come, first served, not from anyio's `CapacityLimiter`, which in anyio 3 can lose a token
+  handed to a call cancelled at that moment, or let another call take it. Run work that makes backend calls and that
+  the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
+  waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 ## Code style

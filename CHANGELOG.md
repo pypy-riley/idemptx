@@ -40,12 +40,18 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - The 5-second limit on settling the lock did not hold for a backend call that does not give in to being cancelled
   (e.g. a client that waits to clean up its connection first): the request waited for it without limit. The request
   now stops waiting when the limit is reached; a write already sent may still complete, and never overwrites another
-  request's response. The lock's heartbeat now also stops once the lock is settled: a refresh in progress that
-  swallows the cancellation may still go on waiting, but no other refresh follows once it ends.
+  request's response. The lock's heartbeat now also stops once the lock is settled: a refresh of a sync backend that
+  has not started in its worker thread by then never does, and one in progress that swallows the cancellation may
+  still go on waiting, but no other refresh follows once it ends.
 - When the server cancelled a request that was waiting for a call of a sync backend (e.g. `RedisBackend`), the call
   gave its worker thread back to the limit of 40 per event loop although it still ran, so a stalled backend could get
   more threads, and connections, than that. A call now keeps its thread until it returns, also one that its request
   stopped waiting for because a time limit above ran out, and a call that has not started by then never does.
+- With anyio 3, when a sync backend call waiting for a worker thread was cancelled just as a thread was handed to it,
+  the calls waiting behind it, lock refreshes included, could go on waiting although threads were free, and a call
+  could take a thread just handed to another, so that more than 40 ran at once. Sync backend calls now get their
+  threads first come, first served, with every supported anyio version, and one whose request is cancelled as it is
+  handed a thread passes the thread on instead of starting.
 
 ## [0.3.0] - 2026-12-12
 
