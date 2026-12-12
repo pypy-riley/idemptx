@@ -10,7 +10,8 @@
       breaking change): pull requests are squash-merged, so it becomes the commit title on `main`.
 - [ ] Tests cover the change, and `make test` passes. A change to the lock, the cache reads or writes, waiting for a
       result or a backend is tested under concurrency, with the sync and the async backends, and orders the race with
-      events or hooks rather than `sleep`.
+      events or hooks rather than `sleep`. A change to how a request handles a cancellation is tested with the
+      server's `Task.cancel()` and with an anyio cancel scope.
 - [ ] `make lint` and `make typecheck` pass. A change to a public signature updates `tests/typing/`.
 - [ ] A user-visible change (behavior, public API, options, dependencies, supported versions) has an entry under
       `## [Unreleased]` in `CHANGELOG.md`; a breaking change is also under "Breaking changes", with the steps users

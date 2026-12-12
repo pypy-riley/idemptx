@@ -119,6 +119,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | 記憶體配置器（allocator）／大小級別（size class） |
 | maintenance notifications (redis-py) | 維護通知（maintenance notifications） |
 | access token | 存取權杖（access token） |
+| cancel / cancellation | 取消 |
+| middleware | 中介軟體（middleware） |
+| cancel scope (anyio) | 取消範圍（cancel scope） |
+| time limit | 時限 |
+| serialize | 序列化 |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -197,6 +202,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | 内存分配器（allocator）／大小等级（size class） |
 | maintenance notifications (redis-py) | 维护通知（maintenance notifications） |
 | access token | 访问令牌（access token） |
+| cancel / cancellation | 取消 |
+| middleware | 中间件（middleware） |
+| cancel scope (anyio) | 取消作用域（cancel scope） |
+| time limit | 时限 |
+| serialize | 序列化 |
 
 ### Español (`README.es.md`)
 
@@ -276,6 +286,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | asignador de memoria / clase de tamaño (size class) |
 | maintenance notifications (redis-py) | notificaciones de mantenimiento (maintenance notifications) |
 | access token | token de acceso |
+| cancel / cancellation | cancelar / cancelación |
+| middleware | middleware |
+| cancel scope (anyio) | ámbito de cancelación (cancel scope) |
+| time limit | tiempo límite |
+| serialize | serializar |
 
 ### 日本語 (`README.ja.md`)
 
@@ -357,6 +372,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | メモリアロケーター / サイズクラス（size class） |
 | maintenance notifications (redis-py) | メンテナンス通知（maintenance notifications） |
 | access token | アクセストークン |
+| cancel / cancellation | キャンセル |
+| middleware | ミドルウェア |
+| cancel scope (anyio) | キャンセルスコープ（cancel scope） |
+| time limit | 制限時間 |
+| serialize | シリアライズ |
 
 ### 한국어 (`README.ko.md`)
 
@@ -438,6 +458,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | 메모리 할당자 / 크기 클래스(size class) |
 | maintenance notifications (redis-py) | 유지 보수 알림(maintenance notifications) |
 | access token | 액세스 토큰 |
+| cancel / cancellation | 취소 |
+| middleware | 미들웨어 |
+| cancel scope (anyio) | 취소 스코프(cancel scope) |
+| time limit | 제한 시간 |
+| serialize | 직렬화 |
 
 ### Deutsch (`README.de.md`)
 
@@ -520,3 +545,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | memory allocator / size class | Speicher-Allocator / Größenklasse (Size Class) |
 | maintenance notifications (redis-py) | Wartungsbenachrichtigungen (Maintenance Notifications) |
 | access token | Access-Token |
+| cancel / cancellation | abbrechen / Abbruch |
+| middleware | die Middleware |
+| cancel scope (anyio) | der Cancel-Scope |
+| time limit | die Frist |
+| serialize | serialisieren |

@@ -224,7 +224,18 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
 - If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error`
   applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
   released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
-  keeps the lock until the endpoint returns and stores its response, and only then lets the cancellation through.
+  keeps the lock until the endpoint returns, tries to store its response within a time limit (see *Storage
+  failures*), and only then lets the cancellation through. A retry replays that response only if it was stored; if
+  storing it cannot be confirmed, `on_cache_error` applies.
+- Besides the server, which cancels a request once (e.g. when it shuts down), an anyio cancel scope around the
+  request can cancel it: a request-timeout middleware built on one, or Starlette's `BaseHTTPMiddleware` when its
+  `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising `TimeoutError`).
+  anyio does not interrupt what runs in a worker thread, `run_in_threadpool` included, but once that work is done,
+  an `async def` endpoint is interrupted at its next `await` that checks for cancellation. Only an endpoint that
+  returns its value gets its response stored, as above. A timeout middleware that waits for the whole app to finish,
+  as one built on a cancel scope does, answers only once the request is done: for a `def` endpoint, once it has
+  returned and the request has stored its response or given up on it. When other middleware answers depends on how
+  it is built.
 - A client that disconnects does not cancel the request under uvicorn: the endpoint runs to the end and its response
   is stored, so the client's retry gets `409` while the endpoint runs and the replayed response afterwards.
 - The lock is a lease, not a guarantee that the endpoint's side effects happen exactly once: see
@@ -246,11 +257,22 @@ the outcome of such a call as unknown, not as failed:
   away with `'release_lock'`, which tries to release the lock instead, a retry with the same key runs the endpoint
   again. Holding or releasing only acts on a lock that this request still holds.
 - A response that is not cached anyway (its status is not in `cache_status_codes`, or it is a streaming or file
-  response) is never written to the backend, and the lock is released normally.
+  response) is never written to the backend, and the lock is released normally. The same goes for a return value that
+  cannot be serialized (e.g. it fails `response_model` validation), whose error propagates as the endpoint's would.
 - If refreshing the lock fails, the error is logged and the refresh is retried. If releasing the lock fails, the
   error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
-- Settling the lock when a request ends (releasing or holding it) is given at most 5 seconds; after that the request
-  goes on, and a lock that is still held expires after `lock_ttl`.
+- A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). If it was cancelled
+  while its endpoint ran, it first waits at most 5 seconds for serializing and storing the endpoint's response, so at
+  most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the
+  request stops waiting, even if the backend does not give in to being cancelled, and goes on as if storing or settling
+  had failed; a lock that is still held expires after `lock_ttl`. These limits hold while the event loop can run other
+  work. Code that blocks the event loop, such as a response class whose `render` runs for a long time, delays them: the
+  request cannot stop waiting before that code returns, so the response may still be stored once the time is up, and
+  the lock is settled that much later. Giving up does not take back a write already sent: it may still complete later,
+  but never overwrites a response that another request stored. A call of a sync backend such as `RedisBackend` that
+  has not started by then never does, and one that has keeps its worker thread until it returns: it still counts
+  toward the 40 threads per event loop, so while that many are stuck, other backend calls, lock refreshes included,
+  wait for a thread.
 
 ### Logging
 
@@ -518,7 +540,8 @@ transaction, or with fencing tokens checked by that system.
   [Redis Compatibility](#-redis-compatibility)).
 - **A lost reply leaves the outcome unknown.** A cache write or a release that raises, or that reports it changed
   nothing, does not prove that nothing was changed: the response may be stored, or the lock released, by the command
-  whose reply was lost. Releasing or holding the lock when a request ends is best effort and takes at most 5 seconds.
+  whose reply was lost. Releasing or holding the lock when a request ends is best effort, and the request waits for
+  it at most 5 seconds.
 - **`key_ttl` counts from the last successful write.** If a Redis client retries a cache write whose reply was lost,
   and the retry reaches Redis after the response that the first attempt stored has expired, it stores the response
   again for a full `key_ttl`, unless another request holds the key or has stored a response by then. That only takes

@@ -78,6 +78,23 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   in-memory, fakeredis sync and fakeredis async backends (plus real Redis when `IDEMPTX_TEST_REDIS_URL` is set).
 - `test_request_in_progress_returns_409_with_retry_after` in `tests/test_exception_handlers.py` shows how to hold the
   first request inside the handler with `asyncio.Event`.
+- Test cancellation both ways a request gets cancelled: by the server's `Task.cancel()`, delivered once, and by an
+  anyio cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which
+  cancels again at every await until the request leaves the scope. `CANCEL_SOURCES` in `tests/test_locking.py`
+  provides both. Code that keeps going after catching a cancellation must wait inside `anyio.CancelScope(shield=True)`
+  and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does not let its scope catch. After
+  the shield, it takes the cancellation that an anyio scope has pending (`_take_pending_cancellation` in
+  `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it, and the request may never reach
+  one. A wait with a time limit waits for a task of its own with `asyncio.wait(..., timeout=...)`, not
+  `asyncio.wait_for`, which waits for the cancelled work to finish: `ignoring_cancellation` in `tests/test_locking.py`
+  makes a backend call that does not give in to being cancelled. A task that nothing waits for any more stays
+  referenced until it ends (`_keep_until_done`). Call backends through `_call_backend`: a sync call keeps its worker
+  thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
+  that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs. The tokens come from
+  `_BackendLimiter`, first come, first served, not from anyio's `CapacityLimiter`, which in anyio 3 can lose a token
+  handed to a call cancelled at that moment, or let another call take it. Run work that makes backend calls and that
+  the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
+  waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 ## Code style
