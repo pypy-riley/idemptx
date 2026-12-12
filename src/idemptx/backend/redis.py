@@ -9,7 +9,7 @@ import redis.asyncio as aioredis
 
 from .base import AsyncStorageBackend, StorageBackend
 
-logger = logging.getLogger(__name__)
+logger: logging.Logger = logging.getLogger(__name__)
 
 # Compare-and-delete / compare-and-expire: only act on the lock while it still holds the caller's token.
 _RELEASE_LOCK_SCRIPT = """
@@ -78,11 +78,11 @@ class BaseRedisBackend:
         return f'{self.prefix}lock:{{{key}}}'
 
     @staticmethod
-    def _encode(value: dict) -> str:
+    def _encode(value: dict[str, Any]) -> str:
         return json.dumps(value)
 
     @staticmethod
-    def _decode(value: bytes | str | None) -> dict | None:
+    def _decode(value: bytes | str | None) -> dict[str, Any] | None:
         if not value:
             return None
         return json.loads(value)
@@ -119,10 +119,10 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
         self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
-    def get(self, key: str) -> dict | None:
+    def get(self, key: str) -> dict[str, Any] | None:
         return self._decode(self.redis.get(self._key(key)))
 
-    def set(self, key: str, value: dict, ttl: float) -> None:
+    def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
         self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
 
     def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
@@ -158,7 +158,7 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
 
         return self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
 
-    def commit_result(self, key: str, value: dict, ttl: float, token: str) -> bool:
+    def commit_result(self, key: str, value: dict[str, Any], ttl: float, token: str) -> bool:
         lock_key, cache_key = self._lock_key(key), self._key(key)
         payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
 
@@ -216,10 +216,10 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
         self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
-    async def get(self, key: str) -> dict | None:
+    async def get(self, key: str) -> dict[str, Any] | None:
         return self._decode(await self.redis.get(self._key(key)))
 
-    async def set(self, key: str, value: dict, ttl: float) -> None:
+    async def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
         await self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
 
     async def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
@@ -255,7 +255,7 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
 
         return await self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
 
-    async def commit_result(self, key: str, value: dict, ttl: float, token: str) -> bool:
+    async def commit_result(self, key: str, value: dict[str, Any], ttl: float, token: str) -> bool:
         lock_key, cache_key = self._lock_key(key), self._key(key)
         payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
 

@@ -1,6 +1,6 @@
 import threading
 import time
-from typing import Annotated
+from typing import Annotated, Any
 
 from .base import StorageBackend
 
@@ -20,7 +20,7 @@ class InMemoryBackend(StorageBackend):
     def __init__(self, sweep_interval: Annotated[float, 'Seconds between sweeps of expired entries'] = 60.0):
         if not sweep_interval > 0:
             raise ValueError('sweep_interval must be > 0')
-        self._store: dict[str, tuple[float, dict]] = {}
+        self._store: dict[str, tuple[float, dict[str, Any]]] = {}
         self._locks: dict[str, tuple[float, str]] = {}
         self._lock = threading.Lock()
         self._sweep_interval = sweep_interval
@@ -46,7 +46,7 @@ class InMemoryBackend(StorageBackend):
             return None
         return entry
 
-    def _live_entry(self, key: str, now: float) -> tuple[float, dict] | None:
+    def _live_entry(self, key: str, now: float) -> tuple[float, dict[str, Any]] | None:
         """Return the unexpired cache entry for key, dropping it if expired. Caller must hold self._lock."""
         entry = self._store.get(key)
         if entry is not None and entry[0] <= now:
@@ -54,12 +54,12 @@ class InMemoryBackend(StorageBackend):
             return None
         return entry
 
-    def get(self, key: Annotated[str, 'Cache key']) -> dict | None:
+    def get(self, key: Annotated[str, 'Cache key']) -> dict[str, Any] | None:
         with self._lock:
             entry = self._live_entry(key, self._tick())
             return None if entry is None else entry[1]
 
-    def set(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float) -> None:
+    def set(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float) -> None:
         with self._lock:
             now = self._tick()
             self._store[key] = (now + ttl, value)
@@ -91,7 +91,7 @@ class InMemoryBackend(StorageBackend):
             self._locks[key] = (now + ttl, token)
             return True
 
-    def commit_result(self, key: Annotated[str, 'Cache key'], value: dict, ttl: float, token: str) -> bool:
+    def commit_result(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float, token: str) -> bool:
         with self._lock:
             now = self._tick()
             lock = self._live_lock(key, now)

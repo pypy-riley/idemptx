@@ -30,7 +30,7 @@ from .responses import (
     render_response,
 )
 
-logger = logging.getLogger(__name__)
+logger: logging.Logger = logging.getLogger(__name__)
 
 F = TypeVar('F', bound=Callable)
 

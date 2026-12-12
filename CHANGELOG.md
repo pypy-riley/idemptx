@@ -18,6 +18,16 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   top of `README.md`. `README.md` stays the authoritative version, and CI fails when a translation was not updated
   for the current `README.md`.
 
+### Changed
+
+- More precise type annotations. Nothing changes at runtime, but a type checker may report errors in your code that
+  it did not report with 0.3.0rc1:
+  - The backend interface (`StorageBackend`, `AsyncStorageBackend`) and the bundled backends take and return the
+    cached record as `dict[str, Any]` instead of a bare `dict`.
+  - `IdempotencyException.detail` (`str`), `RequestInProgressException.retry_after` (`int`) and the modules'
+    `logger` are annotated, so that `pyright --verifytypes idemptx` finds the public API fully typed (100%, from
+    59.6%).
+
 ## [0.3.0rc1] - 2026-12-12
 
 First release candidate of 0.3.0. It changes how responses are cached and how the lock works, and it does not read

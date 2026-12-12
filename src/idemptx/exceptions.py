@@ -14,6 +14,7 @@ class IdempotencyException(Exception):
 
     status_code: int = 500
     default_detail: str = 'Idempotency error.'
+    detail: str
 
     def __init__(self, detail: str | None = None) -> None:
         self.detail = self.default_detail if detail is None else detail
@@ -62,6 +63,7 @@ class RequestInProgressException(IdempotencyConflictException):
     status_code = 409
     default_detail = 'Request is being processed. Try again later.'
     default_retry_after: int = 1
+    retry_after: int
 
     def __init__(self, detail: str | None = None, *, retry_after: int | None = None) -> None:
         super().__init__(detail)
