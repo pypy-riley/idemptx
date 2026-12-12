@@ -9,7 +9,7 @@ import base64
 import inspect
 import logging
 from collections.abc import Container
-from typing import Any
+from typing import Annotated, Any, get_args, get_origin
 
 from fastapi import Request, Response
 from fastapi.datastructures import DefaultPlaceholder
@@ -33,6 +33,51 @@ _SERIALIZE_RESPONSE_PARAMS = frozenset(inspect.signature(serialize_response).par
 # FastAPI versions whose serialize_response() accepts `dump_json` serialize a response_model straight to JSON bytes
 # with Pydantic (honoring e.g. `ser_json_inf_nan`) when the route keeps the default response_class.
 _SUPPORTS_DUMP_JSON = 'dump_json' in _SERIALIZE_RESPONSE_PARAMS
+
+
+# Keyword-only parameter added to the endpoint's signature, as FastAPI sees it, when the endpoint does not declare a
+# `Response` parameter itself: FastAPI then injects its temporary response, the one its dependencies share, so that
+# the status code and headers they set can be applied to the response the decorator renders and caches.
+SUB_RESPONSE_PARAMETER = '_idemptx_response'
+
+
+def _is_response_annotation(annotation: Any, globalns: dict[str, Any]) -> bool:
+    if isinstance(annotation, str):
+        try:
+            # Resolve a postponed (PEP 563) annotation the way typing.get_type_hints does.
+            annotation = eval(annotation, globalns)
+        except Exception:
+            return False
+    if get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    return inspect.isclass(annotation) and issubclass(annotation, Response)
+
+
+def expose_sub_response(wrapper: Any, func: Any) -> None:
+    """
+    Make FastAPI pass its temporary `Response` to `wrapper`, unless `func` already declares a `Response` parameter.
+    """
+    signature = inspect.signature(func)
+    globalns = getattr(inspect.unwrap(func), '__globals__', {})
+    if any(_is_response_annotation(param.annotation, globalns) for param in signature.parameters.values()):
+        return
+    parameters = list(signature.parameters.values())
+    position = len(parameters)
+    if parameters and parameters[-1].kind is inspect.Parameter.VAR_KEYWORD:
+        position -= 1
+    hidden = inspect.Parameter(SUB_RESPONSE_PARAMETER, inspect.Parameter.KEYWORD_ONLY, annotation=Response)
+    parameters.insert(position, hidden)
+    wrapper.__signature__ = signature.replace(parameters=parameters)
+
+
+def pop_sub_response(kwargs: dict[str, Any]) -> Response | None:
+    """
+    FastAPI's temporary `Response` among the endpoint's arguments; the hidden parameter is removed from `kwargs`.
+    """
+    sub_response = kwargs.pop(SUB_RESPONSE_PARAMETER, None)
+    if sub_response is None:
+        sub_response = next((value for value in kwargs.values() if isinstance(value, Response)), None)
+    return sub_response
 
 
 def _matching_route(request: Request, endpoint: Any) -> APIRoute | None:
@@ -71,16 +116,16 @@ async def _serialize_for_route(route: APIRoute, field: Any, result: Any, *, dump
     )
 
 
-async def render_response(result: Any, *, request: Request, endpoint: Any, endpoint_kwargs: dict[str, Any]) -> Response:
+async def render_response(result: Any, *, request: Request, endpoint: Any, sub_response: Response | None) -> Response:
     """
     Turn an endpoint's return value into the `Response` FastAPI would have sent for it.
 
     A `Response` is returned unchanged. Any other value (dict, list, Pydantic model, ...) is serialized the way
     FastAPI's request handler does it: with the matched route's response_model (and its include/exclude/by_alias
-    options), response_class and status_code, plus the status code and headers set on an injected `Response`
-    parameter. Like FastAPI, a response_model on a route with the default response_class is dumped to JSON bytes by
-    Pydantic when the installed FastAPI does so. Without a matching route the value is rendered with
-    `jsonable_encoder` into a `JSONResponse`.
+    options), response_class and status_code, plus the status code and headers set on FastAPI's temporary `Response`
+    (`sub_response`, shared by the endpoint and its dependencies). Like FastAPI, a response_model on a route with the
+    default response_class is dumped to JSON bytes by Pydantic when the installed FastAPI does so. Without a matching
+    route the value is rendered with `jsonable_encoder` into a `JSONResponse`.
     """
     if isinstance(result, Response):
         return result
@@ -100,7 +145,6 @@ async def render_response(result: Any, *, request: Request, endpoint: Any, endpo
         content = await _serialize_for_route(route, field, result, dump_json=dump_json)
         status_code = route.status_code
 
-    sub_response = next((value for value in endpoint_kwargs.values() if isinstance(value, Response)), None)
     if sub_response is not None and sub_response.status_code:
         status_code = sub_response.status_code
 

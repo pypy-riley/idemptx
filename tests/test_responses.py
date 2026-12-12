@@ -6,6 +6,7 @@ import math
 import threading
 from collections import Counter
 from functools import wraps
+from typing import Annotated
 
 import pytest
 import pytest_asyncio
@@ -14,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Str
 from httpx import ASGITransport, AsyncClient
 from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, IdempotencyException
-from idemptx.responses import load_response
+from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
 from pydantic import BaseModel, ConfigDict
 
 pytestmark = pytest.mark.asyncio
@@ -181,6 +182,52 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
         calls['dependency-header'] += 1
         background_tasks.add_task(calls.update, ['background'])
         return {'calls': calls['dependency-header']}
+
+    def unavailable(response: Response):
+        response.status_code = 503
+        response.headers['Retry-After'] = '10'
+        response.set_cookie('session', 'renewed')
+
+    def created(response: Response):
+        response.status_code = 201
+        response.headers['X-From-Dependency'] = 'yes'
+        response.set_cookie('session', 'renewed')
+        response.set_cookie('tracking', 't1')
+
+    def add_dependency_routes(name, dependency):
+        """Endpoints without a Response parameter whose dependency changes the response, with a native twin."""
+
+        @app.post(f'/native/{name}', dependencies=[Depends(dependency)])
+        async def native(request: Request):
+            return {'ok': True}
+
+        @app.post(f'/{name}', dependencies=[Depends(dependency)])
+        @idempotent(storage_backend=backend)
+        async def decorated(request: Request):
+            calls[name] += 1
+            return {'ok': True}
+
+        @app.post(f'/{name}-sync', dependencies=[Depends(dependency)])
+        @idempotent(storage_backend=backend)
+        def decorated_sync(request: Request):
+            calls[f'{name}-sync'] += 1
+            return {'ok': True}
+
+        @app.post(f'/{name}-optional', dependencies=[Depends(dependency)])
+        @idempotent(storage_backend=backend, required=False)
+        async def decorated_optional(request: Request):
+            calls[f'{name}-optional'] += 1
+            return {'ok': True}
+
+    add_dependency_routes('dependency-unavailable', unavailable)
+    add_dependency_routes('dependency-created', created)
+
+    @app.post('/quoted', dependencies=[Depends(created)])
+    @idempotent(storage_backend=backend)
+    async def quoted(request: 'Request', response: 'Response'):
+        calls['quoted'] += 1
+        response.headers['X-Quoted'] = 'yes'
+        return {'calls': calls['quoted']}
 
     @app.post('/sync-dict')
     @idempotent(storage_backend=backend)
@@ -490,6 +537,82 @@ async def test_dependency_headers_and_background_tasks(client, calls):
     assert second.headers['X-From-Dependency'] == 'yes'
     assert calls['dependency-header'] == 1
     assert calls['background'] == 1
+
+
+@pytest.mark.parametrize('variant', ['', '-sync'])
+async def test_response_changes_made_by_dependencies_are_applied_like_fastapi(client, calls, variant):
+    native = await client.post('/native/dependency-created')
+    client.cookies.clear()
+    first, second = await post_twice(client, f'/dependency-created{variant}')
+
+    assert native.status_code == 201
+    assert native.headers['X-From-Dependency'] == 'yes'
+    assert len(native.headers.get_list('set-cookie')) == 2
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
+    assert without_idempotency_headers(second) == without_idempotency_headers(native)
+    assert calls[f'dependency-created{variant}'] == 1
+
+
+@pytest.mark.parametrize('variant', ['', '-sync'])
+async def test_server_error_status_set_by_a_dependency_is_not_cached(client, calls, variant):
+    native = await client.post('/native/dependency-unavailable')
+    client.cookies.clear()
+    first, second = await post_twice(client, f'/dependency-unavailable{variant}')
+
+    assert native.status_code == 503
+    assert native.headers['Retry-After'] == '10'
+    for response in (first, second):
+        assert_same_as_native(response, native)
+        assert response.headers['X-Idempotency-Status'] == 'new'
+    assert calls[f'dependency-unavailable{variant}'] == 2
+
+
+async def test_dependency_changes_without_idempotency_key(client, calls):
+    native = await client.post('/native/dependency-created')
+    client.cookies.clear()
+    response = await client.post('/dependency-created-optional')
+
+    assert_same_as_native(response, native)
+    assert calls['dependency-created-optional'] == 1
+
+
+async def test_endpoint_with_a_postponed_response_annotation_keeps_its_parameter(client, calls):
+    first, second = await post_twice(client, '/quoted')
+
+    assert first.status_code == 201
+    assert first.headers['X-Quoted'] == 'yes'
+    assert first.headers['X-From-Dependency'] == 'yes'
+    assert_replayed(first, second)
+    assert calls['quoted'] == 1
+
+
+async def test_hidden_response_parameter_is_added_only_when_needed():
+    def annotated_response(request: Request, response: Annotated[Response, 'temporary']): ...
+
+    def var_keyword(request: Request, **extra): ...
+
+    def unresolvable(request: Request, other: 'DoesNotExist'): ...  # noqa: F821
+
+    def wrapper(*args, **kwargs): ...
+
+    expose_sub_response(wrapper, annotated_response)
+    assert not hasattr(wrapper, '__signature__')
+
+    expose_sub_response(wrapper, var_keyword)
+    assert list(inspect.signature(wrapper).parameters) == ['request', SUB_RESPONSE_PARAMETER, 'extra']
+
+    expose_sub_response(wrapper, unresolvable)
+    hidden = inspect.signature(wrapper).parameters[SUB_RESPONSE_PARAMETER]
+    assert hidden.kind is inspect.Parameter.KEYWORD_ONLY
+    assert hidden.annotation is Response
+
+
+async def test_hidden_response_parameter_is_not_documented(responses_app):
+    operation = responses_app.openapi()['paths']['/dependency-created']['post']
+
+    assert 'parameters' not in operation
+    assert 'requestBody' not in operation
 
 
 @pytest.mark.parametrize('url', ['/sync-dict', '/sync-json'])

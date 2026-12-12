@@ -13,7 +13,14 @@ from starlette.concurrency import run_in_threadpool
 
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
-from .responses import DEFAULT_CACHE_STATUS_CODES, ResponseCapture, load_response, render_response
+from .responses import (
+    DEFAULT_CACHE_STATUS_CODES,
+    ResponseCapture,
+    expose_sub_response,
+    load_response,
+    pop_sub_response,
+    render_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +167,7 @@ def idempotent(  # noqa: C901
 
         @wraps(func)
         async def wrapper(*args, **kwargs):
+            sub_response = pop_sub_response(kwargs)
             request = _find_request(args, kwargs)
             if request is None:
                 raise ValueError(
@@ -203,7 +211,7 @@ def idempotent(  # noqa: C901
 
             try:
                 result = await _call_endpoint(func, is_async, args, kwargs)
-                response = await render_response(result, request=request, endpoint=wrapper, endpoint_kwargs=kwargs)
+                response = await render_response(result, request=request, endpoint=wrapper, sub_response=sub_response)
                 response.headers['Idempotency-Key'] = idempotency_key
                 if req_signature is not None:
                     response.headers['X-Idempotency-Signature'] = req_signature
@@ -217,6 +225,7 @@ def idempotent(  # noqa: C901
             finally:
                 await _maybe_await(storage_backend.release_lock(cache_key))
 
+        expose_sub_response(wrapper, func)
         return wrapper
 
     return decorator
