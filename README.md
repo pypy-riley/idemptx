@@ -344,8 +344,11 @@ transaction, or with fencing tokens checked by that system.
   nothing, does not prove that nothing was changed: the response may be stored, or the lock released, by the command
   whose reply was lost. Releasing or holding the lock when a request ends is best effort and takes at most 5 seconds.
 - **`key_ttl` counts from the last successful write.** If a Redis client retries a cache write whose reply was lost,
-  and the entry that the first attempt stored has expired by then (possible only with a very short `key_ttl`), the
-  retry can store the response again, for a full `key_ttl`.
+  and the retry reaches Redis after the response that the first attempt stored has expired, it stores the response
+  again for a full `key_ttl`, unless another request holds the key or has stored a response by then. That only takes
+  a retry delayed by longer than what was left of `key_ttl`, by the client's retries and backoff or a stalled
+  process, so it can happen with any `key_ttl`, the default 300 s included: idemptx does not limit how long a cache
+  write takes.
 - **Custom backends** must follow the lock contract in `src/idemptx/backend/base.py`: compare the owner token
   atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
   it. Otherwise a request whose `acquire_lock` command was retried after its reply was lost gets `409` for its own
