@@ -25,7 +25,7 @@ python = "^3.10"
 fastapi = ">=0.110.1"
 # Imported directly for the backend threadpool; the range Starlette itself requires.
 anyio = ">=3.4.0,<5"
-redis = ">=4.2,<6.0"
+redis = ">=4.5.5,<9"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.3.4"
