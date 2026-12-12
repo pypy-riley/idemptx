@@ -3,10 +3,10 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Container, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Callable, TypeVar
+from typing import Annotated, Any, TypeVar
 
 from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
