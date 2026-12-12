@@ -18,3 +18,5 @@
 - [ ] The documentation matches the change (README.md, CONTRIBUTING.md, docstrings). If `README.md` changed, every
       `README.<language>.md` translates the change and names the new hash in its first line, and
       `make check-translations` passes.
+- [ ] A change to behavior, defaults, response headers or the public API passes `make example`, and updates the
+      payments example (its code, its README, the expectations in `client.py`) where they no longer hold.
