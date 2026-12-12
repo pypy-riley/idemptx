@@ -1257,6 +1257,44 @@ async def test_cancel_while_acquire_reply_is_in_flight_gives_lock_back():
     assert handler.calls == 1
 
 
+@pytest.mark.asyncio
+async def test_failed_acquire_gives_back_the_lock_it_may_have_taken(backend):
+    hooked = HookedBackend(backend)
+
+    async def lose_first_reply(info):
+        if info.index == 1:  # the backend took the lock, but the connection broke before the reply arrived
+            raise redis.ConnectionError('connection lost')
+
+    hooked.after['acquire_lock'] = lose_first_reply
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        with pytest.raises(redis.ConnectionError):
+            await send(client, 'acquire-error')
+        retry = await send(client, 'acquire-error')
+
+    assert hooked.counts['release_lock'] >= 1
+    assert status(retry) == 'new'  # the key is not blocked until lock_ttl by a lock nobody works under
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_acquire_raises_its_own_error_when_giving_back_the_lock_fails_too(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+    hooked = HookedBackend(InMemoryBackend())
+    hooked.before['acquire_lock'] = _storage_down
+    hooked.before['release_lock'] = _release_fails
+    handler = Handler()
+
+    async with client_for(build_app(hooked, handler)) as client:
+        with pytest.raises(RuntimeError, match='storage down'):
+            await send(client, 'storage-down')
+
+    assert hooked.counts['release_lock'] == 1
+    assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
+    assert handler.calls == 0
+
+
 # --------------------------------------------------------------------------- uncached responses vs failed cache writes
 
 # Responses the decorator does not cache at all (ResponseCapture returns no record): nothing is stored, so the lock is

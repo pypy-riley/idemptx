@@ -149,6 +149,8 @@ The example lists every option in the order of `idempotent()`'s parameters.
 This is what happens when the storage backend raises (e.g. Redis is unreachable):
 
 - If reading the cache or taking the lock fails, the exception propagates (a `500`) and the endpoint does not run.
+  When taking the lock fails, the request also releases it, in case the backend took it before the error (for
+  example when the connection broke before the reply arrived).
 - If storing the response fails, the error is logged with its traceback and the client still gets the response with
   `X-Idempotency-Status: new`, but nothing is cached. With `on_cache_error='hold_lock'` (the default), the lock is
   kept until `lock_ttl` expires, so retries in that window get `RequestInProgressException` (409); after that, or

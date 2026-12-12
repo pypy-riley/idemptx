@@ -330,9 +330,11 @@ async def _replay_or_acquire_lock(
         sent_at = clock()
         try:
             acquired = await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lock_ttl, token=lock_token)
-        except asyncio.CancelledError:
-            # The lock may have been granted just before the cancellation: give it back instead of blocking the
-            # key until lock_ttl. Releasing with our own token is harmless if it was not granted.
+        except (Exception, asyncio.CancelledError):
+            # The lock may have been granted although we never heard back: the request was cancelled, or the call
+            # failed after the backend took the lock (e.g. the connection broke before the reply arrived). Give it
+            # back instead of blocking the key until lock_ttl; releasing with our own token is harmless if it was
+            # not granted, and a failed release is only logged, so the original error propagates.
             await _run_cleanup(_release_lock(storage_backend, cache_key, lock_token))
             raise
         if acquired:
