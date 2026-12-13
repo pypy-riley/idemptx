@@ -8,7 +8,7 @@ vulnerability in a public issue: see [SECURITY.md](SECURITY.md).
 ```bash
 make install    # poetry install (runtime + dev dependencies)
 make test       # pytest
-make test-cov   # pytest with a coverage report of missing lines
+make test-cov   # pytest with a coverage report of missing lines, also written to coverage.xml
 make lint       # ruff check
 make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
 make format     # ruff format
@@ -97,10 +97,10 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   FastAPI version (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
   version and with redis-py `latest`, and redis-py 4.5.5 and `latest` each run with each FastAPI version, each Redis
   server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
-  test and runs `make test-cov` against its Redis server. It also checks that `lupa` is not installed: without it
-  fakeredis rejects Lua scripts, so the fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs
-  the scripts. The job with the newest Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own
-  Python version.
+  test and runs `make test-cov` against its Redis server, then uploads the coverage to Codecov (see
+  [Coverage](#coverage)). It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
+  fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs the scripts. The job with the newest
+  Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own Python version.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
@@ -127,6 +127,40 @@ The Python badge at the top of `README.md` lists the Python versions of the test
 metadata describes the newest stable release, not `main`. When the test jobs' Python versions change, change the
 badge in the same pull request, in `README.md` and, unchanged, in every translation (see
 [README translations](#readme-translations)).
+
+### Coverage
+
+Once its tests pass, each test job uploads the `coverage.xml` that `make test-cov` writes to
+[Codecov](https://app.codecov.io/gh/pypy-riley/idemptx), with `codecov/codecov-action`. Codecov merges the reports of
+all the test jobs of a commit into one; each upload carries the name of its job, which Codecov lists under the commit.
+The Coverage badge at the top of `README.md` shows Codecov's coverage of `main` and, unlike the Python badge, needs no
+update.
+
+The upload authenticates with a GitHub OIDC token (`use_oidc: true`), not a Codecov upload token: the repository
+stores no secret for it. Only the test job asks for the `id-token: write` permission this needs. `release.yml`, which
+runs `ci.yml` before publishing, grants that permission to it as well, because a called workflow cannot have a
+permission its caller does not grant. GitHub gives pull requests from forks no OIDC token: for those, the action
+uploads without a token, which Codecov accepts from forks of a public repository.
+
+Coverage only informs, so the upload never fails CI. `fail_ci_if_error: false` keeps a failed upload, or a Codecov
+outage, from failing the job, and `continue-on-error: true` on the step does the same for the rest of the action, such
+as fetching the OIDC token. `timeout-minutes: 5` on the step stops an upload that hangs, for instance while the action
+downloads the Codecov CLI over a connection that stalls: without it, the step would run until the job's own limit of
+360 minutes cancelled the whole job, which `continue-on-error` cannot prevent. A step that times out counts as failed,
+and `continue-on-error` then lets the job go on. The test jobs, which the ruleset on `main` requires (see [CI](#ci))
+and a release waits for, still run all their existing checks, including the type checks in the newest-version job; a
+failed coverage upload does not change their result. The upload is a step of the test jobs, not a job: it adds no
+check, and the 17 required checks stay those listed in [CI](#ci).
+
+`codecov.yml`, at the root of the repository, sets what Codecov reports. It posts no comment on pull requests
+(`comment: false`), and its two statuses are informational: `codecov/project`, the coverage of the whole project, and
+`codecov/patch`, the coverage of the lines a pull request changes, show the coverage and how it changed but never fail.
+They come from Codecov, not from GitHub Actions, and are not among the checks the ruleset requires; keep them out of
+it, or a pull request whose upload failed would wait for them. Check a change to `codecov.yml` before committing it:
+
+```bash
+curl --data-binary @codecov.yml https://codecov.io/validate
+```
 
 ### redis-py canary
 

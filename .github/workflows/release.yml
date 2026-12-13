@@ -13,8 +13,12 @@ jobs:
   ci:
     name: CI
     uses: ./.github/workflows/ci.yml
+    # The test jobs of ci.yml upload coverage to Codecov with a GitHub OIDC token, and a called workflow cannot have a
+    # permission its caller does not grant. Only those jobs ask for id-token: write, and their tokens cannot publish to
+    # PyPI: its Trusted Publisher accepts only a job of release.yml in the pypi environment, the publish job below.
     permissions:
       contents: read
+      id-token: write
 
   build:
     name: Build distributions
