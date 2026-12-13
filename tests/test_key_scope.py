@@ -1926,6 +1926,59 @@ class SignatureClaimingOthers(inspect.Signature):
         return types.MappingProxyType({})
 
 
+class CallableSignature(inspect.Signature):
+    """A subclass of Signature that can be called, as a claim would be to give the Signature it stands for."""
+
+    def __call__(self) -> inspect.Signature:
+        READS['__call__'] += 1
+        return inspect.Signature([request_parameter(), option_parameter()])
+
+
+class ClaimsThroughAMethod(TakesTheRequest):
+    """Its class defines __signature__ as a method: obj.__signature__ is a bound method, which inspect may call."""
+
+    def __signature__(self) -> inspect.Signature:
+        return scope_returning_a_signature()
+
+
+class ClaimsThroughAStaticmethod(TakesTheRequest):
+    __signature__ = staticmethod(scope_returning_a_signature)
+
+
+class ClaimsThroughAClassmethod(TakesTheRequest):
+    @classmethod
+    def __signature__(cls) -> inspect.Signature:
+        return scope_returning_a_signature()
+
+
+class ClaimsThroughAMethodOfStr(TakesTheRequest):
+    __signature__ = str.upper
+
+
+class ClaimsACallableSignature(TakesTheRequest):
+    __signature__ = CallableSignature([request_parameter()])
+
+
+class ClaimsTheRequest(TakesTheRequest):
+    __signature__ = inspect.Signature([request_parameter()])
+
+
+class ClaimsASignatureOfItsOwn(TakesTheRequest):
+    __signature__ = SignatureOfItsOwn([request_parameter()])
+
+
+def claiming_through_a_staticmethod_of(signature: inspect.Signature) -> TakesTheRequest:
+    """An object whose class holds signature in a staticmethod: obj.__signature__ gives signature itself."""
+    cls = type('ClaimsThroughAStaticSignature', (TakesTheRequest,), {'__signature__': staticmethod(signature)})
+    return cls()
+
+
+def with_own_claim(obj: TakesTheRequest, claim: object) -> TakesTheRequest:
+    """obj with a __signature__ of its own, which hides what its class defines there, as it does for Python."""
+    obj.__signature__ = claim  # type: ignore[attr-defined]
+    return obj
+
+
 class WithoutSignature:
     """A callable object whose __signature__ cannot be read: idemptx reads that of its __call__, which runs."""
 
@@ -2283,6 +2336,17 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(
             scope_claiming(SignatureOfItsOwn([request_parameter()])), id='function-claiming-a-signature-subclass'
         ),
+        pytest.param(ClaimsTheRequest(), id='class-claiming-the-request'),
+        pytest.param(ClaimsASignatureOfItsOwn(), id='class-claiming-a-signature-subclass'),
+        pytest.param(
+            claiming_through_a_staticmethod_of(inspect.Signature([request_parameter()])),
+            id='class-claiming-the-request-through-a-staticmethod',
+        ),
+        pytest.param(
+            with_own_claim(ClaimsThroughAMethod(), inspect.Signature([request_parameter()])),
+            id='own-claim-of-the-request-hiding-a-method-of-its-class',
+        ),
+        pytest.param(with_own_claim(ClaimsThroughAMethod(), None), id='own-claim-of-none-hiding-a-method-of-its-class'),
         pytest.param(WrappedCannotBeRead(), id='callable-object-whose-wrapped-cannot-be-read'),
         pytest.param(SlotsLeftEmpty(), id='callable-object-with-slots-left-empty'),
         pytest.param(BorrowsASlot(), id='callable-object-borrowing-a-slot'),
@@ -2720,6 +2784,43 @@ class CallObserved:
             lambda: scope_claiming(SignatureClaimingOthers([request_parameter()])),
             key_scope_check._ONE_PARAMETER,
             id='claiming-a-signature-subclass-that-defines-its-parameters',
+        ),
+        pytest.param(
+            lambda: scope_claiming(CallableSignature([request_parameter()])),
+            key_scope_check._CALLABLE_CLAIM,
+            id='claiming-a-signature-that-can-be-called',
+        ),
+        pytest.param(ClaimsThroughAMethod, key_scope_check._CALLABLE_CLAIM, id='class-claiming-through-a-method'),
+        pytest.param(
+            ClaimsThroughAStaticmethod, key_scope_check._CALLABLE_CLAIM, id='class-claiming-through-a-staticmethod'
+        ),
+        pytest.param(
+            ClaimsThroughAClassmethod, key_scope_check._CALLABLE_CLAIM, id='class-claiming-through-a-classmethod'
+        ),
+        pytest.param(
+            ClaimsThroughAMethodOfStr, key_scope_check._CALLABLE_CLAIM, id='class-claiming-through-a-method-of-str'
+        ),
+        pytest.param(
+            ClaimsACallableSignature,
+            key_scope_check._CALLABLE_CLAIM,
+            id='class-claiming-a-signature-that-can-be-called',
+        ),
+        pytest.param(
+            lambda: claiming_through_a_staticmethod_of(inspect.Signature([request_parameter(), option_parameter()])),
+            key_scope_check._ONE_PARAMETER,
+            id='class-claiming-another-parameter-through-a-staticmethod',
+        ),
+        pytest.param(
+            lambda: with_own_claim(
+                ClaimsThroughAMethod(), inspect.Signature([request_parameter(), option_parameter()])
+            ),
+            key_scope_check._ONE_PARAMETER,
+            id='own-claim-of-another-parameter-hiding-a-method-of-its-class',
+        ),
+        pytest.param(
+            lambda: with_own_claim(ClaimsTheRequest(), scope_returning_a_signature),
+            key_scope_check._CALLABLE_CLAIM,
+            id='own-claim-that-can-be-called-hiding-a-signature-of-its-class',
         ),
         pytest.param(
             claiming_a_parameter_that_is_not_one,

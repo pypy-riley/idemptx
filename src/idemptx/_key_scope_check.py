@@ -39,8 +39,11 @@ On top of that, each function that functools.wraps names (`__wrapped__`) is foll
 set as `__signature__` on the way is checked, from the names and kinds of its parameters alone, read through the
 slots of inspect.Signature: a claim can refuse what the code takes, never accept it, nor end a call. A subclass of
 inspect.Signature that defines its parameters, or how its attributes are looked up, may claim other parameters than its
-slots hold, and is refused, and so is a `__signature__` that is something to call, a builtin say, which inspect would
-call for the signature it stands for. Anything else set there, a str say, is no claim.
+slots hold, and is refused. So is a `__signature__` that can be called, which idemptx does not run to get a signature:
+one set on the object, a builtin or a Signature whose class defines __call__ say, or, unless the object's own value
+hides it, a function, staticmethod or classmethod that its class defines, whose function is read through the slots of
+staticmethod and classmethod. What a descriptor of the application computes, such as a property, is not run, and is no
+claim; nor is anything else set there, a str say.
 
 Each end and each claim must be callable with one positional argument, with no other named parameter but those bound on
 the way (*args and **kwargs are fine); what is bound is checked with stand-ins for its values, whose repr is never
@@ -164,9 +167,9 @@ _PARTIAL_AS_CALL = (
     'without the instance, or define __call__ as a method.'
 )
 _CALLABLE_CLAIM = (
-    'key_scope cannot be checked: a __signature__ on the way is not an inspect.Signature but something to call, such '
-    'as a builtin, which inspect would call for the signature it stands for, and idemptx runs no code of the '
-    'application. Set an inspect.Signature as __signature__, or none.'
+    'key_scope cannot be checked: a __signature__ on the way can be called, such as a method that its class defines, a '
+    'builtin or a Signature whose class defines __call__, and idemptx does not run a callable to get a signature. Give '
+    'an inspect.Signature as __signature__, or remove it.'
 )
 _CANNOT_FOLLOW = (
     'key_scope cannot be checked: calling it runs a builtin or another callable written in C (operator.attrgetter, '
@@ -401,11 +404,11 @@ class _CodeBehind:
     def _note_claims(self, call: _Call, claims: list[_Call]) -> None:
         """Checks the Signature that call.target's `__signature__` claims, and notes what functools.wraps names."""
         target, args, kwargs = call
-        claim = _static_attribute(target, '__signature__')
+        claim = _signature_claim(target)
+        if callable(claim):  # what it stands for is known only by calling it, a Signature that can be called included
+            raise _Refused(_CALLABLE_CLAIM)
         if issubclass(type(claim), inspect.Signature):
             self.signatures.append(_fit(_claimed_shape(claim), args, kwargs))
-        elif callable(claim):  # what it stands for is known only by calling it
-            raise _Refused(_CALLABLE_CLAIM)
         wrapped = _static_attribute(target, '__wrapped__')
         if wrapped is not _MISSING and callable(wrapped):
             # What a wrapper calls is not visible: functools.wraps says what it stands for, called as it is.
@@ -487,6 +490,26 @@ def _static_attribute(obj: object, name: str) -> object:
     if in_class is not _MISSING and _class_attribute(type(in_class), '__get__') is _MISSING:
         return in_class
     return _MISSING
+
+
+def _signature_claim(obj: object) -> object:
+    """
+    What obj's `__signature__` claims, read as _static_attribute reads it, obj's own value first. If there is none, and
+    its class defines a staticmethod or a classmethod there, the function it holds, read through the slots of
+    staticmethod and classmethod; or what the class defines, if it can be called, such as a function, which
+    obj.__signature__ gives as a method. _MISSING for nothing, and for what a descriptor of the application computes,
+    such as a property, which is not run.
+    """
+    claim = _static_attribute(obj, '__signature__')
+    if claim is not _MISSING:
+        return claim
+    in_class = _class_attribute(type(obj), '__signature__')
+    kind = type(in_class)
+    if issubclass(kind, staticmethod):
+        return _STATIC_FUNCTION.__get__(in_class)
+    if issubclass(kind, classmethod):
+        return _CLASS_FUNCTION.__get__(in_class)
+    return in_class if callable(in_class) else _MISSING
 
 
 def _own_dict(obj: object) -> 'dict[object, object] | None':

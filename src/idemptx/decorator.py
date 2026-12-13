@@ -1482,10 +1482,12 @@ def idempotent(
             from its code, or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
             ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request alone
             too, as read through the slots of ``inspect.Signature``. Also if what it cannot follow is on the way: a
-            ``__signature__`` that is something to call, such as a builtin, or a Signature of a subclass that defines
-            its parameters; a builtin or another callable written in C, such as ``len``, an ``lru_cache`` wrapper,
-            ``operator.call`` or ``Context.run``; a ``__call__`` that a ``property`` or another descriptor computes; a
-            subclass of ``partial`` that overrides ``__call__``; a ``partial`` set as a class's ``__call__``
+            ``__signature__`` that can be called, which idemptx does not run to get a signature, whether set on an
+            object (a builtin, a Signature whose class defines ``__call__``) or defined by its class (a method, a
+            ``staticmethod`` or a ``classmethod``), or a Signature of a subclass that defines its parameters; a builtin
+            or another callable written in C, such as ``len``, an ``lru_cache`` wrapper, ``operator.call`` or
+            ``Context.run``; a ``__call__`` that a ``property`` or another descriptor computes; a subclass of
+            ``partial`` that overrides ``__call__``; a ``partial`` set as a class's ``__call__``
             (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, takes more than 64 steps
             (each partial, method, object, wrapper and function on the way, the one it ends in included) or binds more
             than 256 arguments. Or if a ``partial`` or a method binds such a marker, by position or by keyword.
