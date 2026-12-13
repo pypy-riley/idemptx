@@ -298,15 +298,17 @@ such as a `property` or a `__repr__`. It refuses what it cannot follow: a functi
 C, such as `len`, an `lru_cache` wrapper, or `operator.call` and `Context.run`, which would pass the `Request` on to
 code that idemptx cannot check (`operator.attrgetter`, `itemgetter` and `methodcaller` aside, which take the `Request`
 alone); a `__call__` that a `property` computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a
-class's `__call__` (write `staticmethod(partial(...))` instead); and a call that leads back to itself, or goes through
-more than 64 partials, methods, objects and wrappers. To call a function through one of these, make the call in a
-function of your own. To give the function another value, such as a prefix, don't make it a parameter with a default:
-`def user_scope(request, prefix='user-v1')` is refused. Define the function in a closure instead, e.g. in a
-`def make_scope(prefix)` that returns it, or bind the value with `functools.partial`: by keyword, such as
-`partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, or by position, such as `partial(scope, 'user-v1')`
-for `def scope(prefix, request)` (a parameter before the `Request` can only be bound by position). The `partial` must
-bind every parameter but the `Request`, and none of them to a `Depends(...)`, a `Header()` or any other value that
-FastAPI would resolve.
+class's `__call__` (write `staticmethod(partial(...))` instead); and a call that leads back to itself, takes more than
+64 steps (each partial, method, object and wrapper on the way, and the function it ends in) or binds more than 256
+arguments. To call a function through one of these, make the call in a function of your own. To give the function
+another value, such as a prefix, don't make it a parameter with a default: `def user_scope(request, prefix='user-v1')`
+is refused. Define the function in a closure instead, e.g. in a `def make_scope(prefix)` that returns it, or bind the
+value with `functools.partial`, leaving one position, for the `Request`: by keyword, such as
+`partial(scope, prefix='user-v1')` for `def scope(request, prefix)`; by position, such as `partial(scope, 'user-v1')`
+for `def scope(prefix, request)` (a parameter before the `Request` can only be bound by position); or, on Python 3.14
+and later, by position after a `functools.Placeholder` that holds the `Request`'s place, such as
+`partial(scope, Placeholder, 'user-v1')` for `def scope(request, prefix)`. The `partial` must bind every parameter but
+the `Request`, and none of them to a `Depends(...)`, a `Header()` or any other value that FastAPI would resolve.
 
 With Starlette's `AuthenticationMiddleware`, the function can read `request.user`. Check that the user is
 authenticated and has an ID: an anonymous request has an `UnauthenticatedUser`, whose `display_name` is `''`, so
