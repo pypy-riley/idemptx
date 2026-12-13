@@ -22,3 +22,5 @@
       `make check-translations` passes.
 - [ ] A change to behavior, defaults, response headers or the public API passes `make example`, and updates the
       payments example (its code, its README, the expectations in `client.py`) where they no longer hold.
+- [ ] A change that adds, removes or renames a job of `.github/workflows/ci.yml`, or changes a job's matrix, says so
+      in the summary, so that a maintainer updates the required checks of the ruleset that protects `main`.

@@ -162,6 +162,10 @@ Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-reque
 - Pull request titles: Conventional Commits as well. Pull requests are squash-merged; when merging, make sure the
   squash commit title is the pull request title, because for a single-commit pull request GitHub may fill in that
   commit's title instead.
+- `main` is protected by a ruleset: it takes changes only through pull requests whose CI checks all pass, never a
+  direct push or a force push. `v*` tags cannot be deleted or moved. The ruleset requires the checks by the names of
+  the jobs in `.github/workflows/ci.yml`: a pull request that adds, removes or renames a job there, or changes a job's
+  matrix, says so in its description, so that a maintainer updates the required checks (see "CI" in CONTRIBUTING.md).
 - Changelog: a pull request with a user-visible change (behavior, public API, options, dependencies, supported
   versions) adds an entry under `## [Unreleased]` in `CHANGELOG.md` in the same pull request. A breaking change also
   goes under "Breaking changes", with the steps users must take. Changes that only concern contributors (CI, tests,
@@ -171,6 +175,6 @@ Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-reque
 
 - Don't push `v*` tags or publish releases, and don't run `make publish`. Pushing a `v*` tag triggers
   `.github/workflows/release.yml`, which publishes to PyPI; see "Releasing" in CONTRIBUTING.md.
-- Don't change the PyPI Trusted Publisher or the GitHub `pypi` environment settings.
+- Don't change the PyPI Trusted Publisher, the GitHub `pypi` environment settings or the repository's rulesets.
 - Don't import a new third-party package without declaring it in `pyproject.toml`: packages used in `src/` go in
   `[tool.poetry.dependencies]`, test and tooling packages in `[tool.poetry.group.dev.dependencies]`.
