@@ -25,8 +25,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `HTTPException` that it, or the awaitable it returns, raises is passed on; any other exception, a failure to wait for
   a `Future` it returns (whatever that raises, an `HTTPException` included), or a result that is not a non-blank `str`
   that can be encoded as UTF-8, judged from its actual type whatever it overrides, `__class__` included, fails the
-  request with a `RuntimeError` (a `500`) and logs one error with the HTTP method, the route's path template, what went
-  wrong and the type's name, without the scope, the exception's message, its traceback or the request's actual path. The
+  request with a `RuntimeError` (a `500`) and logs one error with the function's name, the HTTP method, the route's path
+  template, what went wrong and the type's name, without the scope, the exception's message, its traceback or the
+  request's actual path. The
   decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`, `**kwargs` and
   those that a `functools.partial` binds aside, as long as it leaves one position, for the request: by keyword, or by
   position those before the request and, on Python 3.14 and later, those after a `functools.Placeholder` that holds its
@@ -46,8 +47,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, `partial(scope, 'user-v1')` for
   `def scope(prefix, request)` or, on Python 3.14 and later, `partial(scope, Placeholder, 'user-v1')` for
   `def scope(request, prefix)`; a `partial` must not bind a FastAPI marker either. See [Isolating keys per user or
-  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
-- `KeyScope`, the type of `key_scope`, exported from `idemptx`.
+  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope) (#22).
+- `KeyScope`, the type of `key_scope`, exported from `idemptx` (#22).
 
 Without `key_scope`, or with `key_scope=None`, storage keys and Redis key names are those of 0.3.0 and 0.3.1:
 processes of these versions share locks and responses, and responses that they stored still replay. Setting, changing
@@ -58,7 +59,7 @@ the README first.
 
 - README: *Isolation between users* under Limitations describes `key_scope`, and what it changes for
   `signature_headers`, renewed access tokens and keys that other clients can guess. `SECURITY.md` says what a
-  `key_scope` guarantees and which mistakes in using it are not vulnerabilities in idemptx.
+  `key_scope` guarantees and which mistakes in using it are not vulnerabilities in idemptx (#22).
 
 ## [0.3.1] - 2026-12-13
 
