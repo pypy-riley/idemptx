@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:922c7c740a891db20addf7d86c0ae8401d3fcac211f8b0e54ea63be68040930b -->
+<!-- source: README.md sha256:0cbbed8f4a92966610e631fbae66fe23a519227831bf4fd9481d96835503bd77 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -27,6 +27,7 @@ Unterstützt Redis als Backend für Deduplizierung, verteilte Locks und das Cach
 - ⚡️ Synchrone und asynchrone Backends mit automatischer Erkennung
 - 🧠 Validierung der Request-Signatur (Methode + Pfad + sortierte Query + Body, standardmäßig dazu die Header `Authorization` und `Cookie`)
 - 👥 Optionales `key_scope`, das die Schlüssel verschiedener Benutzer oder Mandanten voneinander trennt
+- 🤝 Optionales `@coalesce`, mit dem sich gleichzeitige identische `GET`-Requests ohne `Idempotency-Key` eine Ausführung des Endpoints teilen
 - ⏳ Konfigurierbares Verhalten von `wait_timeout`
 - 🔁 Exakte Auslieferung der Response aus dem Cache (Body-Bytes, Statuscode und Header) für dict, list, Pydantic-Modelle, Routen mit `response_model` und jede `Response`, die nicht streamt
 - 🚫 5xx-Responses werden standardmäßig nicht gecacht, sodass ein Retry nach einem vorübergehenden Fehler gelingen kann
@@ -300,6 +301,140 @@ import logging
 
 logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 ```
+
+---
+
+## 🤝 Gleichzeitige Requests ohne Idempotency-Key zusammenführen
+
+### Was es tut und was nicht
+
+`@coalesce()` sorgt dafür, dass sich gleichzeitige identische `GET`- und `HEAD`-Requests ohne `Idempotency-Key` eine Ausführung des Endpoints teilen: Während einer von ihnen ihn ausführt, warten die anderen mit demselben Schlüssel, und jeder erhält eine Kopie seiner Response, statt den Endpoint erneut auszuführen. Das hilft einem Endpoint, der langsam oder teuer auszuführen ist, etwa einem Bericht oder einem Aufruf eines anderen Dienstes, wenn viele Clients gleichzeitig dasselbe anfragen. Es wird pro Route eingeschaltet (Opt-in).
+
+- **Das ist keine Idempotenz.** Nichts wird gecacht: Ein Request, der ankommt, nachdem die Response verteilt wurde, führt den Endpoint erneut aus. Es kann nicht verhindern, dass ein Schreibvorgang, etwa eine Zahlung, zweimal geschieht; verwenden Sie dafür `@idempotent`.
+- **Es arbeitet nach bestem Bemühen (Best Effort).** Wenn eine Response nicht geteilt werden kann, der Endpoint eine Exception auslöst, das `wait_timeout` eines Requests abläuft oder bereits für `max_in_flight` Schlüssel Requests zusammengeführt werden (Coalescing), führt der Request den Endpoint selbst aus. `@coalesce` antwortet nie mit einem eigenen Fehler.
+- **Requests werden innerhalb jedes Event-Loops zusammengeführt**, das heißt in der Regel innerhalb jedes Worker-Prozesses: Ein Request, der bei einem anderen Worker ankommt, führt den Endpoint dort aus.
+
+Um zu sehen, wie viel es einspart, setzen Sie den Logger `idemptx.coalescing` auf `DEBUG`: Er protokolliert eine Zeile für jede Gruppe von Requests mit demselben Schlüssel (ein Request, dem sich kein anderer angeschlossen hat, bildet eine eigene Gruppe), sobald die Gruppe geschlossen wird, mit der Methode, der Pfadvorlage der Route, der Zahl der Requests, die gewartet haben, der Zahl derer, die die geteilte Response erhalten haben, und der Zahl der Starts des Endpoints für die Gruppe (mehr als einer, wenn der Request, der ihn ausführte, abgebrochen wurde), aber nichts von den Requests selbst. Der Anteil der Requests, die die geteilte Response erhalten haben, an denen, die zusammengeführt werden konnten, ist das, was es eingespart hat; beobachten Sie außerdem die p95- und p99-Latenz.
+
+### Beispiel
+
+```python
+from fastapi import FastAPI, Request
+from idemptx import coalesce
+
+app = FastAPI()
+
+
+@app.get('/reports/{report_id}')
+@coalesce(ignore_headers=('traceparent', 'tracestate', 'x-request-id'))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+Gleichzeitige Requests für denselben Bericht, mit denselben Zugangsdaten und denselben Headern bis auf diese drei Tracing-Header, führen `build_report` einmal aus. Wie bei `@idempotent` braucht der Endpoint einen Parameter mit der Annotation `Request`, und er kann `async def` oder ein einfaches `def` sein.
+
+### Welche Requests gleich sind
+
+Nur `GET`- und `HEAD`-Requests werden zusammengeführt, und von ihnen nicht die, die:
+
+- einen `Idempotency-Key`-Header haben, auch einen leeren;
+- einen `Range`-Header haben oder einen bedingten: `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` oder `If-Range`;
+- einen Body unbekannter Größe (`Transfer-Encoding`) oder einen größeren als 64 KiB haben, oder deren Body eine Abhängigkeit als Stream gelesen hat;
+- deren Abhängigkeiten die temporäre `Response` von FastAPI geändert, z. B. ein Cookie oder einen Statuscode gesetzt haben: Jeder Request hat seine eigene, die eine geteilte Response nicht übernehmen würde (pro Endpoint wird einmal eine Warnung protokolliert);
+- den Endpoint außerhalb seiner Route aufrufen.
+
+Diese führen den Endpoint so aus, wie sie es ohne den Dekorator täten. Für sie wird weder `key_func` noch `key_scope` aufgerufen, außer wenn es der Body ist, der einen Request ausschließt: Der Body wird gelesen, nachdem beide aufgerufen wurden. Zwei Requests, die zusammengeführt werden können, sind gleich, wenn sie denselben Schlüssel haben: die Methode (`GET` und `HEAD` getrennt), das Schema, der Root-Pfad, der Pfad und der rohe Pfad der URL, der rohe Query-String, jeder Request-Header mit seinen Werten in ihrer Reihenfolge, der Scope, den `key_scope` zurückgibt, und der Body, innerhalb derselben Anwendung und Route. Standardmäßig teilen Requests mit verschiedenen Zugangsdaten (`Authorization`, `Cookie`, ein API-Schlüssel, ...) also nie eine Response, und ebenso wenig Requests, deren andere Header sich unterscheiden, etwa `User-Agent` oder `Accept-Language`.
+
+**`ignore_headers`** lässt Header aus dem Schlüssel weg, etwa Tracing-Header, die sich bei jedem Request unterscheiden und je zwei Requests voneinander trennen würden: `traceparent`, `tracestate`, `baggage`, `x-request-id`, `x-amzn-trace-id`, `cf-ray`, `x-cloud-trace-context`, `sentry-trace`. Lassen Sie nur Header weg, von denen Ihre Responses nicht abhängen. `authorization`, `proxy-authorization`, `cookie`, `host` und `x-api-key` können nicht weggelassen werden (`ValueError` beim Anwenden des Dekorators).
+
+**`key_scope`** erwartet eine Funktion mit demselben Vertrag wie `@idempotent(key_scope=...)`, beschrieben unter [Schlüssel pro Benutzer oder Mandant trennen (`key_scope`)](#schlüssel-pro-benutzer-oder-mandant-trennen-key_scope): Requests mit verschiedenen Scopes teilen nie eine Response. Der Scope unterteilt Requests; er autorisiert sie nicht. Authentifizieren und autorisieren Sie in einer Abhängigkeit, und lassen Sie `key_scope` die Identität lesen, die diese Abhängigkeit geprüft hat. Die Funktion wird für jeden Request, der zusammengeführt werden kann, einmal aufgerufen, nach `key_func`; eine `HTTPException`, die sie auslöst, erreicht den Client unverändert, und alles andere, was sie auslöst oder zurückgibt und kein gültiger Scope ist, lässt den Request mit einer `500` scheitern, wie bei `@idempotent`. Mit einem Scope bleiben die Header im Schlüssel: Benutzer eines Mandanten, deren Zugangsdaten sich unterscheiden, teilen dennoch keine Response.
+
+**`key_func`** erwartet eine Funktion, die den `Request` erhält, synchron oder asynchron wie `key_scope`, und deren Ergebnis im Schlüssel für den rohen Query-String steht, z. B. die sortierten Query-Parameter ohne Tracking-Parameter wie `utm_source`. Sie ersetzt die Query und nichts anderes: Die Methode, der Pfad, die Header, der Scope und der Body bleiben im Schlüssel. Gibt sie `None` zurück, führt der Request den Endpoint selbst aus. Sie muss einen String von höchstens 4.096 Bytes in UTF-8 zurückgeben, der nicht leer ist und nicht nur aus Leerraum besteht, oder `None`; ihre Fehler werden wie die von `key_scope` behandelt. Werden Zugangsdaten in der Query übertragen (`?api_key=...`), muss das Ergebnis sie beibehalten.
+
+**`public=True`** erklärt, dass die Response nicht davon abhängt, wer fragt: Der Schlüssel enthält nur die Header `Host`, `Accept`, `Accept-Encoding` und `Accept-Language`, sodass Requests verschiedener Benutzer und mit verschiedenen Zugangsdaten sie teilen. Damit gehen zwei Schutzmaßnahmen einher: Eine `3xx`-Response, deren `Location` sich zwischen Benutzern unterscheiden kann, und eine Response mit `Cache-Control: private` (pro Endpoint wird einmal eine Warnung protokolliert) werden nie geteilt. Es lässt sich nicht mit `key_scope` kombinieren, und mit `ignore_headers` nur, wenn es leer ist (`TypeError`). Verwenden Sie es nur für Responses, die für alle gleich sind, etwa einen öffentlichen Katalog.
+
+**Identität, die nicht in den Headern steht.** Ein Client-Zertifikat (mTLS), die Adresse des Clients, ein Identitäts-Header, den ein Proxy hinzufügt und den Sie mit `ignore_headers` weggelassen haben, oder ein Token in der Query, das `key_func` verwirft: Requests, die sich nur darin unterscheiden, haben denselben Schlüssel und teilen eine Response. Nehmen Sie eine solche Identität mit `key_scope` in den Scope auf. idemptx kann nicht jede Art erkennen, auf die eine Anwendung ihre Clients identifiziert. Anonyme Requests, die in jeder Hinsicht gleich sind, werden zusammengeführt, wie beabsichtigt.
+
+### Welche Responses geteilt werden
+
+Der Request, der den Endpoint ausführt, erhält seine eigene Response, wie ohne den Dekorator. Die anderen erhalten nur dann eine Kopie davon, wenn sie jede der folgenden Prüfungen besteht; andernfalls führt jeder von ihnen den Endpoint selbst aus, alle gleichzeitig. Eine Response wird nur geprüft, wenn Requests auf sie warten: Eine, auf die niemand gewartet hat, wird unverändert gesendet, ohne Warnung.
+
+| Response | Geteilt |
+|---|---|
+| Statuscode in `share_status_codes` (Standard: `2xx` außer `206`, und `5xx`) | Ja, wenn sie die übrigen Prüfungen besteht |
+| `1xx` oder `206`, unabhängig von `share_status_codes`; `3xx` mit `public=True` | Nie |
+| `StreamingResponse`, `FileResponse` oder eine Response-Klasse, die `__call__` überschreibt | Nein, mit einer Warnung |
+| Ein Body, der weder `bytes` noch `bytearray` noch `memoryview` ist | Nein, mit einer Warnung |
+| Ein `background`-Task, der an der Response selbst gesetzt ist | Nein, mit einer Warnung |
+| `Set-Cookie` | Nein, mit einer Warnung |
+| `Cache-Control: private` mit `public=True` | Nein, mit einer Warnung |
+| `Vary: *` oder ein `Vary`-Header, der mehr als 16 Header nennt | Nein |
+| Mehr als 64 Header-Zeilen | Nein |
+| Ein wiederholter oder ungültiger `Content-Length`, oder bei `GET` einer, der nicht der Länge des Bodys entspricht | Nein |
+| Body und Header größer als `max_response_bytes` (Standard: 256 KiB) | Nein |
+| Eine Exception, `HTTPException` eingeschlossen | Nie |
+
+Pro Endpoint und Grund wird einmal eine Warnung protokolliert. `Vary` und `Content-Length` werden nur geprüft, wenn die Response sie hat; ein `Content-Length` mit mehr als 18 Ziffern gilt als ungültig. Eine Response-Klasse, die nur `render` überschreibt, wird geteilt. Jeder Request erhält eine eigene `Response` mit demselben Statuscode, denselben Headern und demselben Body, sodass Middleware jede Response wie gewohnt behandelt; eine `HEAD`-Response behält ihren `Content-Length`. Hintergrund-Tasks, die der Endpoint über ein injiziertes `BackgroundTasks` hinzufügt, laufen einmal, mit seiner Ausführung; diejenigen, die die eigenen Abhängigkeiten jedes Requests hinzufügen, laufen für diesen Request. Hat die Response einen `Vary`-Header, der Header nennt, die aus dem Schlüssel weggelassen sind (mit `ignore_headers` oder `public=True`), erhält ein Request, dessen Werte dieser Header sich von denen des Requests unterscheiden, der den Endpoint ausgeführt hat, sie nicht und führt den Endpoint selbst aus.
+
+Eine Exception wird nie geteilt: Jeder Request, der gewartet hat, führt den Endpoint selbst aus und erhält seine eigene Exception, wenn dieser erneut scheitert. Damit nicht jeder wartende Request einen ausfallenden Upstream-Dienst aufruft, fangen Sie dessen Fehler im Endpoint ab, und geben Sie die Fehler-Response selbst zurück: Eine `503` wird standardmäßig geteilt.
+
+```python
+@app.get('/rates')
+@coalesce()
+async def rates(request: Request) -> Response:
+    try:
+        return JSONResponse(await fetch_rates())
+    except UpstreamUnavailable:
+        return JSONResponse({'detail': 'Rates are unavailable'}, status_code=503)
+```
+
+### Warten, Deadlines und Abbruch
+
+- **`wait_timeout`** (Standard `None`, unbegrenzt) gibt an, wie lange jeder Request auf die Response eines anderen wartet, gezählt ab dem Zeitpunkt, zu dem er sich den Requests mit seinem Schlüssel anschließt. Jeder Request hat seine eigene Deadline. Ein Request, dessen Deadline verstreicht, führt den Endpoint selbst aus, und seine Response geht an niemanden sonst. Das Ablaufen der Zeit erzeugt selbst keinen Fehler, etwa eine `503`: Der Request erhält, was seine eigene Ausführung zurückgibt. Die Deadline begrenzt nur das Warten: Sie hält einen laufenden Endpoint nie an. Sie wird erneut geprüft, wenn die Response verteilt wird, sodass ein Request, dessen Deadline kurz zuvor verstrichen ist, den Endpoint selbst ausführt, statt sie zu erhalten.
+- **Der Request, der den Endpoint ausführt, kann abgebrochen werden**, vom Server oder von einem anyio-Cancel-Scope (einer Timeout-Middleware oder `BaseHTTPMiddleware`, die das Warten auf `call_next` aufgibt). Ein `async def`-Endpoint wird dann wie ohne den Dekorator unterbrochen, und der nächste wartende Request führt ihn aus, mit seinen eigenen Abhängigkeiten. Das geschieht höchstens dreimal, nachdem der Endpoint gestartet ist, sodass der Endpoint für eine Gruppe von Requests höchstens viermal läuft; danach führt jeder noch wartende Request ihn selbst aus. Ein Request, der abgebrochen wird, bevor der Endpoint gestartet ist, gibt seinen Platz weiter, ohne dass das mitzählt.
+- **Ein einfacher `def`-Endpoint** lässt sich in seinem Worker-Thread nicht unterbrechen: Ein Request, der abgebrochen wird, nachdem der Thread gestartet ist, wartet, bis der Endpoint zurückkehrt, verteilt seine Response an die Requests, die auf sie warten (innerhalb von 5 Sekunden; danach führen diese den Endpoint selbst aus), und endet erst dann. Ein Request, dessen Deadline verstreicht, während er auf einen Worker-Thread wartet, bevor der Endpoint gestartet ist, startet ihn nicht: Er gibt die Ausführung weiter und führt den Endpoint selbst aus.
+- **`max_in_flight`** (Standard `1024`, pro Endpoint und Event-Loop) gibt an, für wie viele verschiedene Schlüssel gleichzeitig Requests zusammengeführt werden dürfen, eine Gruppe von Requests eingeschlossen, die ihre Response noch verteilt. Ein Request mit einem weiteren Schlüssel führt den Endpoint dann für sich allein aus; Requests mit einem Schlüssel, für den bereits Requests zusammengeführt werden, warten immer. Es begrenzt nicht, wie viele Requests auf einen Schlüssel warten.
+
+### Mit `@idempotent`
+
+Um Retries mit einem `Idempotency-Key` aus dem Cache auszuliefern und gleichzeitige Requests ohne ihn zusammenzuführen, stapeln Sie die beiden in dieser Reihenfolge, und nur in dieser: die Route, dann `@idempotent(..., required=False)`, dann `@coalesce(...)`, dann ein `async def`-Endpoint.
+
+```python
+async def tenant_scope(request: Request) -> str:
+    return f'tenant-v1:{request.state.tenant_id}'
+
+
+@app.get('/orders')
+@idempotent(storage_backend=redis_backend, required=False, key_scope=tenant_scope)
+@coalesce(key_scope=tenant_scope)
+async def orders(request: Request) -> list[Order]:
+    return await list_orders(request.state.tenant_id)
+```
+
+- Ein Request mit einem `Idempotency-Key` durchläuft nur `@idempotent`, genau wie ohne `@coalesce`: den Lock, den Cache, `key_scope` und die Responses `409` und `422`. Ein Request ohne ihn durchläuft nur `@coalesce`, ohne jede Lock- oder Cache-Operation. Für jeden Request wird höchstens eine der beiden `key_scope`-Funktionen aufgerufen.
+- Mit `required=True` erhält jeder Request ohne Schlüssel eine `400`, sodass `@coalesce` keinen davon zusammenführt: Beim Anwenden der Dekoratoren wird eine Warnung protokolliert.
+- Ein leerer `Idempotency-Key`-Header zählt für `@idempotent` als kein Schlüssel und für `@coalesce` als Schlüssel: Mit `required=True` erhält der Request eine `400`; mit `required=False` wird er weder gecacht noch zusammengeführt.
+- `@coalesce` über `@idempotent`, ein anderer Dekorator zwischen ihnen oder ein einfacher `def`-Endpoint unter beiden lösen beim Anwenden einen `TypeError` aus. Ein Dekorator zwischen ihnen wird erkannt, wenn sein Wrapper die Funktion, die er umhüllt, als `__wrapped__` angibt, wie es `functools.wraps` tut; einer, der das nicht tut, lässt sich nicht erkennen und wird ebenfalls nicht unterstützt. Bei einer Methode wenden Sie beide Dekoratoren in der Klasse an oder beide auf die gebundene Methode (`obj.method`): `@idempotent`, angewendet auf eine von `@coalesce` gebundene Methode, löst ebenfalls einen `TypeError` aus, da es den Endpoint ohne das Objekt aufrufen würde, an das die Methode gebunden ist.
+
+### Aktualität und Reichweite
+
+| Fall | Was ein Request erhält |
+|---|---|
+| Immer | Nie eine Response, die verteilt wurde, bevor der Request ankam |
+| Ein Schreibvorgang, während ein identischer Lesevorgang läuft | Die Response dieses Lesevorgangs, der vor dem Schreibvorgang gelesen haben kann |
+
+Eine Gruppe von Requests wird geschlossen, wenn die Response ihrer Ausführung verteilt wird: Ein Request, der ab dann ankommt, startet eine neue Ausführung. Eine Response ist also höchstens eine Ausführung des Endpoints alt. Ein Request, der ankommt, während ein identischer läuft, erhält dessen Response, auch wenn dazwischen ein Schreibvorgang stattgefunden hat: Das ist es, was Zusammenführen bedeutet. Um zu lesen, was ein Client gerade geschrieben hat, senden Sie einen Request, der nicht zusammengeführt wird, z. B. indem Sie `key_func` für ihn `None` zurückgeben lassen.
+
+Requests werden pro Event-Loop zusammengeführt. Mit mehreren Workern führt jeder Worker den Endpoint für jede Gruppe gleichzeitiger Requests, die ihn erreicht, einmal aus.
+
+### Einschränkungen des Zusammenführens
+
+- **Wartende Requests behalten ihre Abhängigkeiten.** FastAPI löst die Abhängigkeiten eines Endpoints auf, bevor der Dekorator läuft, sodass jeder wartende Request hält, was seine `yield`-Abhängigkeiten geöffnet haben, etwa eine Datenbankverbindung, bis er endet, und es auch dann noch hält, wenn er den Endpoint selbst ausführt, nachdem seine Deadline verstrichen ist. Viele wartende Requests können einen Connection-Pool aufbrauchen. Nimmt der Endpoint neben der Verbindung, die seine eigene Abhängigkeit hält, eine weitere aus diesem Pool, kann er auf eine warten, die die wartenden Requests halten, während sie auf ihn warten: Nichts geht voran, bis der Timeout des Pools oder ein `wait_timeout` abläuft. Begrenzen Sie, wie viele Requests den Worker gleichzeitig erreichen, setzen Sie `wait_timeout`, oder nehmen Sie die Verbindung im Endpoint statt in einer Abhängigkeit.
+- **Abhängigkeiten, die die Response ändern.** Ein Request, dessen Abhängigkeiten auf der temporären `Response` von FastAPI einen Statuscode, einen Header oder ein Cookie setzen, wird nicht zusammengeführt.
+- **Streaming- und File-Responses** werden nie geteilt.
+- **`Range`- und bedingte Requests** werden nie zusammengeführt.
+- **Request-Bodys.** Die 64 KiB entscheiden nur darüber, ob ein Request zusammengeführt werden kann; sie begrenzen den Speicherverbrauch nicht. Den Body eines Requests ohne `Content-Length` (etwa über HTTP/2) liest `request.body()` vollständig in den Speicher, bevor seine Größe bekannt ist. Begrenzen Sie die Größe von Request-Bodys dort, wo Requests hereinkommen, an einem Proxy, dem Sie vertrauen.
+- **Mehrere Worker.** Jeder Worker führt nur seine eigenen Requests zusammen: Mit N Workern kann der Endpoint für eine Welle identischer Requests N-mal laufen.
 
 ---
 

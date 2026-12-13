@@ -193,6 +193,69 @@ jobs:
           make typecheck
           poetry run mypy --python-version "$PYTHON_VERSION"
 
+  # The test jobs install their redis-py and FastAPI with --upgrade-strategy eager, which moves every other dependency
+  # (Starlette, anyio, ...) to the newest version allowed. This job tests one combination of old versions instead, and
+  # fails if pip installed any other: the lowest redis-py and FastAPI that idemptx supports, Starlette 0.37.2, the one
+  # FastAPI 0.110.1 requires, and anyio 3.7.1, the last anyio 3, as the baseline tested for anyio 3 (pyproject.toml
+  # accepts anyio 3.4.0 and later). Pydantic is any 2.x. CONTRIBUTING.md ("Other redis-py and FastAPI versions") shows
+  # how to run it locally. Unlike the test jobs, it uploads no coverage to Codecov, so it needs no id-token: write and
+  # has the workflow's permissions.
+  test-lowest:
+    name: Test (lowest versions)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      IDEMPTX_TEST_REDIS_URL: redis://localhost:6379/0
+      IDEMPTX_REQUIRE_REAL_REDIS: '1'
+      LOWEST: redis==4.5.5 fastapi==0.110.1 starlette==0.37.2 anyio==3.7.1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      - name: Install Poetry
+        run: python -m pip install 'poetry>=2,<3'
+      - name: Install dependencies
+        run: make install
+      # As in the test jobs: never run `poetry install` or `poetry sync` afterwards.
+      - name: Install the lowest versions
+        run: |
+          # $LOWEST unquoted: one argument per requirement.
+          # shellcheck disable=SC2086
+          poetry run python -m pip install $LOWEST 'pydantic>=2,<3'
+          poetry run python -m pip check
+      - name: Check the versions under test
+        run: |
+          poetry run python -I -c "
+          import importlib.metadata as md
+          import importlib.util
+          import os
+          import sys
+
+          wrong = []
+          for requirement in os.environ['LOWEST'].split():
+              name, expected = requirement.split('==')
+              installed = md.version(name)
+              print(name, installed)
+              if installed != expected:
+                  wrong.append(f'{name} {installed}, not {expected}')
+          print('Python', sys.version)
+          assert sys.version_info[:2] == (3, 10), sys.version
+          assert not wrong, wrong
+          assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
+          "
+      - name: Test with coverage
+        run: make test-cov
+
   build:
     name: Build and smoke-test wheel (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
@@ -224,7 +287,7 @@ jobs:
           import pathlib
 
           import idemptx
-          from idemptx import idempotent, install_exception_handlers
+          from idemptx import coalesce, idempotent, install_exception_handlers
           from idemptx.backend import AsyncRedisBackend, InMemoryBackend, RedisBackend
 
           version = md.version('idemptx')

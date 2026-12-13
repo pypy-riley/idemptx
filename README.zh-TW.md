@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:922c7c740a891db20addf7d86c0ae8401d3fcac211f8b0e54ea63be68040930b -->
+<!-- source: README.md sha256:0cbbed8f4a92966610e631fbae66fe23a519227831bf4fd9481d96835503bd77 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -27,6 +27,7 @@
 - ⚡️ 同步與非同步後端，自動偵測
 - 🧠 請求簽章驗證（HTTP 方法 + 路徑 + 排序後的查詢參數 + 主體，預設再加上 `Authorization` 與 `Cookie` 標頭）
 - 👥 可選的 `key_scope`，讓不同使用者或租戶的鍵彼此分開
+- 🤝 可選的 `@coalesce`，讓沒有 `Idempotency-Key`、並行且相同的 `GET` 請求共用端點的同一次執行
 - ⏳ 可設定的 `wait_timeout` 行為
 - 🔁 從快取精確重播回應（主體位元組、狀態碼與標頭），適用於 dict、list、Pydantic 模型、`response_model` 路由，以及任何非串流的 `Response`
 - 🚫 預設不快取 5xx 回應，因此發生暫時性錯誤後，重試仍可能成功
@@ -300,6 +301,140 @@ import logging
 
 logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 ```
+
+---
+
+## 🤝 合併沒有 Idempotency-Key 的並行請求
+
+### 它做什麼、不做什麼
+
+`@coalesce()` 讓沒有 `Idempotency-Key`、並行且相同的 `GET` 與 `HEAD` 請求共用端點的同一次執行：其中一個請求執行端點時，鍵相同的其他請求會等待，並各自拿到那個請求的回應的副本，而不是再次執行端點。當許多用戶端同時要求同樣的東西時，它對執行起來緩慢或昂貴的端點有幫助，例如報表，或對另一個服務的呼叫。它需要主動啟用，並以路由為單位。
+
+- **它不是冪等性**。不會快取任何東西：在回應分發出去之後才到達的請求，會再次執行端點。它無法防止寫入（例如付款）發生兩次；這種情況請使用 `@idempotent`。
+- **它是盡力而為**。當回應無法共用、端點拋出例外、請求的 `wait_timeout` 用完，或已經有 `max_in_flight` 個鍵正在合併（coalesce）時，請求會自己執行端點。`@coalesce` 絕不會以它自己的錯誤回應。
+- **請求在每個事件迴圈之內合併**，通常也就是在每個工作行程之內：到達另一個工作行程的請求，會在那裡執行端點。
+
+要了解它節省了多少，請把 `idemptx.coalescing` logger 設為 `DEBUG`：每一組鍵相同的請求（沒有其他請求加入的請求自成一組）在關閉時，它會記錄一行，包含 HTTP 方法、路由的路徑範本、有多少請求等待過、有多少請求拿到了共用的回應，以及這組請求的端點開始執行了幾次（執行端點的請求被取消時，會超過一次），但不包含請求本身的任何內容。在可以被合併的請求中，拿到共用回應的請求所佔的比例，就是它節省的部分；也請留意 p95 與 p99 延遲。
+
+### 範例
+
+```python
+from fastapi import FastAPI, Request
+from idemptx import coalesce
+
+app = FastAPI()
+
+
+@app.get('/reports/{report_id}')
+@coalesce(ignore_headers=('traceparent', 'tracestate', 'x-request-id'))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+針對同一份報表、憑證相同，且除了這三個追蹤標頭之外標頭也都相同的並行請求，只會執行 `build_report` 一次。和 `@idempotent` 一樣，端點需要一個標註為 `Request` 的參數，並且可以是 `async def` 或一般 `def`。
+
+### 哪些請求算是相同的
+
+只有 `GET` 與 `HEAD` 請求會被合併，而且其中符合下列任一條件的請求不會：
+
+- 帶有 `Idempotency-Key` 標頭，即使它是空的也一樣；
+- 帶有 `Range` 標頭，或條件式標頭：`If-Match`、`If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since` 或 `If-Range`；
+- 主體大小未知（`Transfer-Encoding`）或大於 64 KiB，或主體已被某個相依項目以串流方式讀取；
+- 它的相依項目變更了 FastAPI 的暫時 `Response`，例如設定了 cookie 或狀態碼：每個請求都有自己的暫時 `Response`，而共用的回應不會帶有它（每個端點記錄一次警告）；
+- 在端點的路由之外呼叫端點。
+
+這些請求會像沒有裝飾器時一樣執行端點。不會為它們呼叫 `key_func` 或 `key_scope`，除非讓請求無法合併的原因是主體：主體是在兩者都被呼叫之後才讀取的。兩個可以被合併的請求，在鍵相同時就是相同的：鍵由 HTTP 方法（`GET` 與 `HEAD` 分開）、URL 的協定（scheme）、根路徑、路徑與原始路徑、原始查詢字串、每個請求標頭連同它依序排列的值、`key_scope` 回傳的範圍，以及主體組成，並限於同一個應用程式與路由之內。因此在預設情況下，憑證不同（`Authorization`、`Cookie`、API 金鑰等）的請求絕不會共用回應，其他標頭不同的請求也不會，例如 `User-Agent` 或 `Accept-Language` 不同的請求。
+
+**`ignore_headers`** 把標頭排除在鍵之外，例如每個請求都不同、會讓任何兩個請求都無法合併的追蹤標頭：`traceparent`、`tracestate`、`baggage`、`x-request-id`、`x-amzn-trace-id`、`cf-ray`、`x-cloud-trace-context`、`sentry-trace`。只排除你的回應不依賴的標頭。`authorization`、`proxy-authorization`、`cookie`、`host` 與 `x-api-key` 無法排除（套用裝飾器時拋出 `ValueError`）。
+
+**`key_scope`** 接收一個函式，它的契約與 `@idempotent(key_scope=...)` 相同，說明見[以 `key_scope` 依使用者或租戶隔離鍵](#以-key_scope-依使用者或租戶隔離鍵)：範圍不同的請求絕不會共用回應。範圍只劃分請求，並不授權請求。請在相依項目中驗證身分與授權，並讓 `key_scope` 讀取該相依項目驗證過的身分。每個可以被合併的請求都會在 `key_func` 之後呼叫它一次；它拋出的 `HTTPException` 會原樣送達用戶端，而它拋出的其他任何例外，或它回傳的任何不是有效範圍的值，都會讓請求以 `500` 失敗，和 `@idempotent` 一樣。使用範圍時，標頭仍然留在鍵中：同一個租戶中憑證不同的使用者，仍然不會共用回應。
+
+**`key_func`** 接收一個以 `Request` 為參數的函式，和 `key_scope` 一樣可以是同步或非同步的，它的結果在鍵中代替原始查詢字串，例如排序過、並去掉 `utm_source` 這類追蹤參數的查詢參數。它只取代查詢字串，不取代其他任何東西：HTTP 方法、路徑、標頭、範圍與主體都留在鍵中。如果它回傳 `None`，請求會自己執行端點。它必須回傳一個不是空白、以 UTF-8 編碼後最多 4,096 位元組的字串，或回傳 `None`；它的錯誤和 `key_scope` 的錯誤以相同方式處理。如果憑證透過查詢字串傳遞（`?api_key=...`），結果必須保留它們。
+
+**`public=True`** 宣告回應不取決於請求者是誰：鍵只包含 `Host`、`Accept`、`Accept-Encoding` 與 `Accept-Language` 標頭，因此來自不同使用者、憑證不同的請求也會共用回應。它附帶兩項保護：`3xx` 回應（它的 `Location` 可能因使用者而異）與帶有 `Cache-Control: private` 的回應（每個端點記錄一次警告）絕不會被共用。它不能與 `key_scope` 同時使用，也不能與非空的 `ignore_headers` 同時使用（`TypeError`）。只把它用於對每個人都相同的回應，例如公開的目錄。
+
+**不在標頭中的身分**。用戶端憑證（client certificate，mTLS）、用戶端的位址、由代理加入而你以 `ignore_headers` 排除的身分標頭，或是查詢字串中被 `key_func` 去掉的權杖：只在這些地方不同的請求，鍵是相同的，並會共用回應。請以 `key_scope` 把這類身分放進範圍。idemptx 無法得知應用程式識別其用戶端的每一種方式。在各方面都相同的匿名請求會被合併，這是預期中的行為。
+
+### 哪些回應會被共用
+
+執行端點的請求會拿到它自己的回應，和沒有裝飾器時一樣。其他請求只有在這個回應通過下方每一項檢查時，才會拿到它的副本；否則它們每一個都會自己執行端點，而且是同時執行。只有在有請求等待回應時，回應才會被檢查：沒有人等待的回應會原樣送出，不會記錄警告。
+
+| 回應 | 是否共用 |
+|---|---|
+| 狀態碼在 `share_status_codes` 之中（預設：`206` 以外的 `2xx`，以及 `5xx`） | 是，前提是通過其餘的檢查 |
+| `1xx` 或 `206`，不論 `share_status_codes` 如何設定；使用 `public=True` 時的 `3xx` | 絕不 |
+| `StreamingResponse`、`FileResponse`，或覆寫了 `__call__` 的回應類別 | 否，並記錄警告 |
+| 不是 `bytes`、`bytearray` 或 `memoryview` 的主體 | 否，並記錄警告 |
+| 設定在回應本身上的 `background` 工作 | 否，並記錄警告 |
+| `Set-Cookie` | 否，並記錄警告 |
+| 使用 `public=True` 時的 `Cache-Control: private` | 否，並記錄警告 |
+| `Vary: *`，或列出超過 16 個標頭的 `Vary` | 否 |
+| 超過 64 行標頭 | 否 |
+| 重複或無效的 `Content-Length`，或在 `GET` 中與主體長度不符的 `Content-Length` | 否 |
+| 主體與標頭大於 `max_response_bytes`（預設：256 KiB） | 否 |
+| 例外，包括 `HTTPException` | 絕不 |
+
+警告是每個端點、每種原因記錄一次。只有在回應帶有 `Vary` 與 `Content-Length` 時，才會檢查它們；超過 18 位數的 `Content-Length` 視為無效。只覆寫 `render` 的回應類別會被共用。每個請求都會拿到自己的 `Response`，具有相同的狀態碼、標頭與主體，因此中介軟體會照常處理每個回應；`HEAD` 回應會保留它的 `Content-Length`。端點透過注入的 `BackgroundTasks` 加入的背景工作，會隨著端點的那次執行而執行一次；每個請求自己的相依項目所加入的背景工作，則會為該請求執行。如果回應的 `Vary` 標頭列出了被排除在鍵之外的標頭（透過 `ignore_headers` 或 `public=True`），那麼這些標頭的值與執行端點的請求不同的請求，不會拿到這個回應，而會自己執行端點。
+
+例外絕不會被共用：每個等待過的請求都會自己執行端點，如果再次失敗，就會得到它自己的例外。若要避免每個等待中的請求都去呼叫一個正在失敗的上游服務，請在端點中捕捉它的錯誤，並自己回傳錯誤回應：預設會共用 `503`。
+
+```python
+@app.get('/rates')
+@coalesce()
+async def rates(request: Request) -> Response:
+    try:
+        return JSONResponse(await fetch_rates())
+    except UpstreamUnavailable:
+        return JSONResponse({'detail': 'Rates are unavailable'}, status_code=503)
+```
+
+### 等待、截止時間與取消
+
+- **`wait_timeout`**（預設 `None`，不設限）是每個請求等待另一個請求的回應的時間，從它加入鍵相同的那些請求時起算。每個請求都有自己的截止時間。截止時間已過的請求會自己執行端點，它的回應不會交給其他任何請求。等待逾時本身不會產生任何錯誤，例如 `503`：請求會得到它自己那次執行所回傳的結果。截止時間只限制等待：它絕不會停止正在執行的端點。分發回應時會再檢查一次截止時間，因此截止時間剛好在那之前過去的請求，會自己執行端點，而不是拿到那個回應。
+- **執行端點的請求可能被取消**，由伺服器或由 anyio 取消範圍取消（逾時中介軟體，或放棄 `call_next` 的 `BaseHTTPMiddleware`）。這時 `async def` 端點會和沒有裝飾器時一樣被中斷，並由下一個等待中的請求以它自己的相依項目執行端點。端點開始之後，這種情況最多發生三次，因此一組請求的端點最多執行四次；在那之後，每個仍在等待的請求都會自己執行端點。在端點開始之前就被取消的請求，會把它的位置轉交出去，不計入次數。
+- **一般 `def` 端點**無法在其工作執行緒中被中斷：在執行緒開始之後被取消的請求，會等待端點回傳，把回應分發給等待它的請求（在 5 秒內；超過之後，它們會自己執行端點），然後才結束。在等待工作執行緒期間、端點開始之前截止時間就已過去的請求，不會啟動端點：它會把這次執行轉交出去，並自己執行端點。
+- **`max_in_flight`**（預設 `1024`，每個端點、每個事件迴圈各自計算）是同時可以合併的不同鍵的數量，仍在分發其回應的一組請求也計算在內。到了這個數量，帶有其他鍵的請求就會自己執行端點；鍵已經在合併中的請求則一律等待。它不限制等待同一個鍵的請求數量。
+
+### 搭配 `@idempotent`
+
+若要重播帶有 `Idempotency-Key` 的重試，並合併沒有它的並行請求，請依照這個順序堆疊兩者，而且只能用這個順序：路由，然後是 `@idempotent(..., required=False)`，然後是 `@coalesce(...)`，最後是 `async def` 端點。
+
+```python
+async def tenant_scope(request: Request) -> str:
+    return f'tenant-v1:{request.state.tenant_id}'
+
+
+@app.get('/orders')
+@idempotent(storage_backend=redis_backend, required=False, key_scope=tenant_scope)
+@coalesce(key_scope=tenant_scope)
+async def orders(request: Request) -> list[Order]:
+    return await list_orders(request.state.tenant_id)
+```
+
+- 帶有 `Idempotency-Key` 的請求只經過 `@idempotent`，與沒有 `@coalesce` 時完全相同：鎖、快取、`key_scope`，以及 `409` 與 `422` 回應。沒有它的請求只經過 `@coalesce`，沒有任何鎖或快取操作。每個請求最多只會呼叫兩個 `key_scope` 函式中的一個。
+- 使用 `required=True` 時，每個沒有鍵的請求都會得到 `400`，因此 `@coalesce` 絕不會合併任何請求：套用裝飾器時會記錄一個警告。
+- 空的 `Idempotency-Key` 標頭對 `@idempotent` 而言算是沒有鍵，對 `@coalesce` 而言則算是有鍵：使用 `required=True` 時，請求會得到 `400`；使用 `required=False` 時，它既不會被快取，也不會被合併。
+- `@coalesce` 位於 `@idempotent` 之上、兩者之間有另一個裝飾器，或兩者之下是一般 `def` 端點，都會在套用時拋出 `TypeError`。如果兩者之間的裝飾器所產生的包裝器，像 `functools.wraps` 那樣以 `__wrapped__` 指向它包裝的函式，就能被偵測到；沒有這樣做的裝飾器無法被偵測到，同樣不受支援。用在方法上時，請在類別中套用兩個裝飾器，或在方法綁定之後（`obj.method`）兩個都套用：`@idempotent` 套用在由 `@coalesce` 綁定出的綁定方法上，同樣會拋出 `TypeError`，因為它呼叫端點時不會傳入該方法所綁定的物件。
+
+### 新鮮度與適用範圍
+
+| 情況 | 請求得到什麼 |
+|---|---|
+| 任何時候 | 絕不會是請求到達之前就已分發出去的回應 |
+| 相同的讀取正在執行時發生寫入 | 那次讀取的回應，而那次讀取可能發生在寫入之前 |
+
+一組請求會在它那次執行的回應分發出去時關閉：從那時起到達的請求會開始一次新的執行。因此，回應最多只落後一次端點執行。在相同的請求執行期間到達的請求，會拿到那個請求的回應，即使在這之間發生了寫入：這正是合併的意義。若要讀取用戶端剛寫入的內容，請送出不會被合併的請求，例如讓 `key_func` 對它回傳 `None`。
+
+請求以事件迴圈為單位合併。有多個工作行程時，每個工作行程會為到達它的每一組並行請求各執行一次端點。
+
+### 合併的限制
+
+- **等待中的請求會保有它們的相依項目**。FastAPI 在裝飾器執行之前就會解析端點的相依項目，因此每個等待中的請求都會持有它的 `yield` 相依項目所開啟的東西，例如資料庫連線，直到請求結束；在截止時間過去、它自己執行端點時，也仍然持有。許多等待中的請求可能耗盡連線池。如果端點除了它自己的相依項目所持有的連線之外，還要從那個連線池取得一條連線，它可能會等待一條被等待中的請求所持有的連線，而這些請求同時正在等待它：在連線池逾時或 `wait_timeout` 到期之前，一切都不會有進展。請限制同時到達工作行程的請求數量、設定 `wait_timeout`，或在端點中而不是在相依項目中取得連線。
+- **會變更回應的相依項目**。相依項目在 FastAPI 的暫時 `Response` 上設定了狀態碼、標頭或 cookie 的請求，不會被合併。
+- **串流回應與檔案回應**絕不會被共用。
+- **`Range` 請求與條件式請求**絕不會被合併。
+- **請求主體**。64 KiB 只決定請求是否可以被合併；它不限制記憶體用量。沒有 `Content-Length` 的請求（例如透過 HTTP/2 送出的請求），它的主體會在大小得知之前，就由 `request.body()` 完整讀入記憶體。請在請求進入的地方，也就是你信任的代理上，限制請求主體的大小。
+- **多個工作行程**。每個工作行程只合併它自己的請求：有 N 個工作行程時，一波相同的請求可能讓端點執行 N 次。
 
 ---
 

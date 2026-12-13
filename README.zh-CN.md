@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:922c7c740a891db20addf7d86c0ae8401d3fcac211f8b0e54ea63be68040930b -->
+<!-- source: README.md sha256:0cbbed8f4a92966610e631fbae66fe23a519227831bf4fd9481d96835503bd77 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -27,6 +27,7 @@
 - ⚡️ 同步和异步后端，自动识别
 - 🧠 请求签名校验（HTTP 方法 + 路径 + 排序后的查询参数 + 请求体，默认还包括 `Authorization` 和 `Cookie` 请求头）
 - 👥 可选的 `key_scope`，让不同用户或租户的键彼此分开
+- 🤝 可选的 `@coalesce`，让没有 `Idempotency-Key` 的并发相同 `GET` 请求共用端点的一次执行
 - ⏳ 可配置的 `wait_timeout` 行为
 - 🔁 从缓存中原样重放响应（响应体字节、状态码和响应头），适用于 dict、list、Pydantic 模型、`response_model` 路由以及任何非流式的 `Response`
 - 🚫 默认不缓存 5xx 响应，因此出现临时错误后，重试仍有可能成功
@@ -300,6 +301,140 @@ import logging
 
 logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 ```
+
+---
+
+## 🤝 合并没有 Idempotency-Key 的并发请求
+
+### 它做什么，不做什么
+
+`@coalesce()` 让没有 `Idempotency-Key` 的并发相同 `GET` 和 `HEAD` 请求共用端点的一次执行：其中一个请求执行端点时，键相同的其他请求会等待，并各自得到那个请求的响应的一份副本，而不是再次执行端点。当许多客户端同时请求同一样东西时，它对执行起来缓慢或代价高昂的端点有帮助，例如报表或对另一个服务的调用。它需要按路由显式启用。
+
+- **它不是幂等性**。它不缓存任何东西：在响应分发出去之后才到达的请求会再次执行端点。它无法防止写操作（例如支付）发生两次；要做到这一点，请使用 `@idempotent`。
+- **它是尽力而为的**。当响应无法共用、端点抛出异常、请求的 `wait_timeout` 用完，或者已经有 `max_in_flight` 个键正在合并时，请求会自己执行端点。`@coalesce` 绝不会用它自己的错误来响应。
+- **请求在每个事件循环内合并**，通常也就是在每个工作进程内：到达另一个工作进程的请求会在那里执行端点。
+
+要查看它节省了多少，请把 `idemptx.coalescing` logger 设为 `DEBUG`：每一组键相同的请求（没有其他请求加入的请求自成一组）在关闭时，它会记录一行日志，包含 HTTP 方法、路由的路径模板、有多少请求等待过、有多少请求得到了共用的响应，以及这组请求的端点开始执行了几次（执行端点的请求被取消时，会超过一次），但不包含请求本身的任何内容。在可以合并的请求中，得到共用响应的请求所占的比例，就是它节省的部分；同时也请关注 p95 和 p99 延迟。
+
+### 示例
+
+```python
+from fastapi import FastAPI, Request
+from idemptx import coalesce
+
+app = FastAPI()
+
+
+@app.get('/reports/{report_id}')
+@coalesce(ignore_headers=('traceparent', 'tracestate', 'x-request-id'))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+对同一份报表的并发请求，如果凭据相同，并且除这三个追踪请求头以外的请求头也都相同，只会执行一次 `build_report`。与 `@idempotent` 一样，端点需要一个标注为 `Request` 的参数，并且可以是 `async def` 或普通 `def`。
+
+### 哪些请求算作相同
+
+只有 `GET` 和 `HEAD` 请求会被合并，并且其中以下请求除外：
+
+- 带有 `Idempotency-Key` 请求头的请求，即使它是空的；
+- 带有 `Range` 请求头，或者带有条件请求头（`If-Match`、`If-None-Match`、`If-Modified-Since`、`If-Unmodified-Since` 或 `If-Range`）的请求；
+- 请求体大小未知（`Transfer-Encoding`）或大于 64 KiB 的请求，或者请求体被某个依赖项以流的形式读取过的请求；
+- 依赖项修改了 FastAPI 的临时 `Response` 的请求，例如设置了 cookie 或状态码：每个请求都有自己的临时 `Response`，而共用的响应不会带上它（每个端点记录一次警告）；
+- 在端点的路由之外调用端点的请求。
+
+这些请求会像没有这个装饰器时一样执行端点。不会为它们调用 `key_func` 或 `key_scope`，除非是请求体让请求不能合并：请求体在这两个函数都被调用之后才读取。两个可以合并的请求，在键相同时即为相同：键包括 HTTP 方法（`GET` 和 `HEAD` 分开）、URL 的协议（scheme）、根路径、路径和原始路径、原始查询字符串、每个请求头及其按原有顺序排列的值、`key_scope` 返回的范围，以及请求体，并且限于同一个应用和同一个路由之内。因此默认情况下，凭据不同的请求（`Authorization`、`Cookie`、API 密钥……）绝不会共用响应，其他请求头不同的请求也不会，例如 `User-Agent` 或 `Accept-Language` 不同的请求。
+
+**`ignore_headers`** 把请求头排除在键之外，例如每个请求都不同、会让任意两个请求彼此分开的追踪请求头：`traceparent`、`tracestate`、`baggage`、`x-request-id`、`x-amzn-trace-id`、`cf-ray`、`x-cloud-trace-context`、`sentry-trace`。请只排除你的响应不依赖的请求头。`authorization`、`proxy-authorization`、`cookie`、`host` 和 `x-api-key` 不能排除（应用装饰器时会抛出 `ValueError`）。
+
+**`key_scope`** 接收一个函数，其契约与 `@idempotent(key_scope=...)` 相同，如[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)中所述：范围不同的请求绝不会共用响应。范围只是把请求分开，并不对它们进行授权。请在依赖项中进行认证和授权，并让 `key_scope` 读取该依赖项验证过的身份。对于每个可以合并的请求，它会在 `key_func` 之后被调用一次；它抛出的 `HTTPException` 会原样到达客户端，而它抛出的其他任何异常，或者它返回的任何不是有效范围的值，都会让请求以 `500` 失败，与 `@idempotent` 一样。有范围时，请求头仍然保留在键中：同一个租户中凭据不同的用户，仍然不会共用响应。
+
+**`key_func`** 接收一个以 `Request` 为参数的函数，它和 `key_scope` 一样可以是同步或异步的，其结果在键中代替原始查询字符串，例如排好序、并去掉了 `utm_source` 这类跟踪参数的查询参数。它只替换查询字符串，不替换其他任何部分：HTTP 方法、路径、请求头、范围和请求体都保留在键中。如果它返回 `None`，请求会自己执行端点。它必须返回一个不是空白、以 UTF-8 编码最多 4,096 字节的字符串，或者 `None`；它的错误与 `key_scope` 的错误一样处理。如果凭据通过查询字符串传递（`?api_key=...`），结果必须保留它们。
+
+**`public=True`** 声明响应与请求者是谁无关：键中只包含 `Host`、`Accept`、`Accept-Encoding` 和 `Accept-Language` 请求头，因此来自不同用户、带有不同凭据的请求也会共用这个响应。它附带两项保护：`3xx` 响应（它的 `Location` 可能因用户而异）和带有 `Cache-Control: private` 的响应（每个端点记录一次警告）绝不会被共用。它不能与 `key_scope` 一起使用，也不能与非空的 `ignore_headers` 一起使用（`TypeError`）。请只对每个人都相同的响应使用它，例如公开的目录。
+
+**不在请求头中的身份**。客户端证书（mTLS）、客户端的地址、由代理添加而你用 `ignore_headers` 排除了的身份请求头，或者查询字符串中被 `key_func` 丢弃的令牌：只在这些地方不同的请求具有相同的键，并会共用响应。请用 `key_scope` 把这类身份放进范围。idemptx 无法得知应用识别其客户端的每一种方式。在各方面都相同的匿名请求会被合并，这正是预期的行为。
+
+### 哪些响应会被共用
+
+执行端点的请求会得到它自己的响应，与没有这个装饰器时一样。其他请求只有在这个响应通过下面每一项检查时，才会得到它的一份副本；否则它们会各自执行端点，而且是同时执行。只有在有请求等待响应时，才会检查这个响应：没有人等待的响应会原样发送，不会记录警告。
+
+| 响应 | 是否共用 |
+|---|---|
+| 状态码在 `share_status_codes` 中（默认：除 `206` 以外的 `2xx`，以及 `5xx`） | 是，前提是通过其余检查 |
+| `1xx` 或 `206`，无论 `share_status_codes` 如何设置；使用 `public=True` 时的 `3xx` | 绝不 |
+| `StreamingResponse`、`FileResponse` 或重写了 `__call__` 的响应类 | 否，并记录警告 |
+| 不是 `bytes`、`bytearray` 或 `memoryview` 的响应体 | 否，并记录警告 |
+| 设置在响应本身上的 `background` 任务 | 否，并记录警告 |
+| `Set-Cookie` | 否，并记录警告 |
+| 使用 `public=True` 时的 `Cache-Control: private` | 否，并记录警告 |
+| `Vary: *`，或者列出超过 16 个请求头的 `Vary` | 否 |
+| 超过 64 行响应头 | 否 |
+| 重复或无效的 `Content-Length`，或者对于 `GET`，与响应体长度不符的 `Content-Length` | 否 |
+| 响应体和响应头大于 `max_response_bytes`（默认：256 KiB） | 否 |
+| 异常，包括 `HTTPException` | 绝不 |
+
+每个端点、每种原因只记录一次警告。只有响应带有 `Vary` 和 `Content-Length` 时才会检查它们；超过 18 位数字的 `Content-Length` 被视为无效。只重写了 `render` 的响应类会被共用。每个请求都会得到一个属于自己的 `Response`，具有相同的状态码、响应头和响应体，因此中间件会照常处理每个响应；`HEAD` 响应会保留它的 `Content-Length`。端点通过注入的 `BackgroundTasks` 添加的后台任务只运行一次，随端点的那次执行一起运行；每个请求自己的依赖项添加的后台任务，则为该请求运行。如果响应带有 `Vary` 响应头，其中列出了被排除在键之外的请求头（通过 `ignore_headers` 或 `public=True`），那么这些请求头的值与执行端点的请求不同的请求不会得到这个响应，而会自己执行端点。
+
+异常绝不会被共用：每个等待过的请求都会自己执行端点，如果再次失败，会得到它自己的异常。为了避免出故障的上游服务被每个等待中的请求调用，请在端点中捕获它的错误，并自己返回错误响应：`503` 默认会被共用。
+
+```python
+@app.get('/rates')
+@coalesce()
+async def rates(request: Request) -> Response:
+    try:
+        return JSONResponse(await fetch_rates())
+    except UpstreamUnavailable:
+        return JSONResponse({'detail': 'Rates are unavailable'}, status_code=503)
+```
+
+### 等待、截止时间与取消
+
+- **`wait_timeout`**（默认 `None`，即不限制）是每个请求等待另一个请求的响应的时长，从它加入键相同的请求时开始计算。每个请求都有自己的截止时间。截止时间已过的请求会自己执行端点，它的响应不会交给其他任何请求。等待超时本身不会产生任何错误，例如 `503`：请求会得到它自己那次执行返回的结果。截止时间只限制等待：它绝不会停止正在执行的端点。分发响应时会再次检查截止时间，因此截止时间恰好在此之前过去的请求会自己执行端点，而不会得到这个响应。
+- **执行端点的请求可能被取消**，被服务器取消，或者被 anyio 取消作用域取消（超时中间件，或者放弃 `call_next` 的 `BaseHTTPMiddleware`）。这时 `async def` 端点会像没有这个装饰器时一样被中断，下一个等待中的请求会执行它，使用它自己的依赖项。端点开始之后，这种情况最多发生三次，因此对于一组请求，端点最多执行四次；在那之后，每个仍在等待的请求都会自己执行端点。在端点开始之前被取消的请求会把它的位置交出去，不计入次数。
+- **普通 `def` 端点**无法在其工作线程中被中断：线程开始之后被取消的请求会等待端点返回，把它的响应分发给等待它的请求（在 5 秒内；超过这个时间，那些请求会自己执行端点），然后才结束。在端点开始之前、等待工作线程期间截止时间已过的请求不会启动端点：它把这次执行转交出去，并自己执行端点。
+- **`max_in_flight`**（默认 `1024`，按端点和事件循环计算）是可以同时合并的不同键的数量，仍在分发其响应的请求组也计算在内。达到这个数量时，带有其他键的请求会独自执行端点；键已在合并中的请求则总是等待。它不限制为同一个键等待的请求数量。
+
+### 配合 `@idempotent` 使用
+
+要重放带有 `Idempotency-Key` 的重试，同时合并没有它的并发请求，请按以下顺序叠加这两个装饰器，而且只能按这个顺序：路由，然后是 `@idempotent(..., required=False)`，然后是 `@coalesce(...)`，最后是 `async def` 端点。
+
+```python
+async def tenant_scope(request: Request) -> str:
+    return f'tenant-v1:{request.state.tenant_id}'
+
+
+@app.get('/orders')
+@idempotent(storage_backend=redis_backend, required=False, key_scope=tenant_scope)
+@coalesce(key_scope=tenant_scope)
+async def orders(request: Request) -> list[Order]:
+    return await list_orders(request.state.tenant_id)
+```
+
+- 带有 `Idempotency-Key` 的请求只经过 `@idempotent`，与没有 `@coalesce` 时完全一样：锁、缓存、`key_scope`，以及 `409` 和 `422` 响应。没有它的请求只经过 `@coalesce`，不进行任何锁或缓存操作。对每个请求，两个 `key_scope` 函数中最多只会调用一个。
+- 使用 `required=True` 时，每个没有键的请求都会得到 `400`，因此 `@coalesce` 不会合并任何请求：应用装饰器时会记录一条警告。
+- 空的 `Idempotency-Key` 请求头对 `@idempotent` 来说算作没有键，对 `@coalesce` 来说则算作有键：使用 `required=True` 时，请求会得到 `400`；使用 `required=False` 时，它既不会被缓存，也不会被合并。
+- `@coalesce` 位于 `@idempotent` 之上、两者之间还有其他装饰器，或者两者之下是普通 `def` 端点，都会在应用时抛出 `TypeError`。如果两者之间的装饰器产生的包装器像 `functools.wraps` 那样，用 `__wrapped__` 指向它包装的函数，就能被检测到；不这样做的装饰器无法被检测到，同样不受支持。用在方法上时，请在类中应用两个装饰器，或在方法绑定之后（`obj.method`）两个都应用：`@idempotent` 应用在由 `@coalesce` 绑定出的绑定方法上，同样会抛出 `TypeError`，因为它调用端点时不会传入该方法所绑定的对象。
+
+### 新鲜度与适用范围
+
+| 情况 | 请求得到的内容 |
+|---|---|
+| 始终 | 绝不会是在请求到达之前就已分发出去的响应 |
+| 在相同的读取执行期间发生写入 | 那次读取的响应，而那次读取可能发生在写入之前 |
+
+一组请求在其执行的响应分发出去时关闭：从那时起到达的请求会开始一次新的执行。因此，一个响应最多只落后端点的一次执行。在一个相同的请求执行期间到达的请求，会得到那个请求的响应，即使两者之间发生了写入：这正是合并的含义。要读取客户端刚刚写入的内容，请发送一个不会被合并的请求，例如让 `key_func` 对它返回 `None`。
+
+请求按事件循环合并。有多个工作进程时，对于到达它的每一组并发请求，每个工作进程都会执行一次端点。
+
+### 合并的限制
+
+- **等待中的请求会保留它们的依赖项**。FastAPI 在装饰器运行之前就解析端点的依赖项，因此每个等待中的请求都会持有它的 `yield` 依赖项打开的东西（例如数据库连接），直到请求结束；如果它在截止时间过后自己执行端点，也仍然持有。许多等待中的请求可能耗尽连接池。如果端点除了它自己的依赖项持有的连接之外，还要从这个连接池中再取一个连接，它可能要等待那些等待中的请求所持有的连接，而那些请求又在等待它：在连接池超时或 `wait_timeout` 到来之前，一切都会卡住。请限制同时到达工作进程的请求数量、设置 `wait_timeout`，或者在端点中而不是在依赖项中获取连接。
+- **修改响应的依赖项**。依赖项在 FastAPI 的临时 `Response` 上设置了状态码、响应头或 cookie 的请求不会被合并。
+- **流式响应和文件响应**绝不会被共用。
+- **`Range` 请求和条件请求**绝不会被合并。
+- **请求体**。64 KiB 只决定请求能否被合并，并不限制内存。没有 `Content-Length` 的请求（例如通过 HTTP/2 发送的请求）的请求体，会在其大小确定之前就被 `request.body()` 整个读入内存。请在请求进入的地方，也就是你信任的代理上，限制请求体的大小。
+- **多个工作进程**。每个工作进程只合并它自己的请求：有 N 个工作进程时，对于一波相同的请求，端点可能执行 N 次。
 
 ---
 

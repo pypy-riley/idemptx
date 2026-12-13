@@ -1,5 +1,9 @@
+import asyncio
+import gc
 import os
 import uuid
+from collections import Counter
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
@@ -10,6 +14,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from idemptx import coalescing
+from idemptx import decorator as decorator_module
 from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
@@ -110,3 +116,48 @@ async def async_client(app, backend):
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url='http://test') as client:
         yield client
+
+
+@pytest.fixture
+def coalescing_state(monkeypatch):
+    """
+    Tracks the registries and flights of @coalesce during a test, and checks at its end that every flight was closed and
+    unregistered exactly once, that no registry still holds a flight or a place, that no task that a request stopped
+    waiting for is left, and that asyncio handed nothing to an event loop's exception handler (an exception never
+    retrieved, a callback that failed, such as one that set a Future twice, or a task destroyed while pending).
+    """
+    state = SimpleNamespace(registries=[], flights=[], unregistered=Counter(), loop_errors=[])
+    create_registry = coalescing._Registry.__init__
+    register = coalescing._Registry.register
+    unregister = coalescing._Registry.unregister
+    handle_exception = asyncio.BaseEventLoop.call_exception_handler
+
+    def tracked_init(registry):
+        create_registry(registry)
+        state.registries.append(registry)
+
+    def tracked_register(registry, key, after):
+        flight = register(registry, key, after)
+        state.flights.append(flight)
+        return flight
+
+    def tracked_unregister(registry, flight):
+        state.unregistered[flight] += 1
+        unregister(registry, flight)
+
+    def recorded(loop, context):
+        state.loop_errors.append(context)
+        handle_exception(loop, context)
+
+    monkeypatch.setattr(coalescing._Registry, '__init__', tracked_init)
+    monkeypatch.setattr(coalescing._Registry, 'register', tracked_register)
+    monkeypatch.setattr(coalescing._Registry, 'unregister', tracked_unregister)
+    monkeypatch.setattr(asyncio.BaseEventLoop, 'call_exception_handler', recorded)
+    yield state
+    gc.collect()
+    assert [context.get('message') for context in state.loop_errors] == []
+    for registry in state.registries:
+        assert (registry.flights, registry.finishing, dict(registry.slots)) == ({}, {}, {})
+    assert [flight for flight in state.flights if not flight.closed] == []
+    assert [state.unregistered[flight] for flight in state.flights] == [1] * len(state.flights)
+    assert decorator_module._abandoned_tasks == set()

@@ -67,6 +67,26 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
   return to them.
 - For another Redis server version, run it in Docker, e.g. `docker run --rm -p 6379:6379 redis:7-alpine`.
 
+The **Test (lowest versions)** job of CI tests one combination of old versions: the lowest redis-py and FastAPI that
+idemptx supports, Starlette 0.37.2, the one FastAPI 0.110.1 requires, and anyio 3.7.1, the last anyio 3, as the
+baseline tested for anyio 3 (`pyproject.toml` accepts anyio 3.4.0 and later); Pydantic is any 2.x. It installs them
+without `--upgrade-strategy eager`, so that the dependencies of FastAPI and redis-py stay at those versions too. To
+run it locally, use Python 3.10 and a Redis 7 server:
+
+```bash
+make install
+poetry run python -m pip install 'redis==4.5.5' 'fastapi==0.110.1' 'starlette==0.37.2' 'anyio==3.7.1' 'pydantic>=2,<3'
+poetry run python -m pip check
+poetry run python -I -c "import importlib.metadata as md; print([md.version(n) for n in ('redis', 'fastapi', 'starlette', 'anyio')])"
+docker run --rm -d --name idemptx-redis7 -p 127.0.0.1:6379:6379 redis:7-alpine
+IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test-cov
+docker stop idemptx-redis7
+```
+
+The versions printed must be `4.5.5`, `0.110.1`, `0.37.2` and `3.7.1`: the job fails otherwise. anyio 3 and anyio 4
+deliver the cancellation of a cancel scope differently (anyio 3 cancels a task whose wait is already over, anyio 4
+does not), which is why a cancellation test can pass with one and fail with the other.
+
 ### The payments example
 
 `examples/payments/` is a payment API that runs with Redis in Docker Compose, with a demo client, `client.py`, that
@@ -101,12 +121,16 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   [Coverage](#coverage)). It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
   fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs the scripts. The job with the newest
   Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own Python version.
+- **Test (lowest versions)**: Python 3.10, redis-py 4.5.5, FastAPI 0.110.1, Starlette 0.37.2, anyio 3.7.1 and Redis
+  7, pinned with pip and checked before `make test-cov` runs (see
+  [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette and anyio
+  to their newest versions, so only this job runs anyio 3. Unlike them, it does not upload its coverage to Codecov.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
 The ruleset that protects `main` (see [Branches, commits and pull requests](#branches-commits-and-pull-requests))
-requires these 17 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
-`README translations`, `Payments example`, `Build and smoke-test wheel (Python 3.10)`,
+requires these 18 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
+`README translations`, `Payments example`, `Test (lowest versions)`, `Build and smoke-test wheel (Python 3.10)`,
 `Build and smoke-test wheel (Python 3.15)`, and the twelve
 `Test (Python <python>, redis-py <redis-py>, FastAPI <fastapi>, Redis <redis-server>)` jobs, one for each entry of
 the matrix of the `test` job in `.github/workflows/ci.yml`: their full names come from there. A required check that
@@ -130,14 +154,15 @@ badge in the same pull request, in `README.md` and, unchanged, in every translat
 
 ### Coverage
 
-Once its tests pass, each test job uploads the `coverage.xml` that `make test-cov` writes to
-[Codecov](https://app.codecov.io/gh/pypy-riley/idemptx), with `codecov/codecov-action`. Codecov merges the reports of
-all the test jobs of a commit into one; each upload carries the name of its job, which Codecov lists under the commit.
+Once its tests pass, each of the twelve test jobs (the matrix of the `test` job) uploads the `coverage.xml` that
+`make test-cov` writes to [Codecov](https://app.codecov.io/gh/pypy-riley/idemptx), with `codecov/codecov-action`;
+**Test (lowest versions)** does not. Codecov merges the reports of all the test jobs of a commit into one; each upload
+carries the name of its job, which Codecov lists under the commit.
 The Coverage badge at the top of `README.md` shows Codecov's coverage of `main` and, unlike the Python badge, needs no
 update.
 
 The upload authenticates with a GitHub OIDC token (`use_oidc: true`), not a Codecov upload token: the repository
-stores no secret for it. Only the test job asks for the `id-token: write` permission this needs. `release.yml`, which
+stores no secret for it. Only the `test` job asks for the `id-token: write` permission this needs. `release.yml`, which
 runs `ci.yml` before publishing, grants that permission to it as well, because a called workflow cannot have a
 permission its caller does not grant. GitHub gives pull requests from forks no OIDC token: for those, the action
 uploads without a token, which Codecov accepts from forks of a public repository.
@@ -150,7 +175,7 @@ downloads the Codecov CLI over a connection that stalls: without it, the step wo
 and `continue-on-error` then lets the job go on. The test jobs, which the ruleset on `main` requires (see [CI](#ci))
 and a release waits for, still run all their existing checks, including the type checks in the newest-version job; a
 failed coverage upload does not change their result. The upload is a step of the test jobs, not a job: it adds no
-check, and the 17 required checks stay those listed in [CI](#ci).
+check, and the 18 required checks stay those listed in [CI](#ci).
 
 `codecov.yml`, at the root of the repository, sets what Codecov reports. It posts no comment on pull requests
 (`comment: false`), and its two statuses are informational: `codecov/project`, the coverage of the whole project, and
@@ -273,7 +298,7 @@ The checklist in `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub puts in every 
 rules: when you change one of them, change the checklist too.
 
 `main` is protected by a ruleset, **Protect main**: changes reach it only through a pull request, and only once all
-17 checks of CI pass (see [CI](#ci)); no approving review is required. Nobody can push to `main` directly, force-push
+18 checks of CI pass (see [CI](#ci)); no approving review is required. Nobody can push to `main` directly, force-push
 it or delete it. Repository admins can bypass the ruleset, but only to merge a pull request: they cannot push to
 `main` directly either.
 

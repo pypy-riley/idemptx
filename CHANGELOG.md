@@ -9,6 +9,14 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Added
+
+- `@coalesce()`: concurrent identical GET and HEAD requests without an Idempotency-Key share one run of the endpoint
+  within each event loop (opt-in per route). Options: `key_scope`, `key_func`, `ignore_headers`, `public`,
+  `share_status_codes`, `wait_timeout`, `max_in_flight`, `max_response_bytes`.
+- `@idempotent` now refuses to wrap `@coalesce` in the wrong order or around a plain-function endpoint (TypeError when
+  applied).
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

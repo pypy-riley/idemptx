@@ -179,32 +179,48 @@ _CANNOT_FOLLOW = (
 )
 
 
+_NOT_CALLABLE = (
+    'key_scope must be a function that receives the Request and returns the scope, got an object of type {}.'
+)
+
+# What the messages say that a function checked under each option returns: @coalesce checks its key_func, which takes
+# the Request the same way, with the same rule.
+_RETURNS = {'key_scope': 'the scope', 'key_func': 'what stands for the query in its key'}
+
+
 class _Refused(Exception):
     """Raised while following key_scope, to refuse it with its message."""
 
 
-def check_key_scope(key_scope: object) -> bool:
+def check_key_scope(key_scope: object, *, option: str = 'key_scope') -> bool:
     """
     Raises TypeError if key_scope is not None and not a function that takes the Request as its only parameter (see the
     rule in the docstring of this module). Otherwise returns whether calling it runs a coroutine function: False for
     None, a plain function or an operator getter.
+
+    `option` is the name of the option that the function was given as, which the message names: 'key_scope', or
+    'key_func' for @coalesce. With the default, the messages are those of idemptx 0.4.0.
     """
     if key_scope is None:
         return False
     # Before the check for callable: Depends(...) is not callable, and deserves its own message.
     if issubclass(type(key_scope), params.Depends):  # Security(...) too
-        raise TypeError(_NOT_DEPENDS)
+        raise TypeError(_named(_NOT_DEPENDS, option))
     if issubclass(type(key_scope), type):
-        raise TypeError(_NOT_A_CLASS)
+        raise TypeError(_named(_NOT_A_CLASS, option))
     if not callable(key_scope):
-        raise TypeError(
-            'key_scope must be a function that receives the Request and returns the scope, '
-            f'got an object of type {_TYPE_NAME.__get__(type(key_scope))}.'
-        )
+        raise TypeError(_named(_NOT_CALLABLE, option).format(_TYPE_NAME.__get__(type(key_scope))))
     is_async, refusal = _resolve(key_scope)
     if refusal is not None:
-        raise TypeError(refusal)
+        raise TypeError(_named(refusal, option))
     return is_async
+
+
+def _named(message: str, option: str) -> str:
+    """A message of this module, which names key_scope and what it returns, for the function given as `option`."""
+    if option == 'key_scope':
+        return message
+    return message.replace('returns the scope', f'returns {_RETURNS[option]}').replace('key_scope', option)
 
 
 def _resolve(key_scope: object) -> tuple[bool, str | None]:

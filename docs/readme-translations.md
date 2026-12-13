@@ -136,6 +136,17 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | 綁定方法（bound method） |
 | coroutine | 協程 |
 | evaluate (an annotation) | 求值 |
+| coalesce / coalescing (`@coalesce`) | 合併（coalesce） |
+| run (of the endpoint) | （端點的）一次執行 |
+| hand out (a response) | 分發 |
+| deadline | 截止時間 |
+| group of requests | 一組請求 |
+| tracing header | 追蹤標頭 |
+| client certificate (mTLS) | 用戶端憑證（client certificate，mTLS） |
+| freshness / scope (how far coalescing reaches) | 新鮮度／適用範圍 |
+| worker process | 工作行程 |
+| raw path / raw query string / root path | 原始路徑／原始查詢字串／根路徑 |
+| upstream service | 上游服務 |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -231,6 +242,17 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | 绑定方法（bound method） |
 | coroutine | 协程 |
 | evaluate (an annotation) | 求值 |
+| coalesce / coalescing (`@coalesce`) | 合并 |
+| run (of the endpoint) | （端点的）一次执行 |
+| hand out (a response) | 分发 |
+| deadline | 截止时间 |
+| group of requests | 一组请求 |
+| tracing header | 追踪请求头 |
+| client certificate (mTLS) | 客户端证书（mTLS） |
+| freshness / scope (how far coalescing reaches) | 新鲜度／适用范围 |
+| worker process | 工作进程 |
+| raw path / raw query string / root path | 原始路径／原始查询字符串／根路径 |
+| upstream service | 上游服务 |
 
 ### Español (`README.es.md`)
 
@@ -327,6 +349,17 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | método enlazado (bound method) |
 | coroutine | corrutina |
 | evaluate (an annotation) | evaluar |
+| coalesce / coalescing (`@coalesce`) | agrupar / agrupación |
+| run (of the endpoint) | ejecución (del endpoint) |
+| hand out (a response) | entregar |
+| deadline | plazo |
+| group of requests | grupo de solicitudes |
+| tracing header | encabezado de trazas |
+| client certificate (mTLS) | certificado de cliente (mTLS) |
+| freshness / scope (how far coalescing reaches) | frescura / alcance |
+| worker process | proceso de trabajo (worker) |
+| raw path / raw query string / root path | ruta sin procesar / cadena de consulta sin procesar / ruta raíz |
+| upstream service | servicio upstream |
 
 ### 日本語 (`README.ja.md`)
 
@@ -425,6 +458,17 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | バインドされたメソッド（bound method） |
 | coroutine | コルーチン |
 | evaluate (an annotation) | 評価する |
+| coalesce / coalescing (`@coalesce`) | 集約する／集約（coalescing） |
+| run (of the endpoint) | （エンドポイントの）実行 |
+| hand out (a response) | 配る |
+| deadline | 期限 |
+| group of requests | リクエストのグループ |
+| tracing header | トレース用ヘッダー |
+| client certificate (mTLS) | クライアント証明書（mTLS） |
+| freshness / scope (how far coalescing reaches) | 鮮度／適用範囲 |
+| worker process | ワーカープロセス／ワーカー |
+| raw path / raw query string / root path | 生のパス（raw path）／生のクエリ文字列／ルートパス（root path） |
+| upstream service | 上流のサービス |
 
 ### 한국어 (`README.ko.md`)
 
@@ -523,6 +567,17 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | 바인딩된 메서드(bound method) |
 | coroutine | 코루틴 |
 | evaluate (an annotation) | 평가하다 |
+| coalesce / coalescing (`@coalesce`) | 병합하다 / 병합(coalesce) |
+| run (of the endpoint) | (엔드포인트) 실행 |
+| hand out (a response) | (응답을) 나누어 주다 |
+| deadline | 기한 |
+| group of requests | 요청 그룹 |
+| tracing header | 추적 헤더 |
+| client certificate (mTLS) | 클라이언트 인증서(mTLS) |
+| freshness / scope (how far coalescing reaches) | 최신성 / 범위 |
+| worker process | 워커 프로세스 |
+| raw path / raw query string / root path | 원시 경로 / 원시 쿼리 문자열 / 루트 경로 |
+| upstream service | 업스트림 서비스 |
 
 ### Deutsch (`README.de.md`)
 
@@ -622,3 +677,14 @@ the English term in parentheses. A language may keep more terms in English, as i
 | bound method | gebundene Methode (bound method) |
 | coroutine | Coroutine |
 | evaluate (an annotation) | auswerten |
+| coalesce / coalescing (`@coalesce`) | zusammenführen / Zusammenführen (Coalescing) |
+| run (of the endpoint) | Ausführung (des Endpoints) |
+| hand out (a response) | verteilen |
+| deadline | Deadline |
+| group of requests | Gruppe von Requests |
+| tracing header | Tracing-Header |
+| client certificate (mTLS) | Client-Zertifikat (mTLS) |
+| freshness / scope (how far coalescing reaches) | Aktualität / Reichweite |
+| worker process | Worker-Prozess |
+| raw path / raw query string / root path | roher Pfad / roher Query-String / Root-Pfad |
+| upstream service | Upstream-Dienst |

@@ -12,7 +12,10 @@
       result, `key_scope` or a backend is tested under concurrency, with the sync and the async backends, and orders
       the race with events or hooks rather than `sleep`. A change to how a request handles a cancellation is tested
       with the server's `Task.cancel()` and with an anyio cancel scope. The storage keys pinned in
-      `tests/test_storage_keys.py` pass unchanged.
+      `tests/test_storage_keys.py` pass unchanged. A change to `@coalesce` keeps its invariants (AGENTS.md,
+      "Coalescing"): no response for a request with another key or that arrived once it was handed out, no shared
+      exception or `Set-Cookie`, no coalescing of a request with an `Idempotency-Key`, one deadline per request; and it
+      is tested with `async def` and plain `def` endpoints and both ways a request gets cancelled.
 - [ ] `make lint` and `make typecheck` pass. A change to a public signature updates `tests/typing/`.
 - [ ] A user-visible change (behavior, public API, options, dependencies, supported versions) has an entry under
       `## [Unreleased]` in `CHANGELOG.md`; a breaking change is also under "Breaking changes", with the steps users
