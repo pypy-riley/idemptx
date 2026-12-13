@@ -89,11 +89,13 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 mak
 
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
 resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
-included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally. Each test
-job also uploads the `coverage.xml` of `make test-cov` to Codecov, authenticated with a GitHub OIDC token rather than a
-stored secret. The upload must never fail a job or hold it up: keep `fail_ci_if_error: false`, `continue-on-error: true`
-and `timeout-minutes` on that step, so that a failed or hanging upload leaves the job's result to its other checks;
-`codecov.yml` keeps Codecov's statuses informational (see "Coverage" in CONTRIBUTING.md).
+included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally. Each of the
+twelve test jobs of the `test` matrix also uploads the `coverage.xml` of `make test-cov` to Codecov, authenticated with
+a GitHub OIDC token rather than a stored secret; the `Test (lowest versions)` job, which runs the lowest redis-py and
+FastAPI with anyio 3, uploads nothing and has no `id-token: write`. The upload must never fail a job or hold it up: keep
+`fail_ci_if_error: false`, `continue-on-error: true` and `timeout-minutes` on that step, so that a failed or hanging
+upload leaves the job's result to its other checks; `codecov.yml` keeps Codecov's statuses informational (see "Coverage"
+in CONTRIBUTING.md).
 
 ## Core invariant
 
