@@ -9,51 +9,66 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
 ### Fixed
 
-- The response of a plain `def` endpoint was not stored when an anyio cancel scope cancelled its request while the
-  endpoint ran: a request-timeout middleware built on `anyio.CancelScope`, or Starlette's `BaseHTTPMiddleware` when
-  its `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising
-  `TimeoutError`). The endpoint ran to its end, but a retry with the same key got `409` until `lock_ttl` expired and
-  then ran the endpoint again (`on_cache_error='hold_lock'`, the default), or ran it again at once
-  (`'release_lock'`). anyio cancels a request again at every await for as long as it is in the cancelled scope, and
-  that interrupted storing the response; the server cancels a request once (e.g. when it shuts down), and its
-  cancellation did not.
+- In 0.3.0, cancelling an anyio cancel scope while a plain `def` endpoint was running could interrupt storage of its
+  response. Such a cancellation can come from a request-timeout middleware built on `anyio.CancelScope`, or from
+  Starlette's `BaseHTTPMiddleware` when its `dispatch` gives up on `call_next` (e.g.
+  `asyncio.wait_for(call_next(request), timeout)` raising `TimeoutError`). A write already sent could still succeed.
+  If no response was stored, a retry could run the endpoint again after the lock expired (the default `hold_lock`
+  policy) or as soon as the lock was released (`release_lock`). anyio cancels a request again at each unshielded
+  cancellation checkpoint for as long as it is in the cancelled scope, and that could interrupt storing the response;
+  the server cancels a request once (e.g. when it shuts down), and its cancellation did not (#20).
   - The request now tries to store the response before the cancellation goes through, whatever cancelled it, and a
     retry replays it if it was stored; if storing it cannot be confirmed, `on_cache_error` applies. The same goes for
     an `async def` endpoint that returns its value although an anyio cancel scope cancelled its request, as one does
-    whose last `await` is `run_in_threadpool`; one that awaits again after that work is interrupted there, as before.
+    whose last `await` is `run_in_threadpool`. If the endpoint reaches another unshielded cancellation checkpoint
+    before returning, it is interrupted there, as before.
   - The request waits at most 5 seconds for serializing and storing that response, then, as before, at most 5
     seconds for settling the lock: at most 10 seconds in all once the endpoint has returned, not counting the time the
     endpoint itself runs. These limits hold while the event loop can run other work: code that blocks it, such as a
     response class whose `render` runs for a long time, delays them, so the response may still be stored once the
-    time is up, and the lock is settled that much later. A timeout middleware that waits for the whole app therefore
-    answers a few milliseconds later than before with a local Redis. A request cancelled by the server used to wait
-    for that write without limit. If the request stops waiting before the response is serialized, `on_cache_error`
-    applies as well, and the response is not stored afterwards.
+    time is up, and the lock is settled that much later. A timeout middleware that waits for the whole app to finish
+    may respond later because the request now waits for the attempt to store the response. A request cancelled by the
+    server used to wait for that write without limit. If the request stops waiting while rendering is still in
+    progress, `on_cache_error` applies as well: the default `hold_lock` policy now tries to keep the lock until it
+    expires instead of releasing it. No write starts afterwards. A return value that fails to render while the request
+    is still waiting releases the lock, as before, and a write already sent when the request stops waiting may still
+    complete.
   - While a `def` endpoint kept running after such a cancellation, its request woke up on every iteration of the
     event loop, keeping it busy. Fixed.
 - A request cancelled while it settled its lock, or while its endpoint ran, did not always end with that
   cancellation. With anyio 4, a new `CancelledError` escaped the cancel scope, so a timeout middleware sent no
-  timeout response: when the request was cancelled while it settled its lock, or when a `def` endpoint raised after
-  the cancellation, also a `CancelledError` of its own. A cancellation that arrived while the lock was settled
-  replaced the one that the request was already ending with. The request now ends with the first cancellation it
-  received, the same exception, and one that reaches it while it settles its lock goes through once that is done.
+  timeout response: when the request was cancelled while it settled its lock, or when a `def` endpoint raised an
+  exception after the cancellation, a `CancelledError` of its own included. A cancellation that arrived while the lock
+  was settled replaced the one that the request was already ending with. The request now ends with the first
+  cancellation it received, the same exception, and one that reaches it while it settles its lock goes through once
+  that is done (#20).
 - The 5-second limit on settling the lock did not hold for a backend call that does not give in to being cancelled
   (e.g. a client that waits to clean up its connection first): the request waited for it without limit. The request
   now stops waiting when the limit is reached; a write already sent may still complete, and never overwrites another
   request's response. The lock's heartbeat now also stops once the lock is settled: a refresh of a sync backend that
   has not started in its worker thread by then never does, and one in progress that swallows the cancellation may
-  still go on waiting, but no other refresh follows once it ends.
+  still go on waiting, but no other refresh follows once it ends (#20).
 - When the server cancelled a request that was waiting for a call of a sync backend (e.g. `RedisBackend`), the call
   gave its worker thread back to the limit of 40 per event loop although it still ran, so a stalled backend could get
   more threads, and connections, than that. A call now keeps its thread until it returns, also one that its request
-  stopped waiting for because a time limit above ran out, and a call that has not started by then never does.
+  stopped waiting for because a time limit above ran out, and a call that has not started by then never does. While
+  40 calls are stuck, other sync backend calls on that event loop, lock refreshes included, wait for a thread (#20).
 - With anyio 3, when a sync backend call waiting for a worker thread was cancelled just as a thread was handed to it,
   the calls waiting behind it, lock refreshes included, could go on waiting although threads were free, and a call
   could take a thread just handed to another, so that more than 40 ran at once. Sync backend calls now get their
   threads first come, first served, with every supported anyio version, and one whose request is cancelled as it is
-  handed a thread passes the thread on instead of starting.
+  handed a thread passes the thread on instead of starting (#20).
+
+### Upgrading from 0.3.0
+
+No change to your code or configuration is needed: the public API, the options and their defaults, the backend
+interface and the dependencies are those of 0.3.0. 0.3.1 uses the same keys, cache records and lock scripts, so it
+reads what 0.3.0 stored, and instances that run 0.3.0 and 0.3.1 can serve the same requests at the same time, as
+during a rolling deploy.
 
 ## [0.3.0] - 2026-12-12
 
@@ -417,5 +432,6 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0
