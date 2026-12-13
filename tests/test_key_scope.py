@@ -8,6 +8,7 @@ worker thread of Starlette's threadpool).
 
 import asyncio
 import contextvars
+import functools
 import hashlib
 import inspect
 import json
@@ -1811,6 +1812,14 @@ class CallCannotBeBound:
     __call__ = RaisingDescriptor()
 
 
+class CallIsAProperty:
+    """Its __call__ is computed by a property, code of the application, which idemptx never runs."""
+
+    @property
+    def __call__(self) -> Callable[[Request], str]:
+        raise RuntimeError(SECRET_ID)
+
+
 class CallWrappedWithMarker:
     @wraps(user_scope)
     def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
@@ -1839,6 +1848,42 @@ class WrappedCannotBeRead:
     @property
     def __wrapped__(self) -> Callable[..., str]:
         raise RuntimeError(SECRET_ID)
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class SlotsLeftEmpty:
+    """Its __wrapped__ and __signature__ are slots that were never set: reading them raises, so it has neither."""
+
+    __slots__ = ('__wrapped__', '__signature__')
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class WithASlotOfItsOwn:
+    __slots__ = ('slot',)
+
+
+class BorrowsASlot:
+    """Its __wrapped__ is the slot of another class, which does not apply to its objects: it has no __wrapped__."""
+
+    __wrapped__ = vars(WithASlotOfItsOwn)['slot']
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class WithADictOfItsOwn:
+    pass
+
+
+class BorrowsADict:
+    """Its __dict__ is that of another class, which does not apply to its objects: it has no __dict__ to read."""
+
+    __slots__ = ()
+    __dict__ = vars(WithADictOfItsOwn)['__dict__']
 
     def __call__(self, request: Request) -> str:
         return user_scope(request)
@@ -1931,9 +1976,6 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
             ONE_PARAMETER,
             id='keyword-after-position-binding-the-parameter-before-the-request',
         ),
-        pytest.param(lambda: partial(sorted, key=len), ONE_PARAMETER, id='partial-of-builtin-binding-one-keyword'),
-        pytest.param(lambda: partial(len, 'x'), ONE_PARAMETER, id='partial-of-builtin-binding-its-parameter'),
-        pytest.param(lambda: partial(len, 'x', 'y'), ONE_PARAMETER, id='partial-of-builtin-binding-too-many'),
         # A parameter with a FastAPI marker, wherever the marker is: an extra parameter all the same.
         pytest.param(lambda: scope_with_depends_default, ONE_PARAMETER, id='depends-default'),
         pytest.param(lambda: scope_with_security_default, ONE_PARAMETER, id='security-default'),
@@ -2053,22 +2095,12 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
         pytest.param(CallOfAnotherType, CANNOT_FOLLOW, id='call-of-another-type'),
         pytest.param(lambda: lru_cache(user_scope), CANNOT_FOLLOW, id='lru-cache-wrapper'),
         pytest.param(lambda: weakref.proxy(PROXIED), CANNOT_FOLLOW, id='weakref-proxy'),
-        pytest.param(lambda: partial(CALL, scope_with_header_default), ONE_PARAMETER, id='call-in-c'),
-        pytest.param(
-            lambda: partial(contextvars.copy_context().run, scope_with_header_default),
-            ONE_PARAMETER,
-            id='context-run',
-        ),
-        pytest.param(
-            lambda: partial(CALL, partial(scope_taking_user_first, Header())),
-            BINDS_A_MARKER,
-            id='call-in-c-of-partial-binding-header',
-        ),
         pytest.param(lambda: partial(operator.attrgetter('state'), 'extra'), ONE_PARAMETER, id='attrgetter-bound'),
         pytest.param(CallIsACallableObjectWithMarker, ONE_PARAMETER, id='call-is-callable-object-with-marker'),
         pytest.param(CallWrappedWithMarker, ONE_PARAMETER, id='call-wrapped-with-marker'),
         pytest.param(CallIsNotCallable, ONE_PARAMETER, id='call-is-none'),
-        pytest.param(CallCannotBeBound, ONE_PARAMETER, id='call-cannot-be-bound'),
+        pytest.param(CallCannotBeBound, CANNOT_FOLLOW, id='call-cannot-be-bound'),
+        pytest.param(CallIsAProperty, CANNOT_FOLLOW, id='call-is-a-property'),
         pytest.param(lambda: partial(ScopeClass), NOT_A_CLASS, id='partial-of-class'),
         pytest.param(CallIsAClass, NOT_A_CLASS, id='call-is-class'),
         # What partials and methods bind.
@@ -2211,6 +2243,9 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(TakesTheRequest(), id='callable-object'),
         pytest.param(WithoutSignature(), id='callable-object-with-unreadable-signature'),
         pytest.param(WrappedCannotBeRead(), id='callable-object-whose-wrapped-cannot-be-read'),
+        pytest.param(SlotsLeftEmpty(), id='callable-object-with-slots-left-empty'),
+        pytest.param(BorrowsASlot(), id='callable-object-borrowing-a-slot'),
+        pytest.param(BorrowsADict(), id='callable-object-borrowing-a-dict'),
         pytest.param(DecoratedCall(), id='call-decorated'),
         pytest.param(CallIsACallableObject(), id='call-is-callable-object'),
         pytest.param(CallIsAClassMethod(), id='call-is-classmethod'),
@@ -2228,10 +2263,8 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(partial(user_scope).__call__, id='method-wrapper-of-partial'),
         pytest.param(PartialSubclass(user_scope), id='partial-subclass'),
         pytest.param(PartialSubclass(scope_with_prefix, prefix='v2-'), id='keyword-partial-subclass'),
-        pytest.param(partial(CALL, user_scope), id='call-in-c'),
         pytest.param(partial(scope_with_option, option=ValueWhoseClassRaises()), id='binds-a-value-whose-class-raises'),
         pytest.param(SignatureRaises(), id='signature-raises'),
-        pytest.param(partial(contextvars.copy_context().run, user_scope), id='context-run'),
         *[
             pytest.param(scope, id=f'future-{name}')
             for name, scope in key_scope_markers.SCOPES_TAKING_THE_REQUEST_ALONE.items()
@@ -2255,28 +2288,514 @@ async def test_functions_that_take_the_request_alone_are_accepted(scope):
         pytest.param(operator.itemgetter('x-user'), id='itemgetter'),
         pytest.param(operator.methodcaller('json'), id='methodcaller'),
         pytest.param(partial(operator.attrgetter('state')), id='partial-of-attrgetter'),
-        pytest.param(len, id='builtin-function'),
-        pytest.param(str.upper, id='method-descriptor'),
     ],
 )
-def test_builtins_written_in_c_that_take_one_argument_are_accepted(scope):
-    """What a builtin written in C runs calls nothing but what it gets: its signature is checked, when it has one."""
+def test_operator_getters_that_take_one_object_are_accepted(scope):
+    """attrgetter, itemgetter and methodcaller take one object, the Request, and call nothing that they hold."""
     assert idempotent(InMemoryBackend(), key_scope=scope) is not None
 
 
-def test_builtin_without_a_signature_is_accepted():
-    """inspect cannot read the signature of some builtins: idemptx calls them as they are, as before."""
-    builtins_without_signature = []
-    for builtin in (min, max, iter, next, getattr, vars, dir):
-        try:
-            inspect.signature(builtin)
-        except ValueError:
-            builtins_without_signature.append(builtin)
-    if not builtins_without_signature:
-        pytest.skip('every candidate builtin has a signature in this Python version')
+class CallIsABuiltin:
+    """A builtin set as __call__, which Python calls as it is: what it runs cannot be read."""
 
-    for builtin in builtins_without_signature:
-        assert idempotent(InMemoryBackend(), key_scope=builtin) is not None
+    __call__ = len
+
+
+# Builtins written in C that call what they get, and what they are given: idemptx refuses them whatever they get, rather
+# than guess how they call it. Context.run on every version, and operator.call from Python 3.11.
+FORWARDERS = {'context-run': contextvars.copy_context().run, 'operator-call': CALL}
+FORWARDED = {
+    'function-taking-the-request': ((user_scope,), {}),
+    'function-taking-fewer': ((scope_taking_one_argument, 'v1'), {}),  # would call it with 'v1' and the Request
+    'parameter-before-the-request': ((scope_taking_user_first, 'v1:'), {}),
+    'keyword': ((scope_with_keyword_only_prefix,), {'prefix': 'v1:'}),
+    'header-default': ((scope_with_header_default,), {}),
+    'partial-binding-header': ((partial(scope_taking_user_first, Header()),), {}),
+    'forwarder': ((CALL, user_scope), {}),
+}
+
+
+@pytest.mark.parametrize(
+    'make_value',
+    [
+        pytest.param(lambda: len, id='builtin-function'),
+        pytest.param(lambda: str.upper, id='method-descriptor'),
+        pytest.param(lambda: str.index, id='method-descriptor-taking-two'),
+        pytest.param(lambda: getattr, id='builtin-without-a-signature'),
+        pytest.param(lambda: 'user-v1:{0.state.user.id}'.format, id='bound-builtin-method'),
+        pytest.param(lambda: types.FunctionType.__call__, id='slot-wrapper'),
+        pytest.param(lambda: partial(getattr, object()), id='partial-of-builtin'),
+        pytest.param(lambda: partial(sorted, key=len), id='partial-of-builtin-binding-a-keyword'),
+        pytest.param(lambda: partial(len, 'x'), id='partial-of-builtin-binding-its-parameter'),
+        pytest.param(lambda: partial(aiter, 1), id='partial-of-aiter'),
+        pytest.param(lambda: partial(types.FunctionType.__call__, user_scope), id='slot-wrapper-of-a-function'),
+        pytest.param(lambda: partial(vars(partial)['__call__'], partial(user_scope)), id='slot-wrapper-of-a-partial'),
+        pytest.param(lambda: staticmethod(len), id='staticmethod-of-builtin'),
+        pytest.param(CallIsABuiltin, id='call-is-a-builtin'),
+        pytest.param(lambda: forwarding(len), id='wraps-builtin'),
+        *[
+            pytest.param(
+                lambda forward=forward, args=args, kwargs=kwargs: partial(forward, *args, **kwargs),
+                id=f'{forwarder}-{case}',
+            )
+            for forwarder, forward in FORWARDERS.items()
+            for case, (args, kwargs) in FORWARDED.items()
+        ],
+    ],
+)
+def test_builtins_and_other_callables_written_in_c_are_refused(make_value):
+    """
+    What a builtin written in C runs cannot be read, and one may pass the Request on to code that idemptx cannot check
+    (operator.call, Context.run), with arguments of its own: refused, whatever it would call, with a message that says
+    to write the call in a closure.
+    """
+    with pytest.raises(TypeError) as raised:
+        idempotent(InMemoryBackend(), key_scope=make_value())
+
+    assert str(raised.value) == key_scope_check._CANNOT_FOLLOW
+    assert 'closure' in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_closure_that_makes_the_call_of_a_forwarding_builtin_is_accepted():
+    """The way to call a function through a builtin: a closure, whose code is read, and runs."""
+    app, runs = user_app(InMemoryBackend(), 'async', key_scope=lambda request: CALL(scope_with_prefix, request, 'v2-'))
+
+    async with client_for(app) as http:
+        response = await http.post('/pay', headers=headers('alice'))
+
+    assert status(response) == 'new'
+    assert runs == {'alice': 1}
+
+
+# What crafted objects make Python run when something reads or compares them: idemptx never does, to check key_scope nor
+# to call it.
+READS: Counter = Counter()
+
+
+class AnnotationsObserved:
+    """A callable object whose __annotations__, a property, counts its reads and raises."""
+
+    def __init__(self, record: Callable[[], None]) -> None:
+        self.record = record
+
+    @property
+    def __annotations__(self):  # type: ignore[override]
+        READS['__annotations__'] += 1
+        raise LookupError(SECRET_ID)
+
+    def __call__(self, request: Request) -> str:
+        self.record()
+        return user_scope(request)
+
+
+class AsyncAnnotationsObserved(AnnotationsObserved):
+    async def __call__(self, request: Request) -> str:  # type: ignore[override]
+        self.record()
+        return user_scope(request)
+
+
+class ClassObserved:
+    """A callable object whose __class__, a property, counts its reads and raises."""
+
+    def __init__(self, record: Callable[[], None]) -> None:
+        self.record = record
+
+    @property  # type: ignore[misc]
+    def __class__(self):
+        READS['__class__'] += 1
+        raise LookupError(SECRET_ID)
+
+    def __call__(self, request: Request) -> str:
+        self.record()
+        return user_scope(request)
+
+
+class AsyncClassObserved(ClassObserved):
+    async def __call__(self, request: Request) -> str:  # type: ignore[override]
+        self.record()
+        return user_scope(request)
+
+
+class FuncNamesItself(partial[str]):
+    """
+    A subclass of partial that leaves its call alone, and whose func, a property, names the partial itself, as if it
+    called itself: what it calls is the function that partial's own func holds.
+    """
+
+    @property
+    def func(self) -> partial[str]:
+        READS['func'] += 1
+        if READS['func'] > 10:
+            raise LookupError('the func of a partial was followed in a loop')
+        return self
+
+
+class ScopeMethodsOnTheLoop:
+    async def scope(self, record: Callable[[], None], request: Request) -> str:
+        record()
+        return user_scope(request)
+
+
+def recorded(record: Callable[[], None], request: Request) -> str:
+    record()
+    return user_scope(request)
+
+
+async def recorded_on_the_loop(record: Callable[[], None], request: Request) -> str:
+    record()
+    return user_scope(request)
+
+
+# Each form of key_scope, made with the function that records where it runs, and whether that is the event loop.
+RESOLVED_FORMS: dict[str, tuple[Callable[[Callable[[], None]], Any], bool]] = {
+    'function': (lambda record: partial(recorded, record), False),
+    'coroutine-function': (lambda record: partial(recorded_on_the_loop, record), True),
+    'annotations-property': (AnnotationsObserved, False),
+    'annotations-property-of-coroutine-function': (AsyncAnnotationsObserved, True),
+    'class-property': (ClassObserved, False),
+    'class-property-of-coroutine-function': (AsyncClassObserved, True),
+    'func-naming-the-partial': (lambda record: FuncNamesItself(recorded, record), False),
+    'func-naming-the-partial-of-coroutine-function': (
+        lambda record: FuncNamesItself(recorded_on_the_loop, record),
+        True,
+    ),
+    'bound-coroutine-method': (lambda record: partial(ScopeMethodsOnTheLoop().scope, record), True),
+    'staticmethod-of-coroutine-function': (lambda record: staticmethod(partial(recorded_on_the_loop, record)), True),
+    'method-wrapper-of-coroutine-function': (lambda record: partial(recorded_on_the_loop, record).__call__, True),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('form', list(RESOLVED_FORMS))
+async def test_key_scope_runs_where_the_function_its_call_ends_in_runs_and_nothing_else_is_read(form):
+    """
+    The check that accepts key_scope also says where it runs: on the event loop if its call ends in a coroutine
+    function, read from the code of that function alone, and in a worker thread otherwise. The decorator reads nothing
+    else of it: neither its __annotations__ nor its __class__, nor the func of a partial but through partial itself.
+    """
+    READS.clear()
+    make, on_the_loop = RESOLVED_FORMS[form]
+    loop_thread = threading.get_ident()
+    threads: list[bool] = []
+    scope = make(lambda: threads.append(threading.get_ident() == loop_thread))
+    app, runs = user_app(InMemoryBackend(), 'async', key_scope=scope)
+
+    async with client_for(app) as http:
+        response = await http.post('/pay', headers=headers('alice'))
+
+    assert status(response) == 'new'
+    assert runs == {'alice': 1}
+    assert threads == [on_the_loop]
+    assert READS == Counter()
+
+
+class ReprObserved:
+    """A value whose repr counts its calls and raises."""
+
+    def __repr__(self) -> str:
+        READS['__repr__'] += 1
+        raise RuntimeError(SECRET_ID)
+
+
+class KeyObserved:
+    """A key that hashes like `name`, and counts every hash and comparison."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __hash__(self) -> int:
+        READS['__hash__'] += 1
+        return hash(self.name)
+
+    def __eq__(self, other: object) -> bool:
+        READS['__eq__'] += 1
+        return False
+
+
+class NameObserved(str):
+    """A parameter name of a subclass of str, whose methods count their calls."""
+
+    def __hash__(self) -> int:
+        READS['name'] += 1
+        return str.__hash__(self)
+
+    def __eq__(self, other: object) -> bool:
+        READS['name'] += 1
+        return str.__eq__(self, other)
+
+    def isidentifier(self) -> bool:
+        READS['name'] += 1
+        return True
+
+
+def taking_anything(*args: Any, **kwargs: Any) -> str:
+    return user_scope(args[-1])
+
+
+def claiming(signature: inspect.Signature) -> Callable[..., str]:
+    """A function whose code takes anything, and whose __signature__ claims what it takes."""
+    scope = partial(taking_anything)
+    scope.__signature__ = signature  # type: ignore[attr-defined]
+    return scope
+
+
+def claiming_a_default_whose_repr_raises() -> Callable[..., str]:
+    return claiming(
+        inspect.Signature(
+            [
+                inspect.Parameter('request', inspect.Parameter.POSITIONAL_OR_KEYWORD),
+                inspect.Parameter('option', inspect.Parameter.POSITIONAL_OR_KEYWORD, default=ReprObserved()),
+            ]
+        )
+    )
+
+
+def claiming_a_name_of_another_type() -> Callable[..., str]:
+    return claiming(
+        inspect.Signature([inspect.Parameter(NameObserved('request'), inspect.Parameter.POSITIONAL_OR_KEYWORD)])
+    )
+
+
+def claiming_replaced_parameters() -> Callable[..., str]:
+    signature = inspect.signature(user_scope)
+    signature._parameters = dict(signature.parameters)  # type: ignore[attr-defined]
+    return claiming(signature)
+
+
+def claiming_a_parameter_that_is_not_one() -> Callable[..., str]:
+    signature = inspect.signature(user_scope)
+    signature._parameters = types.MappingProxyType({'request': 'not a parameter'})  # type: ignore[attr-defined]
+    return claiming(signature)
+
+
+def claiming_a_name_that_inspect_refuses() -> Callable[..., str]:
+    """Claims one parameter, whose name, set after it was made, is no identifier: inspect refuses such a parameter."""
+    parameter = inspect.Parameter('request', inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    parameter._name = 'the request'  # type: ignore[attr-defined]
+    return claiming(inspect.Signature([parameter], __validate_parameters__=False))
+
+
+def method_bound_with_the_most_arguments() -> Callable[..., str]:
+    """A partial that binds as many arguments as idemptx follows, of a bound method, which binds one more."""
+    return partial(types.MethodType(taking_anything, object()), *range(key_scope_check._MAX_ARGUMENTS))
+
+
+def calling_itself() -> object:
+    """An object whose class sets that object as __call__: calling it calls it again, and never reaches a function."""
+
+    class CallsItself:
+        pass
+
+    scope = CallsItself()
+    CallsItself.__call__ = scope  # type: ignore[assignment,method-assign]
+    return scope
+
+
+def calling_each_other() -> object:
+    class First:
+        pass
+
+    class Second:
+        pass
+
+    first, second = First(), Second()
+    First.__call__ = second  # type: ignore[assignment,method-assign]
+    Second.__call__ = first  # type: ignore[assignment,method-assign]
+    return first
+
+
+def calling_itself_with_one_more_argument() -> object:
+    """Calls itself again with one more argument each time: never the same call twice, never a function either."""
+
+    class Grows:
+        def __call__(self, *args: object) -> str:
+            raise AssertionError('replaced below')
+
+    scope = Grows()
+    Grows.__call__ = staticmethod(partial(scope, 'again'))  # type: ignore[method-assign]
+    return scope
+
+
+def partial_with_a_keyword_of_another_type() -> Callable[..., str]:
+    """A partial whose keywords got a key that is no str after it was made, which it cannot be called with."""
+    scope = partial(scope_with_prefix, prefix='v2-')
+    scope.keywords[KeyObserved('prefix')] = 'v3-'
+    return scope
+
+
+class CallObserved:
+    @property
+    def __call__(self) -> Callable[[Request], str]:
+        READS['__call__'] += 1
+        return user_scope
+
+
+@pytest.mark.parametrize(
+    ('make_value', 'message'),
+    [
+        pytest.param(
+            lambda: partial(scope_taking_one_argument, 1, ReprObserved()),
+            key_scope_check._ONE_PARAMETER,
+            id='binding-too-many-with-a-repr-that-raises',
+        ),
+        pytest.param(
+            lambda: partial(scope_taking_one_argument, ReprObserved()),
+            key_scope_check._ONE_PARAMETER,
+            id='binding-the-request-with-a-repr-that-raises',
+        ),
+        pytest.param(
+            lambda: partial(scope_taking_one_argument, option=ReprObserved()),
+            key_scope_check._ONE_PARAMETER,
+            id='binding-a-keyword-it-does-not-take-with-a-repr-that-raises',
+        ),
+        pytest.param(
+            lambda: types.MethodType(scope_taking_one_argument, ReprObserved()),
+            key_scope_check._ONE_PARAMETER,
+            id='method-bound-to-a-value-whose-repr-raises',
+        ),
+        pytest.param(
+            claiming_a_default_whose_repr_raises,
+            key_scope_check._ONE_PARAMETER,
+            id='claiming-a-default-whose-repr-raises',
+        ),
+        pytest.param(
+            claiming_a_name_of_another_type, key_scope_check._ONE_PARAMETER, id='claiming-a-name-of-another-type'
+        ),
+        pytest.param(claiming_replaced_parameters, key_scope_check._ONE_PARAMETER, id='claiming-replaced-parameters'),
+        pytest.param(
+            claiming_a_parameter_that_is_not_one,
+            key_scope_check._ONE_PARAMETER,
+            id='claiming-a-parameter-that-is-not-one',
+        ),
+        pytest.param(
+            claiming_a_name_that_inspect_refuses, key_scope_check._ONE_PARAMETER, id='claiming-a-name-inspect-refuses'
+        ),
+        pytest.param(CallObserved, key_scope_check._CANNOT_FOLLOW, id='call-is-a-property'),
+        pytest.param(calling_itself, key_scope_check._CYCLE, id='calling-itself'),
+        pytest.param(calling_each_other, key_scope_check._CYCLE, id='calling-each-other'),
+        pytest.param(
+            calling_itself_with_one_more_argument, key_scope_check._TOO_DEEP, id='calling-itself-with-more-arguments'
+        ),
+        pytest.param(
+            lambda: partial(taking_anything, *range(300)), key_scope_check._TOO_DEEP, id='binding-too-many-arguments'
+        ),
+        pytest.param(
+            method_bound_with_the_most_arguments, key_scope_check._TOO_DEEP, id='method-binding-one-argument-too-many'
+        ),
+        pytest.param(
+            partial_with_a_keyword_of_another_type, key_scope_check._CANNOT_FOLLOW, id='keyword-of-another-type'
+        ),
+    ],
+)
+def test_crafted_key_scope_is_refused_with_a_fixed_message_without_running_its_code(make_value, message):
+    """
+    Objects made to trip the check, as a property that raises or a call that leads back to itself: idemptx follows
+    none of them without bound, runs none of their code (no property, repr, hash or comparison) and refuses them with
+    a fixed message, without an exception of theirs.
+    """
+    value = make_value()
+    READS.clear()
+
+    with pytest.raises(TypeError) as raised:
+        idempotent(InMemoryBackend(), key_scope=value)
+
+    assert str(raised.value) == message
+    assert raised.value.__cause__ is None
+    assert raised.value.__context__ is None
+    assert READS == Counter()
+
+
+@pytest.mark.filterwarnings('ignore:non-string key in the __dict__ of class:RuntimeWarning')
+def test_keys_of_another_type_in_a_namespace_are_never_hashed_or_compared():
+    """
+    The __dict__ of a class or of an object can hold a key that is no str, with the hash of a name that idemptx looks
+    up: idemptx looks names up without hashing or comparing such a key, whose __eq__ is code of the application.
+    """
+    namespace: dict[object, object] = {'__call__': lambda self, request: user_scope(request)}
+    namespace[KeyObserved('__call__')] = None
+    namespace[KeyObserved('__signature__')] = None
+    namespace[KeyObserved('__wrapped__')] = None
+    with_odd_keys = type('WithOddKeys', (), namespace)()
+    vars(with_odd_keys)[KeyObserved('__wrapped__')] = None
+    vars(with_odd_keys)[KeyObserved('__signature__')] = None
+    READS.clear()
+
+    assert idempotent(InMemoryBackend(), key_scope=with_odd_keys) is not None
+    assert READS == Counter()
+
+
+PLACEHOLDER = getattr(functools, 'Placeholder', None)
+NEEDS_PLACEHOLDER = pytest.mark.skipif(PLACEHOLDER is None, reason='functools.Placeholder needs Python 3.14')
+
+
+@NEEDS_PLACEHOLDER
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'make_scope',
+    [
+        pytest.param(lambda: partial(scope_with_prefix, PLACEHOLDER, 'v2-'), id='placeholder-for-the-request'),
+        pytest.param(
+            lambda: partial(partial(scope_with_two_prefixes, PLACEHOLDER, 'a-'), PLACEHOLDER, 'b-'),
+            id='nested-placeholders',
+        ),
+        pytest.param(
+            lambda: partial(partial(scope_with_two_prefixes, PLACEHOLDER, 'a-'), second='b-'),
+            id='placeholder-then-keyword',
+        ),
+    ],
+)
+async def test_placeholder_of_a_partial_takes_the_request(make_scope):
+    """A functools.Placeholder leaves its position to the Request, and the values after it follow the Request."""
+    app, runs = user_app(InMemoryBackend(), 'async', key_scope=make_scope())
+
+    async with client_for(app) as http:
+        response = await http.post('/pay', headers=headers('alice'))
+
+    assert status(response) == 'new'
+    assert runs == {'alice': 1}
+
+
+@NEEDS_PLACEHOLDER
+@pytest.mark.parametrize(
+    ('make_value', 'message'),
+    [
+        pytest.param(
+            lambda: partial(scope_with_two_prefixes, PLACEHOLDER, 'a-'),
+            key_scope_check._ONE_PARAMETER,
+            id='placeholder-leaving-a-parameter',
+        ),
+        pytest.param(
+            lambda: partial(scope_with_two_prefixes, PLACEHOLDER, PLACEHOLDER, 'b-'),
+            key_scope_check._ONE_PARAMETER,
+            id='two-placeholders',
+        ),
+        pytest.param(
+            lambda: partial(scope_after_two_prefixes, PLACEHOLDER, 'b-'),
+            key_scope_check._ONE_PARAMETER,
+            id='placeholder-before-the-parameter-of-the-request',
+        ),
+        pytest.param(
+            lambda: partial(scope_with_option, PLACEHOLDER, Header()),
+            key_scope_check._BINDS_A_MARKER,
+            id='placeholder-then-header',
+        ),
+        pytest.param(
+            lambda: partial(scope_taking_one_argument, PLACEHOLDER, ReprObserved()),
+            key_scope_check._ONE_PARAMETER,
+            id='placeholder-then-too-many-with-a-repr-that-raises',
+        ),
+    ],
+)
+def test_placeholder_that_leaves_the_request_anything_but_its_only_parameter_is_refused(make_value, message):
+    value = make_value()
+    READS.clear()
+
+    with pytest.raises(TypeError) as raised:
+        idempotent(InMemoryBackend(), key_scope=value)
+
+    assert str(raised.value) == message
+    assert READS == Counter()
 
 
 FASTAPI_MARKERS = {

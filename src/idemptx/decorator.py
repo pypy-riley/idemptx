@@ -24,7 +24,7 @@ from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ._key_scope_check import check_key_scope
+from ._key_scope_check import check_key_scope, key_scope_name
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
 from .responses import (
@@ -58,13 +58,15 @@ bind them with ``functools.partial``, by keyword, e.g. ``partial(scope, prefix='
 prefix)``, or by position those before the Request, e.g. ``partial(scope, 'user-v1')`` for ``def scope(prefix,
 request)``.
 
-A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
-worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
-endpoints and dependencies in; a function that only reads ``request.state`` is best written as ``async def``. If the
-function returns an awaitable, it is awaited once. A Task or a Future it returns stays the application's: idemptx never
-cancels it, even when its request is cancelled, and retrieves an exception it raises, even once the request has stopped
-waiting for it, so that asyncio never hands it to the event loop's exception handler; a Future of another event loop
-fails the request. A coroutine it returns that has not started when its request is cancelled is closed.
+A coroutine function, or a callable whose call ends in one (a ``partial`` or a bound method of one, an object whose
+``__call__`` is one), runs on the event loop: idemptx reads that from the code of the function that the call ends in,
+when the decorator is applied. A plain function runs in a worker thread, at most 40 at a time per event loop, apart from
+the threadpool that Starlette runs plain-function endpoints and dependencies in; a function that only reads
+``request.state`` is best written as ``async def``. If the function returns an awaitable, it is awaited once. A Task or
+a Future it returns stays the application's: idemptx never cancels it, even when its request is cancelled, and retrieves
+an exception it raises, even once the request has stopped waiting for it, so that asyncio never hands it to the event
+loop's exception handler; a Future of another event loop fails the request. A coroutine it returns that has not started
+when its request is cancelled is closed.
 
 The scope must be a string that is not blank (empty or whitespace only) and that can be encoded as UTF-8: the same
 string for every attempt of a request, e.g. ``f'user-v1:{user.id}'`` for a user that a dependency verified and put in
@@ -1445,14 +1447,18 @@ def idempotent(
             another parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds aside: by
             position those before the request, or by keyword), whatever its default or annotation, so that a FastAPI
             marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would not resolve,
-            cannot be among them. Annotations are neither read nor evaluated. The call is followed to the code that
-            runs, through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the ``__call__``
-            of objects and ``staticmethod``, and must end in a Python function, whose parameters are read from its
-            code, or in a builtin written in C; each function that ``functools.wraps`` names and each Signature set as
-            ``__signature__`` on the way must take the request alone too. Also if what it cannot follow is on the way:
-            a callable object written in C, such as an ``lru_cache`` wrapper, a subclass of ``partial`` that overrides
-            ``__call__``, or a ``partial`` set as a class's ``__call__`` (``staticmethod(partial(...))`` is followed);
-            or if a ``partial`` or a method binds such a marker, by position or by keyword.
+            cannot be among them. Annotations are neither read nor evaluated, and no other code of the application
+            runs, such as a ``property``, a ``__repr__`` or a ``__hash__``. The call is followed to the code that runs,
+            through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the ``__call__`` of
+            objects and ``staticmethod``, and must end in a Python function, whose parameters are read from its code,
+            or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
+            ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request
+            alone too. Also if what it cannot follow is on the way: a builtin or another callable written in C, such
+            as ``len``, an ``lru_cache`` wrapper, ``operator.call`` or ``Context.run``; a ``__call__`` that a
+            ``property`` or another descriptor computes; a subclass of ``partial`` that overrides ``__call__``; a
+            ``partial`` set as a class's ``__call__`` (``staticmethod(partial(...))`` is followed); or a call that
+            leads back to itself, goes through more than 64 steps or binds more than 256 arguments. Or if a
+            ``partial`` or a method binds such a marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
@@ -1463,12 +1469,12 @@ def idempotent(
     of the exception or of the value returned, but without the scope, the exception's message, its traceback or the
     request's actual path.
     """
-    check_key_scope(key_scope)
+    # One resolution of key_scope's call says both whether it is accepted and whether it runs a coroutine function.
+    key_scope_is_async = check_key_scope(key_scope)
     if isinstance(signature_headers, str):
         raise TypeError('signature_headers must be a sequence of header names, not a string')
     _validate_options(key_ttl, lock_ttl, wait_timeout, on_cache_error)
-    key_scope_is_async = key_scope is not None and _is_async_callable(key_scope)
-    key_scope_name = getattr(key_scope, '__qualname__', type(key_scope).__qualname__)
+    scope_name = key_scope_name(key_scope)
 
     def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Any]]:
         is_async = _is_async_callable(func)
@@ -1495,7 +1501,7 @@ def idempotent(
             # Resolved once, before the signature is computed or the backend called, and outside the loop below:
             # waiting for the key or claiming it again never calls key_scope a second time.
             scope = (
-                await _resolve_key_scope(key_scope, key_scope_is_async, key_scope_name, request)
+                await _resolve_key_scope(key_scope, key_scope_is_async, scope_name, request)
                 if key_scope is not None
                 else None
             )
