@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:e89c0df1a302a43d7efbdd9ade7a75f3b3a8d599c927e2cfd2c798eb78e07814 -->
+<!-- source: README.md sha256:9be384080966f65b7aab63970df28f20228ac56423cabd4904594910c27d94e9 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -8,6 +8,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/pypy-riley/idemptx/ci.yml?branch=main&event=push&label=CI)](https://github.com/pypy-riley/idemptx/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush)
 [![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
+[![Downloads](https://img.shields.io/pepy/dt/idemptx?label=downloads)](https://pepy.tech/projects/idemptx)
 [![Python versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
