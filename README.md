@@ -293,15 +293,20 @@ raises `TypeError` when it is applied. Any other parameter is refused, whatever 
 `functools.partial` binds it: FastAPI does not resolve it, so a `Depends(...)`, a `Header()` or a pydantic `Field()` in
 it would stay the same for every request, and so would the scope. The same goes for a function behind `functools.wraps`,
 a bound method and its `__call__`, and the `__call__` of an object: idemptx follows the call to the function that runs
-and reads its parameters from its code, without reading or evaluating annotations. It refuses what it cannot follow: a
-callable object written in C, such as an `lru_cache` wrapper, a subclass of `partial` that overrides `__call__`, or a
-`partial` set as a class's `__call__` (write `staticmethod(partial(...))` instead). To give the function another value,
-such as a prefix, don't make it a parameter with a default: `def user_scope(request, prefix='user-v1')` is refused.
-Define the function in a closure instead, e.g. in a `def make_scope(prefix)` that returns it, or bind the value with
-`functools.partial`: by keyword, such as `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, or by
-position, such as `partial(scope, 'user-v1')` for `def scope(prefix, request)` (a parameter before the `Request` can
-only be bound by position). The `partial` must bind every parameter but the `Request`, and none of them to a
-`Depends(...)`, a `Header()` or any other value that FastAPI would resolve.
+and reads its parameters from its code, without reading or evaluating annotations or running any other code of yours,
+such as a `property` or a `__repr__`. It refuses what it cannot follow: a function or another callable object written in
+C, such as `len`, an `lru_cache` wrapper, or `operator.call` and `Context.run`, which would pass the `Request` on to
+code that idemptx cannot check (`operator.attrgetter`, `itemgetter` and `methodcaller` aside, which take the `Request`
+alone); a `__call__` that a `property` computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a
+class's `__call__` (write `staticmethod(partial(...))` instead); and a call that leads back to itself, or goes through
+more than 64 partials, methods, objects and wrappers. To call a function through one of these, make the call in a
+function of your own. To give the function another value, such as a prefix, don't make it a parameter with a default:
+`def user_scope(request, prefix='user-v1')` is refused. Define the function in a closure instead, e.g. in a
+`def make_scope(prefix)` that returns it, or bind the value with `functools.partial`: by keyword, such as
+`partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, or by position, such as `partial(scope, 'user-v1')`
+for `def scope(prefix, request)` (a parameter before the `Request` can only be bound by position). The `partial` must
+bind every parameter but the `Request`, and none of them to a `Depends(...)`, a `Header()` or any other value that
+FastAPI would resolve.
 
 With Starlette's `AuthenticationMiddleware`, the function can read `request.user`. Check that the user is
 authenticated and has an ID: an anonymous request has an `UnauthenticatedUser`, whose `display_name` is `''`, so
@@ -377,14 +382,16 @@ What to keep in mind:
   application it is mounted in (`FastAPI(dependencies=[...])`): declare the dependency that sets `request.state` on the
   sub-application or on its routes, or each of its requests with a key gets a `500`. Middleware does cover mounted
   applications.
-- **`async def`, unless it blocks.** An `async def` function runs on the event loop. A plain `def` function runs in a
-  worker thread, at most 40 at a time per event loop, apart from the threadpool that runs plain `def` endpoints and
-  dependencies. It cannot be interrupted: it keeps its thread until it returns, even once its request is cancelled, and
-  a request that an anyio cancel scope cancels ends only then. A function that only reads `request.state` or
-  `request.user` is best written as `async def`. If the function returns an awaitable, idemptx awaits it once. A `Task`
-  or a `Future` that it returns stays the application's: idemptx never cancels it, even when the request is cancelled. A
-  coroutine that it returns and that has not started when the request is cancelled is closed. It runs for each request
-  with a key, replays included, so keep it fast and free of side effects.
+- **`async def`, unless it blocks.** An `async def` function runs on the event loop, and so do a `partial` or a bound
+  method of one and an object whose `__call__` is one: idemptx reads that from the code of the function that the call
+  ends in. A plain `def` function runs in a worker thread, at most 40 at a time per event loop, apart from the
+  threadpool that runs plain `def` endpoints and dependencies. It cannot be interrupted: it keeps its thread until it
+  returns, even once its request is cancelled, and a request that an anyio cancel scope cancels ends only then. A
+  function that only reads `request.state` or `request.user` is best written as `async def`. If the function returns an
+  awaitable, idemptx awaits it once. A `Task` or a `Future` that it returns stays the application's: idemptx never
+  cancels it, even when the request is cancelled. A coroutine that it returns and that has not started when the request
+  is cancelled is closed. It runs for each request with a key, replays included, so keep it fast and free of side
+  effects.
 - **Privacy.** idemptx only hashes the scope into the key: it neither logs nor stores it. When the function fails
   (raises anything but an `HTTPException`, which reaches the client as it is and is not logged, or returns no valid
   scope), idemptx logs one error with the function's name, the HTTP method, the route's own path template, what went
