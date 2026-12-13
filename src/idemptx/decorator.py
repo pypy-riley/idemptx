@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable,
 from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, NoReturn, ParamSpec, TypeAlias, cast, overload
+from typing import Annotated, Any, Literal, NoReturn, ParamSpec, Protocol, TypeAlias, cast, overload
 
 import anyio
 import anyio.to_thread
@@ -265,10 +265,10 @@ async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, m
     return await _maybe_await(result)
 
 
-async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
+async def _run_in_backend_thread(func: Callable[[], Any], *, limiter: '_BackendLimiter | None' = None) -> Any:
     """
-    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of the backend limiter (see
-    _backend_limiter) until `func` returns, and returns its result.
+    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of `limiter`, by default the backend
+    limiter (see _backend_limiter), until `func` returns, and returns its result.
 
     anyio.to_thread.run_sync gives its limiter's token back as soon as it stops waiting, which a native Task.cancel()
     makes it do although the thread still runs `func`: a thread cannot be interrupted. A backend that stalls would then
@@ -279,7 +279,7 @@ async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
     If the current task runs work that its request may stop (see _Detached), the call is registered with it until it
     ends (see _DetachedState), so that stopping the work drops the call at once if it has not started.
     """
-    call = _BackendCall(func, _backend_limiter())
+    call = _BackendCall(func, _backend_limiter() if limiter is None else limiter)
     work = _current_detached.get()
     if work is not None:
         work.calls.add(call)
@@ -559,16 +559,23 @@ async def _wait_shielded(task: asyncio.Future[Any], timeout: float | None = None
     return cancellation
 
 
+class _Droppable(Protocol):
+    """A call that stopping the work it was made in drops (see _Detached.stop): _BackendCall, or another of the kind."""
+
+    def drop(self) -> None: ...
+
+
 class _DetachedState:
     """
     The sync backend calls that the task of a _Detached makes, registered while they run (see _run_in_backend_thread),
-    and whether the work was stopped. The task's context holds this, so it holds nothing that holds the task: the
-    context, and whatever the request's context variables hold, is freed with the task, without the cycle collector.
+    or other calls that stopping it drops, and whether the work was stopped. The task's context holds this, so it holds
+    nothing that holds the task: the context, and whatever the request's context variables hold, is freed with the
+    task, without the cycle collector.
     """
 
     def __init__(self) -> None:
         self.stopped = False
-        self.calls: set[_BackendCall] = set()
+        self.calls: set[_Droppable] = set()
 
 
 class _Detached:
