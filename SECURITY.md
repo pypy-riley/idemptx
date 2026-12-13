@@ -61,6 +61,11 @@ example:
   README), or although `key_scope` returns a different scope for the two requests, whatever `signature_headers` and
   `validate_signature` say (see
   [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope)).
+- **`@coalesce` hands a response to a request it should not**: to a request whose credentials or scope (`key_scope`)
+  differ from those of the request that ran the endpoint, except on a route with `public=True`; or to a request that
+  arrived once that response had already been handed out (see
+  [Coalescing concurrent requests without an Idempotency-Key](README.md#-coalescing-concurrent-requests-without-an-idempotency-key)).
+  Or `@coalesce` shares an exception, or a response with `Set-Cookie`, between requests.
 - **Secrets leak**: the raw `Idempotency-Key`, the scope that `key_scope` returns, or the value of a header in
   `signature_headers` such as `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the
   Redis keys it writes, where idemptx only puts hashes of them; or the message or the traceback of an exception that
@@ -83,6 +88,12 @@ Not vulnerabilities, so please open a normal issue if you think something should
   requests are in progress, authorization checks in the endpoint's body, which a replay does not run, or the raw
   `Idempotency-Key` passed on to a service that several scopes share, are not vulnerabilities in idemptx: the README
   warns against each of them.
+- **`@coalesce(public=True)` on a route whose responses depend on who asks**: `public=True` declares that they do
+  not, and leaves the credentials out of the key. Which routes are public is up to the application.
+- **Identity that `@coalesce` cannot see**: requests are kept apart by their headers, query, body and scope. An
+  identity that is in none of them, such as a client certificate (mTLS) or the client's address, or one in a header
+  left out with `ignore_headers` or in a query parameter that `key_func` drops, must be in the scope that `key_scope`
+  returns, as the README says.
 - **Unsupported setups**: those listed as not tested and not supported under
   [Redis Compatibility](README.md#-redis-compatibility) (Redis Cluster, Redis Sentinel, TLS, ...), and
   `InMemoryBackend` anywhere but in tests and local use.

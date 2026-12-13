@@ -22,6 +22,17 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
   flags of the function the call ends in: the decorator must not tell that itself (no `inspect.iscoroutinefunction` or
   unwrapping of partials on `key_scope`). It runs no code of the application: no annotation, property, `__repr__`,
   `__hash__` or `__eq__`.
+- `src/idemptx/coalescing.py`: the `@coalesce` decorator, which lets concurrent identical GET and HEAD requests
+  without an `Idempotency-Key` share one run of the endpoint within each event loop (the key of a request, the
+  registry of the requests that wait for one run, handing the run on, what may be shared). It imports the primitives
+  it needs from `decorator.py` rather than having copies of them. `@idempotent` checks, when it is applied, how it is
+  stacked with `@coalesce`, from the private attributes each sets on its wrapper, read on the function it is applied
+  to and on each function that a `__wrapped__` below it names (`_wrapped_chain`); `@coalesce` checks the same way that
+  it is above neither `@idempotent` nor itself. Attributes are read from each object's own `__dict__`
+  (`_own_attribute`), never through `getattr`, which a Mock answers for any name; a bound method (`types.MethodType`,
+  exactly) holds none itself, so they are read on the function it binds, its `__func__`, as Python reads them.
+  `@idempotent` refuses a method bound from `@coalesce`, whose endpoint it would call without the object the method is
+  bound to.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -119,6 +130,35 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
 Without `key_scope`, storage keys and Redis key names must stay byte-for-byte those of idemptx 0.3.0, so that
 processes of different versions share locks and responses and stored responses still replay after an upgrade.
 `tests/test_storage_keys.py` pins them: never change its expected values to make a change pass.
+
+### Coalescing
+
+`@coalesce` must never hand a request a response it should not get. Any change to its key, its registry, handing the
+run on, its deadlines or what it shares must keep these, and come with tests that prove them under concurrency:
+
+- A response never goes to a request with another key. The credentials (every header but those in `ignore_headers`,
+  which can never leave out `Authorization`, `Proxy-Authorization`, `Cookie`, `Host` and `X-API-Key`) and the scope of
+  `key_scope` are always in the key, unless `public=True`.
+- A response never goes to a request that arrived once another request had received it: a group of requests closes
+  when it leaves the registry (`_Registry.seal`, `_retire`), and a request that arrives from then on starts another
+  run. Only the request that drives a run closes it, once (`_retire`), and hands its role on (`_pass_drive`).
+- An exception is never shared, nor a response with `Set-Cookie`: each request that waited runs the endpoint itself.
+- A request with an `Idempotency-Key` header, even an empty one, never goes through coalescing, whatever the case of
+  the header's name: `@coalesce` reads the header lines of the ASGI scope without regard to case (`_header_lines`),
+  not `request.headers`, which finds lowercase names only. With `@idempotent` above `@coalesce`, `@idempotent` calls
+  the endpoint itself for a request with a non-empty key (`call_raw`), and the tests of `@idempotent` stay as they are.
+- A request cancelled before the endpoint starts never starts it, and hands its role on for free. anyio 4 does not
+  cancel a task whose wait is already over: it delivers the cancellation of a scope at the next await that checks for
+  it, so `_drive` and `direct` take it right before the endpoint starts (`checkpoint_if_cancelled`). Test it by
+  cancelling the moment what the request waits for is done, with a done callback (`cancel_once_settled` in
+  `tests/test_coalescing.py`), not by holding the request in a wait of its own, which anyio simply interrupts.
+- Each request has one deadline (`wait_timeout`), checked again when the response is handed out: a request whose
+  deadline passed runs the endpoint itself, and its response goes to no one else.
+- Tests of `@coalesce` live in `tests/test_coalescing.py` and `tests/test_coalescing_stacking.py`, with the helpers of
+  `tests/coalescing_helpers.py`. They order every step with events, gates and the hooks of `_Hooks`, never with
+  `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation sources (and
+  `BaseHTTPMiddleware`); and use the `coalescing_state` fixture, which checks at the end of each test that no group of
+  requests, slot or abandoned task is left over.
 
 ## Code style
 

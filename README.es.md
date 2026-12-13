@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:922c7c740a891db20addf7d86c0ae8401d3fcac211f8b0e54ea63be68040930b -->
+<!-- source: README.md sha256:0cbbed8f4a92966610e631fbae66fe23a519227831bf4fd9481d96835503bd77 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -27,6 +27,7 @@ Admite Redis como backend para la deduplicación, el bloqueo distribuido y el al
 - ⚡️ Backends síncronos y asíncronos, con detección automática
 - 🧠 Validación de la firma de la solicitud (método + ruta + consulta ordenada + cuerpo, además de los encabezados `Authorization` y `Cookie` por defecto)
 - 👥 `key_scope` opcional, que mantiene separadas las claves de distintos usuarios o inquilinos
+- 🤝 `@coalesce` opcional, que permite que solicitudes `GET` idénticas y concurrentes sin `Idempotency-Key` compartan una sola ejecución del endpoint
 - ⏳ Comportamiento configurable de `wait_timeout`
 - 🔁 Reproducción exacta de la respuesta desde la caché (bytes del cuerpo, código de estado y encabezados) para dict, list, modelos de Pydantic, rutas con `response_model` y cualquier `Response` que no sea de streaming
 - 🚫 Las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento puede tener éxito tras un error transitorio
@@ -300,6 +301,140 @@ import logging
 
 logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 ```
+
+---
+
+## 🤝 Agrupar solicitudes concurrentes sin Idempotency-Key
+
+### Qué hace y qué no hace
+
+`@coalesce()` hace que las solicitudes `GET` y `HEAD` idénticas y concurrentes sin `Idempotency-Key` compartan una sola ejecución del endpoint: mientras una de ellas lo ejecuta, las demás con la misma clave esperan, y cada una recibe una copia de su respuesta, en lugar de volver a ejecutar el endpoint. Es útil para un endpoint lento o costoso de ejecutar, como un informe o una llamada a otro servicio, cuando muchos clientes piden lo mismo al mismo tiempo. Se activa expresamente, ruta por ruta.
+
+- **No es idempotencia.** No se almacena nada en caché: una solicitud que llega una vez entregada la respuesta vuelve a ejecutar el endpoint. No puede impedir que una escritura, como un pago, ocurra dos veces; para eso, use `@idempotent`.
+- **Funciona en la medida de lo posible (best effort).** Cuando una respuesta no se puede compartir, el endpoint lanza una excepción, se agota el `wait_timeout` de una solicitud o ya se están agrupando `max_in_flight` claves, la solicitud ejecuta el endpoint por su cuenta. `@coalesce` nunca responde con un error propio.
+- **Las solicitudes se agrupan dentro de cada bucle de eventos**, es decir, por lo general, dentro de cada proceso de trabajo (worker): una solicitud que llega a otro proceso de trabajo ejecuta el endpoint allí.
+
+Para ver cuánto ahorra, establezca el nivel del logger `idemptx.coalescing` en `DEBUG`: registra una línea por cada grupo de solicitudes con la misma clave (una solicitud a la que no se unió ninguna otra forma un grupo por sí sola), cuando el grupo se cierra, con el método, la plantilla de ruta de la ruta, cuántas solicitudes esperaron, cuántas recibieron la respuesta compartida y cuántas veces se inició el endpoint para el grupo (más de una si se canceló la solicitud que lo ejecutaba), pero nada de las propias solicitudes. La proporción de solicitudes que recibieron la respuesta compartida, entre las que podían agruparse, es lo que ahorró; vigile también la latencia p95 y p99.
+
+### Ejemplo
+
+```python
+from fastapi import FastAPI, Request
+from idemptx import coalesce
+
+app = FastAPI()
+
+
+@app.get('/reports/{report_id}')
+@coalesce(ignore_headers=('traceparent', 'tracestate', 'x-request-id'))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+Las solicitudes concurrentes del mismo informe, con las mismas credenciales y los mismos encabezados salvo esos tres encabezados de trazas, ejecutan `build_report` una sola vez. Como con `@idempotent`, el endpoint necesita un parámetro anotado como `Request`, y puede ser `async def` o `def` normal.
+
+### Qué solicitudes son iguales
+
+Solo se agrupan las solicitudes `GET` y `HEAD`, y entre ellas no las que:
+
+- tienen un encabezado `Idempotency-Key`, aunque esté vacío;
+- tienen un encabezado `Range`, o uno condicional: `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` o `If-Range`;
+- tienen un cuerpo de tamaño desconocido (`Transfer-Encoding`) o de más de 64 KiB, o cuyo cuerpo leyó una dependencia en streaming;
+- cuyas dependencias cambiaron el `Response` temporal de FastAPI, p. ej., establecieron una cookie o un código de estado: cada solicitud tiene el suyo, que una respuesta compartida no llevaría (se registra una advertencia una vez por endpoint);
+- llaman al endpoint fuera de su ruta.
+
+Estas ejecutan el endpoint como lo harían sin el decorador. No se llama a `key_func` ni a `key_scope` para ellas, salvo cuando es el cuerpo lo que impide agrupar una solicitud: el cuerpo se lee después de llamar a ambas. Dos solicitudes que pueden agruparse son iguales cuando tienen la misma clave: el método (`GET` y `HEAD` se distinguen), el esquema, la ruta raíz, la ruta y la ruta sin procesar de la URL, la cadena de consulta sin procesar, todos los encabezados de la solicitud con sus valores en su orden, el ámbito que devuelve `key_scope` y el cuerpo, dentro de la misma aplicación y la misma ruta. Así, por defecto, las solicitudes con credenciales distintas (`Authorization`, `Cookie`, una clave de API, ...) nunca comparten una respuesta, ni tampoco las solicitudes que difieren en otros encabezados, como `User-Agent` o `Accept-Language`.
+
+**`ignore_headers`** deja encabezados fuera de la clave, como los encabezados de trazas, que difieren en cada solicitud e impedirían agrupar dos solicitudes cualesquiera: `traceparent`, `tracestate`, `baggage`, `x-request-id`, `x-amzn-trace-id`, `cf-ray`, `x-cloud-trace-context`, `sentry-trace`. Deje fuera solo los encabezados de los que no dependen sus respuestas. `authorization`, `proxy-authorization`, `cookie`, `host` y `x-api-key` no se pueden dejar fuera (`ValueError` al aplicar el decorador).
+
+**`key_scope`** recibe una función con el mismo contrato que `@idempotent(key_scope=...)`, descrito en [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope): las solicitudes con ámbitos distintos nunca comparten una respuesta. El ámbito divide las solicitudes; no las autoriza. Autentique y autorice en una dependencia, y haga que `key_scope` lea la identidad que esa dependencia verificó. Se llama una vez para cada solicitud que puede agruparse, después de `key_func`; una `HTTPException` que lance llega al cliente tal cual, y cualquier otra cosa que lance, o que devuelva y que no sea un ámbito válido, hace que la solicitud falle con un `500`, como con `@idempotent`. Con un ámbito, los encabezados siguen en la clave: los usuarios de un mismo inquilino cuyas credenciales difieren siguen sin compartir una respuesta.
+
+**`key_func`** recibe una función de la `Request`, síncrona o asíncrona como `key_scope`, cuyo resultado sustituye en la clave a la cadena de consulta sin procesar, p. ej., los parámetros de consulta ordenados, sin parámetros de seguimiento como `utm_source`. Sustituye la consulta y nada más: el método, la ruta, los encabezados, el ámbito y el cuerpo siguen en la clave. Si devuelve `None`, la solicitud ejecuta el endpoint por su cuenta. Debe devolver una cadena que no esté en blanco y que ocupe como máximo 4096 bytes en UTF-8, o `None`; sus errores se tratan como los de `key_scope`. Si las credenciales viajan en la consulta (`?api_key=...`), el resultado debe conservarlas.
+
+**`public=True`** declara que la respuesta no depende de quién la pide: de los encabezados, la clave solo contiene `Host`, `Accept`, `Accept-Encoding` y `Accept-Language`, de modo que las solicitudes de distintos usuarios y con credenciales distintas comparten la respuesta. Incluye dos protecciones: una respuesta `3xx`, cuyo `Location` puede diferir entre usuarios, y una respuesta con `Cache-Control: private` (se registra una advertencia una vez por endpoint) nunca se comparten. No se puede combinar con `key_scope`, ni con `ignore_headers` salvo que esté vacío (`TypeError`). Úselo solo para respuestas que son iguales para todos, como un catálogo público.
+
+**Identidad que no está en los encabezados.** Un certificado de cliente (mTLS), la dirección del cliente, un encabezado de identidad que añade un proxy y que usted dejó fuera con `ignore_headers`, o un token en la consulta que `key_func` descarta: las solicitudes que solo difieren en eso tienen la misma clave y comparten una respuesta. Incluya esa identidad en el ámbito con `key_scope`. idemptx no puede conocer todas las formas en que una aplicación identifica a sus clientes. Las solicitudes anónimas que son iguales en todos los aspectos se agrupan, como se pretende.
+
+### Qué respuestas se comparten
+
+La solicitud que ejecuta el endpoint recibe su propia respuesta, como sin el decorador. Las demás reciben una copia de ella solo si supera todas las comprobaciones siguientes; de lo contrario, cada una de ellas ejecuta el endpoint por su cuenta, todas a la vez. Una respuesta solo se comprueba cuando hay solicitudes esperándola: una que nadie esperaba se envía tal cual, sin advertencia.
+
+| Respuesta | Se comparte |
+|---|---|
+| Código de estado en `share_status_codes` (por defecto: `2xx` salvo `206`, y `5xx`) | Sí, si supera el resto |
+| `1xx` o `206`, diga lo que diga `share_status_codes`; `3xx` con `public=True` | Nunca |
+| `StreamingResponse`, `FileResponse` o una clase de respuesta que redefine `__call__` | No, con una advertencia |
+| Un cuerpo que no es `bytes`, `bytearray` ni `memoryview` | No, con una advertencia |
+| Una tarea `background` establecida en la propia respuesta | No, con una advertencia |
+| `Set-Cookie` | No, con una advertencia |
+| `Cache-Control: private` con `public=True` | No, con una advertencia |
+| `Vary: *`, o un `Vary` que nombra más de 16 encabezados | No |
+| Más de 64 líneas de encabezado | No |
+| Un `Content-Length` repetido o no válido, o, para `GET`, uno que no es la longitud del cuerpo | No |
+| Cuerpo y encabezados de más de `max_response_bytes` (por defecto: 256 KiB) | No |
+| Una excepción, `HTTPException` incluida | Nunca |
+
+Se registra una advertencia una vez por endpoint y motivo. `Vary` y `Content-Length` solo se comprueban si la respuesta los tiene; un `Content-Length` de más de 18 dígitos se considera no válido. Una clase de respuesta que solo redefine `render` sí se comparte. Cada solicitud recibe un `Response` propio con el mismo código de estado, los mismos encabezados y el mismo cuerpo, de modo que el middleware trata cada respuesta como de costumbre; una respuesta a `HEAD` conserva su `Content-Length`. Las tareas en segundo plano que el endpoint añade mediante un `BackgroundTasks` inyectado se ejecutan una vez, con la ejecución del endpoint; las que añaden las propias dependencias de cada solicitud se ejecutan para esa solicitud. Si la respuesta tiene un encabezado `Vary` que nombra encabezados que quedaron fuera de la clave (con `ignore_headers` o `public=True`), una solicitud cuyos valores de esos encabezados difieren de los de la solicitud que ejecutó el endpoint no la recibe, y ejecuta el endpoint por su cuenta.
+
+Una excepción nunca se comparte: cada solicitud que esperaba ejecuta el endpoint por su cuenta, y recibe su propia excepción si vuelve a fallar. Para evitar que cada solicitud en espera llame a un servicio upstream que está fallando, capture su error en el endpoint y devuelva usted mismo la respuesta de error: un `503` se comparte por defecto.
+
+```python
+@app.get('/rates')
+@coalesce()
+async def rates(request: Request) -> Response:
+    try:
+        return JSONResponse(await fetch_rates())
+    except UpstreamUnavailable:
+        return JSONResponse({'detail': 'Rates are unavailable'}, status_code=503)
+```
+
+### Espera, plazos y cancelación
+
+- **`wait_timeout`** (por defecto `None`, sin límite) es cuánto tiempo espera cada solicitud la respuesta de otra, contado desde que se une a las solicitudes con su clave. Cada solicitud tiene su propio plazo. Una solicitud cuyo plazo vence ejecuta el endpoint por su cuenta, y su respuesta no va a ninguna otra. Quedarse sin tiempo no produce ningún error propio, como un `503`: la solicitud recibe lo que devuelve su propia ejecución. El plazo solo limita la espera: nunca detiene un endpoint que se está ejecutando. Se comprueba de nuevo cuando se entrega la respuesta, de modo que una solicitud cuyo plazo venció justo antes ejecuta el endpoint por su cuenta en lugar de recibirla.
+- **La solicitud que ejecuta el endpoint puede ser cancelada**, por el servidor o por un ámbito de cancelación de anyio (un middleware de tiempo de espera, o `BaseHTTPMiddleware` cuando deja de esperar a `call_next`). Un endpoint `async def` se interrumpe entonces como sin el decorador, y la siguiente solicitud en espera lo ejecuta, con sus propias dependencias. Esto ocurre como máximo tres veces una vez que el endpoint ha empezado, de modo que el endpoint se ejecuta como máximo cuatro veces para un grupo de solicitudes; después, cada solicitud que siga esperando lo ejecuta por su cuenta. Una solicitud cancelada antes de que empezara el endpoint cede su lugar sin que cuente.
+- **Un endpoint `def` normal** no se puede interrumpir en su hilo de trabajo: una solicitud cancelada una vez que el hilo ha empezado espera a que el endpoint retorne, entrega su respuesta a las solicitudes que la esperan (en un máximo de 5 segundos; pasado ese tiempo, estas ejecutan el endpoint por su cuenta) y solo entonces termina. Una solicitud cuyo plazo vence mientras espera un hilo de trabajo, antes de que empezara el endpoint, no lo inicia: cede la ejecución y ejecuta el endpoint por su cuenta.
+- **`max_in_flight`** (por defecto `1024`, por endpoint y bucle de eventos) es cuántas claves distintas pueden agruparse a la vez, incluido un grupo de solicitudes que todavía está entregando su respuesta. Una solicitud con otra clave ejecuta entonces el endpoint por su cuenta; las solicitudes con una clave que ya se está agrupando siempre esperan. No limita cuántas solicitudes esperan por una misma clave.
+
+### Con `@idempotent`
+
+Para reproducir los reintentos que tienen una `Idempotency-Key` y agrupar las solicitudes concurrentes que no la tienen, apile los dos en este orden, y solo en este: la ruta, después `@idempotent(..., required=False)`, después `@coalesce(...)` y, por último, un endpoint `async def`.
+
+```python
+async def tenant_scope(request: Request) -> str:
+    return f'tenant-v1:{request.state.tenant_id}'
+
+
+@app.get('/orders')
+@idempotent(storage_backend=redis_backend, required=False, key_scope=tenant_scope)
+@coalesce(key_scope=tenant_scope)
+async def orders(request: Request) -> list[Order]:
+    return await list_orders(request.state.tenant_id)
+```
+
+- A una solicitud con una `Idempotency-Key` solo se le aplica `@idempotent`, exactamente como sin `@coalesce`: el bloqueo, la caché, `key_scope` y las respuestas `409` y `422`. A una solicitud sin ella solo se le aplica `@coalesce`, sin ninguna operación de bloqueo ni de caché. Para cada solicitud se llama como máximo a una de las dos funciones `key_scope`.
+- Con `required=True`, toda solicitud sin clave recibe un `400`, así que `@coalesce` nunca agrupa ninguna: se registra una advertencia al aplicar los decoradores.
+- Un encabezado `Idempotency-Key` vacío cuenta como ausencia de clave para `@idempotent` y como clave para `@coalesce`: con `required=True`, la solicitud recibe un `400`; con `required=False`, ni se almacena en caché ni se agrupa.
+- `@coalesce` encima de `@idempotent`, otro decorador entre ambos o un endpoint `def` normal debajo de los dos lanzan `TypeError` al aplicarse. Un decorador entre ambos se detecta si su envoltorio nombra la función que envuelve como `__wrapped__`, como hace `functools.wraps`; uno que no lo hace no se puede detectar, y tampoco se admite. En un método, aplique los dos decoradores en la clase, o los dos al método ya enlazado (`obj.method`): `@idempotent` aplicado a un método enlazado desde `@coalesce` también lanza `TypeError`, porque llamaría al endpoint sin el objeto al que está enlazado el método.
+
+### Frescura y alcance
+
+| Caso | Qué recibe una solicitud |
+|---|---|
+| Siempre | Nunca una respuesta que se entregó antes de que llegara la solicitud |
+| Una escritura mientras se ejecuta una lectura idéntica | La respuesta de esa lectura, que puede haber leído antes de la escritura |
+
+Un grupo de solicitudes se cierra cuando se entrega la respuesta de su ejecución: una solicitud que llega a partir de entonces inicia una ejecución nueva. Así, una respuesta tiene como máximo la antigüedad de una ejecución del endpoint. Una solicitud que llega mientras se ejecuta una idéntica recibe la respuesta de esa, aunque entretanto haya habido una escritura: eso es lo que significa agrupar. Para leer lo que un cliente acaba de escribir, envíe una solicitud que no se agrupe, p. ej., haciendo que `key_func` devuelva `None` para ella.
+
+Las solicitudes se agrupan por bucle de eventos. Con varios procesos de trabajo, cada uno ejecuta el endpoint una vez por cada grupo de solicitudes concurrentes que le llega.
+
+### Limitaciones de la agrupación
+
+- **Las solicitudes en espera conservan sus dependencias.** FastAPI resuelve las dependencias de un endpoint antes de que se ejecute el decorador, así que cada solicitud en espera retiene lo que abrieron sus dependencias con `yield`, como una conexión a la base de datos, hasta que termina, y lo sigue reteniendo si ejecuta el endpoint por su cuenta una vez vencido su plazo. Muchas solicitudes en espera pueden agotar un pool de conexiones. Si el endpoint toma una conexión de ese pool además de la que retiene su propia dependencia, puede quedarse esperando una que retienen las solicitudes en espera mientras estas lo esperan a él: nada avanza hasta que vence el tiempo de espera del pool o un `wait_timeout`. Limite cuántas solicitudes llegan a la vez al proceso de trabajo, establezca `wait_timeout` o tome la conexión en el endpoint en lugar de en una dependencia.
+- **Dependencias que cambian la respuesta.** Una solicitud cuyas dependencias establecen un código de estado, un encabezado o una cookie en el `Response` temporal de FastAPI no se agrupa.
+- **Las respuestas en streaming y de archivo** nunca se comparten.
+- **Las solicitudes con `Range` y las condicionales** nunca se agrupan.
+- **Cuerpos de las solicitudes.** Los 64 KiB solo deciden si una solicitud puede agruparse; no limitan la memoria. El cuerpo de una solicitud sin `Content-Length` (por HTTP/2, por ejemplo) se lee entero en memoria con `request.body()` antes de conocerse su tamaño. Limite el tamaño de los cuerpos de las solicitudes donde estas entran, en un proxy en el que confíe.
+- **Varios procesos de trabajo.** Cada proceso de trabajo agrupa solo sus propias solicitudes: con N procesos de trabajo, el endpoint puede ejecutarse N veces para una misma ráfaga de solicitudes idénticas.
 
 ---
 
