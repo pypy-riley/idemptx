@@ -7,20 +7,23 @@ worker thread of Starlette's threadpool).
 """
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import json
 import logging
+import operator
 import re
 import sys
 import threading
 import time
 import traceback
 import types
+import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial, wraps
+from functools import lru_cache, partial, wraps
 from typing import Annotated, Any
 from unittest.mock import Mock
 
@@ -1636,10 +1639,20 @@ class CallIsAStaticMethodWithMarker:
 class CallIsAPartial:
     """
     Python passes the instance to this partial first from 3.14 (a partial became a method descriptor), not before:
-    refused on every version, as it would not take the Request alone on all of them.
+    refused on every version, as what it is called with depends on the version.
     """
 
     __call__ = partial(user_scope)
+
+
+class CallIsAPartialTakingVariadicArguments:
+    """Takes the Request alone with the instance or without it: refused all the same, by the same rule."""
+
+    __call__ = partial(lambda request, *args: request)
+
+
+class CallIsAPartialTakingOnlyVariadicArguments:
+    __call__ = partial(lambda *args: args[-1])
 
 
 class CallIsAStaticPartial:
@@ -1678,6 +1691,99 @@ class CallIsACallableObjectWithAnOption:
 
 class CallIsABoundMethod:
     __call__ = ScopeMethods().scope
+
+
+PROXIED = TakesTheRequest()
+
+
+class PartialOverridingItsCall(partial):
+    """A partial whose __call__ runs code of its own: what it binds is not what it runs."""
+
+    def __call__(self, *args, **kwargs):
+        return scope_with_header_default(*args, **kwargs)
+
+
+class PartialOverridingItsCallWithAnUnreadableSignature(PartialOverridingItsCall):
+    __signature__ = 'not a signature'
+
+
+class CallIsAStaticOverridingPartial:
+    __call__ = staticmethod(PartialOverridingItsCall(user_scope))
+
+
+# A builtin written in C that calls what it gets: operator.call from Python 3.11, the same through a context before.
+CALL = getattr(operator, 'call', contextvars.Context().run)
+
+
+class PartialSubclass(partial):
+    """A subclass of partial that changes nothing of its call: followed as a partial."""
+
+
+class TenantBound:
+    """An object whose bound __call__ is passed itself: its method-wrapper calls the object, so its __call__ is read."""
+
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class ClaimsToBeAFunction:
+    """An object whose __class__ claims to be a function: its actual type, which runs, is read instead."""
+
+    @property  # type: ignore[misc]
+    def __class__(self):
+        return types.FunctionType
+
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class ClaimsToBeAPartial(ClaimsToBeAFunction):
+    @property  # type: ignore[misc]
+    def __class__(self):
+        return partial
+
+
+class EqualToEveryType(type):
+    """A metaclass whose classes compare equal to every type, builtin types included."""
+
+    def __eq__(cls, other):
+        return True
+
+    __hash__ = type.__hash__
+
+
+class EqualToABuiltin(metaclass=EqualToEveryType):
+    """Compares equal to the type of a builtin, and claims to take the Request: its __call__, which runs, is read."""
+
+    __signature__ = inspect.signature(user_scope)
+
+    def __call__(self, request: Request, x_tenant_id: str = Header()) -> str:
+        return f'tenant-v1:{x_tenant_id}'
+
+
+class ValueWhoseClassRaises:
+    """A value bound to key_scope whose __class__ raises: no FastAPI marker does, so it is not taken for one."""
+
+    @property  # type: ignore[misc]
+    def __class__(self):
+        raise LookupError(SECRET_ID)
+
+
+class SignatureRaises:
+    """A callable object whose __signature__ raises: inspect could not read it either, and its __call__ is read."""
+
+    @property
+    def __signature__(self):
+        raise LookupError(SECRET_ID)
+
+    def __call__(self, request: Request) -> str:
+        return user_scope(request)
+
+
+class CallOfAnotherType:
+    """An object whose type takes the call of a class, written in C: what it runs cannot be read."""
+
+    __call__ = type.__call__
 
 
 class CallIsABoundMethodTakingAnotherParameter:
@@ -1771,6 +1877,9 @@ NOT_A_CLASS = 'not a class'
 ONE_PARAMETER = 'key_scope must take the Request as its only parameter'
 BINDS_A_MARKER = 'key_scope is not a FastAPI dependency'
 TOO_DEEP = 'goes through more than 64'
+PARTIAL_AS_CALL = 'sets a functools.partial as its __call__'
+PARTIAL_SUBCLASS = 'subclass of functools.partial that overrides __call__'
+CANNOT_FOLLOW = 'whose code idemptx cannot read'
 
 # Python 3.13 warns that a partial used as __call__ will be bound to the instance, as it is from Python 3.14.
 PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial will be a method descriptor:FutureWarning')
@@ -1890,10 +1999,72 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
         pytest.param(
             lambda: partial(CallIsAStaticMethodWithAnOption()), ONE_PARAMETER, id='partial-of-call-with-an-option'
         ),
-        pytest.param(CallIsAPartial, ONE_PARAMETER, id='call-is-partial', marks=PARTIAL_AS_CALL_WARNS),
+        pytest.param(CallIsAPartial, PARTIAL_AS_CALL, id='call-is-partial', marks=PARTIAL_AS_CALL_WARNS),
         pytest.param(
-            CallIsAPartialWithMarker, ONE_PARAMETER, id='call-is-partial-with-marker', marks=PARTIAL_AS_CALL_WARNS
+            CallIsAPartialWithMarker, PARTIAL_AS_CALL, id='call-is-partial-with-marker', marks=PARTIAL_AS_CALL_WARNS
         ),
+        pytest.param(
+            CallIsAPartialTakingVariadicArguments,
+            PARTIAL_AS_CALL,
+            id='call-is-partial-taking-variadic-arguments',
+            marks=PARTIAL_AS_CALL_WARNS,
+        ),
+        pytest.param(
+            CallIsAPartialTakingOnlyVariadicArguments,
+            PARTIAL_AS_CALL,
+            id='call-is-partial-taking-only-variadic-arguments',
+            marks=PARTIAL_AS_CALL_WARNS,
+        ),
+        pytest.param(lambda: TenantBound().__call__.__call__, ONE_PARAMETER, id='method-wrapper-of-bound-call'),
+        pytest.param(lambda: scope_with_header_default.__call__, ONE_PARAMETER, id='method-wrapper-of-function'),
+        pytest.param(
+            lambda: ScopeMethods().scope_with_marker.__call__, ONE_PARAMETER, id='method-wrapper-of-bound-method'
+        ),
+        pytest.param(
+            lambda: partial(scope_taking_user_first, Header()).__call__,
+            BINDS_A_MARKER,
+            id='method-wrapper-of-partial-binding-header',
+        ),
+        pytest.param(
+            lambda: partial(scope_with_option, option=Header()).__call__,
+            BINDS_A_MARKER,
+            id='method-wrapper-of-partial-binding-header-by-keyword',
+        ),
+        pytest.param(lambda: TenantBound().__call__.__call__.__call__, ONE_PARAMETER, id='method-wrapper-twice'),
+        pytest.param(
+            lambda: vars(partial)['__call__'].__get__(PartialOverridingItsCall(user_scope)),
+            CANNOT_FOLLOW,
+            id='method-wrapper-of-call-the-type-overrides',
+        ),
+        pytest.param(lambda: PartialOverridingItsCall(user_scope), PARTIAL_SUBCLASS, id='partial-overriding-call'),
+        pytest.param(
+            lambda: PartialOverridingItsCallWithAnUnreadableSignature(user_scope),
+            PARTIAL_SUBCLASS,
+            id='partial-overriding-call-with-unreadable-signature',
+        ),
+        pytest.param(CallIsAStaticOverridingPartial, PARTIAL_SUBCLASS, id='call-is-static-overriding-partial'),
+        pytest.param(
+            lambda: PartialSubclass(scope_taking_user_first, Header()), BINDS_A_MARKER, id='partial-subclass-binding'
+        ),
+        pytest.param(lambda: PartialSubclass(scope_with_header_default), ONE_PARAMETER, id='partial-subclass'),
+        pytest.param(ClaimsToBeAFunction, ONE_PARAMETER, id='claims-to-be-a-function'),
+        pytest.param(ClaimsToBeAPartial, ONE_PARAMETER, id='claims-to-be-a-partial'),
+        pytest.param(EqualToABuiltin, ONE_PARAMETER, id='type-equal-to-a-builtin'),
+        pytest.param(CallOfAnotherType, CANNOT_FOLLOW, id='call-of-another-type'),
+        pytest.param(lambda: lru_cache(user_scope), CANNOT_FOLLOW, id='lru-cache-wrapper'),
+        pytest.param(lambda: weakref.proxy(PROXIED), CANNOT_FOLLOW, id='weakref-proxy'),
+        pytest.param(lambda: partial(CALL, scope_with_header_default), ONE_PARAMETER, id='call-in-c'),
+        pytest.param(
+            lambda: partial(contextvars.copy_context().run, scope_with_header_default),
+            ONE_PARAMETER,
+            id='context-run',
+        ),
+        pytest.param(
+            lambda: partial(CALL, partial(scope_taking_user_first, Header())),
+            BINDS_A_MARKER,
+            id='call-in-c-of-partial-binding-header',
+        ),
+        pytest.param(lambda: partial(operator.attrgetter('state'), 'extra'), ONE_PARAMETER, id='attrgetter-bound'),
         pytest.param(CallIsACallableObjectWithMarker, ONE_PARAMETER, id='call-is-callable-object-with-marker'),
         pytest.param(CallWrappedWithMarker, ONE_PARAMETER, id='call-wrapped-with-marker'),
         pytest.param(CallIsNotCallable, ONE_PARAMETER, id='call-is-none'),
@@ -1943,7 +2114,7 @@ PARTIAL_AS_CALL_WARNS = pytest.mark.filterwarnings('ignore:functools.partial wil
         pytest.param(
             CallIsAStaticKeywordPartialBindingDepends, BINDS_A_MARKER, id='call-is-keyword-partial-binding-depends'
         ),
-        pytest.param(CallIsAPartialBindingAMarker, BINDS_A_MARKER, id='call-is-partial-binding-header'),
+        pytest.param(CallIsAPartialBindingAMarker, PARTIAL_AS_CALL, id='call-is-partial-binding-header'),
         pytest.param(
             lambda: types.MethodType(scope_taking_user_first, Header()), BINDS_A_MARKER, id='method-bound-to-header'
         ),
@@ -2051,6 +2222,16 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(scope_with_unreadable_signature, id='function-with-unreadable-signature'),
         pytest.param(partial(scope_with_unreadable_signature), id='partial-of-function-with-unreadable-signature'),
         pytest.param(scope_wrapping_itself, id='function-wrapping-itself'),
+        pytest.param(user_scope.__call__, id='method-wrapper-of-function'),
+        pytest.param(ScopeMethods().scope.__call__, id='method-wrapper-of-bound-method'),
+        pytest.param(TakesTheRequest().__call__.__call__, id='method-wrapper-of-bound-call'),
+        pytest.param(partial(user_scope).__call__, id='method-wrapper-of-partial'),
+        pytest.param(PartialSubclass(user_scope), id='partial-subclass'),
+        pytest.param(PartialSubclass(scope_with_prefix, prefix='v2-'), id='keyword-partial-subclass'),
+        pytest.param(partial(CALL, user_scope), id='call-in-c'),
+        pytest.param(partial(scope_with_option, option=ValueWhoseClassRaises()), id='binds-a-value-whose-class-raises'),
+        pytest.param(SignatureRaises(), id='signature-raises'),
+        pytest.param(partial(contextvars.copy_context().run, user_scope), id='context-run'),
         *[
             pytest.param(scope, id=f'future-{name}')
             for name, scope in key_scope_markers.SCOPES_TAKING_THE_REQUEST_ALONE.items()
@@ -2065,6 +2246,22 @@ async def test_functions_that_take_the_request_alone_are_accepted(scope):
 
     assert status(response) == 'new'
     assert runs == {'alice': 1}
+
+
+@pytest.mark.parametrize(
+    'scope',
+    [
+        pytest.param(operator.attrgetter('state.user'), id='attrgetter'),
+        pytest.param(operator.itemgetter('x-user'), id='itemgetter'),
+        pytest.param(operator.methodcaller('json'), id='methodcaller'),
+        pytest.param(partial(operator.attrgetter('state')), id='partial-of-attrgetter'),
+        pytest.param(len, id='builtin-function'),
+        pytest.param(str.upper, id='method-descriptor'),
+    ],
+)
+def test_builtins_written_in_c_that_take_one_argument_are_accepted(scope):
+    """What a builtin written in C runs calls nothing but what it gets: its signature is checked, when it has one."""
+    assert idempotent(InMemoryBackend(), key_scope=scope) is not None
 
 
 def test_builtin_without_a_signature_is_accepted():
@@ -2237,24 +2434,28 @@ async def test_lazily_evaluated_annotations_of_the_request_are_accepted():
         assert runs == {'alice': 1}, name
 
 
-def test_what_a_signature_claims_is_read_even_with_names_imported_only_for_type_checking():
+@pytest.mark.skipif(sys.version_info < (3, 14), reason='annotations are evaluated lazily from Python 3.14')
+@pytest.mark.asyncio
+async def test_annotations_are_never_evaluated_to_check_or_call_key_scope():
     """
-    The signatures that inspect reads for key_scope are checked too, with the names in their annotations that cannot be
-    resolved left as forward references: on Python 3.14+, inspect would raise NameError, and the claim go unchecked.
+    On Python 3.14+, an annotation is code that runs when something asks for it: idemptx never does, to check key_scope
+    when it is applied nor to call it, whether key_scope is accepted or refused.
     """
-    modules = [key_scope_markers]
-    if sys.version_info >= (3, 14):
-        modules.append(key_scope_deferred)
+    assert key_scope_deferred.ANNOTATIONS_EVALUATED == 0
+    for name, scope in key_scope_deferred.COUNTED_SCOPES_WITH_OTHER_PARAMETERS.items():
+        with pytest.raises(TypeError, match=re.escape(ONE_PARAMETER)):
+            idempotent(InMemoryBackend(), key_scope=scope)
+        assert key_scope_deferred.ANNOTATIONS_EVALUATED == 0, name
+    for name, scope in key_scope_deferred.COUNTED_SCOPES_TAKING_THE_REQUEST_ALONE.items():
+        app, runs = user_app(InMemoryBackend(), 'async', key_scope=scope)
+        async with client_for(app) as http:
+            response = await http.post('/pay', headers=headers('alice'))
+        assert status(response) == 'new', name
+        assert key_scope_deferred.ANNOTATIONS_EVALUATED == 0, name
 
-    for module in modules:
-        for name, scope in module.SCOPES_WITH_OTHER_PARAMETERS.items():
-            claims = key_scope_check._claimed_signatures(scope)
-            assert len(claims) == 2, name
-            assert not any(key_scope_check._takes_the_request_alone(claim) for claim in claims), name
-        for name, scope in module.SCOPES_TAKING_THE_REQUEST_ALONE.items():
-            claims = key_scope_check._claimed_signatures(scope)
-            assert len(claims) == 2, name
-            assert all(key_scope_check._takes_the_request_alone(claim) for claim in claims), name
+    # The counter counts: reading the annotations evaluates them.
+    inspect.get_annotations(key_scope_deferred.counted_request_alone)
+    assert key_scope_deferred.ANNOTATIONS_EVALUATED == 2
 
 
 def test_key_scope_type_alias_is_exported():

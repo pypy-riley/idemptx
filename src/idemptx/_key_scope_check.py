@@ -1,41 +1,48 @@
 """
 The check that `@idempotent` runs on `key_scope` when it is applied: that key_scope is a function that takes the Request
-as its only parameter, but for those that a partial binds by keyword.
+as its only parameter, but for those that a partial binds.
 
 idemptx calls key_scope with the Request alone and, unlike FastAPI for a dependency, resolves none of its parameters. A
 parameter with Depends(...), Header(), a pydantic Field() or another FastAPI marker as its default or in Annotated[...]
 would keep the marker as its value, the same for every request, and so would a scope built from it. Rather than read
 annotations, which can say that in more ways than a check could follow (aliases, strings, names imported only for type
 checking), the check refuses every parameter but the one the Request goes to, whatever its default or annotation, unless
-a partial binds it by keyword: idemptx then never leaves it to its default, and the value bound is checked instead. It
-looks at the code that runs, not only at what a signature claims, and each of these must be callable with one positional
-argument, with no other named parameter but those bound by keyword (*args and **kwargs are fine):
+a partial binds it: by position the parameters before the Request, or by keyword. idemptx then never leaves it to its
+default, and the value bound is checked instead.
 
-- the signature inspect reads for key_scope, as it is and as functools.wraps describes it, with the names in its
-  annotations that cannot be resolved left as forward references, when inspect can read it, and unless a callable object
-  on the way has a `__call__` that is not a plain function (a classmethod, a staticmethod, a partial, another callable
-  object...): inspect on Python 3.10 reads such a `__call__` without its first parameter, and the code alone decides for
-  it then, on every version of Python;
-- the signature that the code of each function behind key_scope declares (not its `__signature__`), with what is bound
-  on the way: through partials and what they bind, bound methods, the `__call__` of callable objects in its every form,
-  and each function of a `__wrapped__` chain.
+The rule: calling key_scope(request) is followed step by step, from the actual type of each object on the way (never
+its `__class__`), and each step must be one whose call the check can follow:
 
-No value that a partial (by position or by keyword) or a method binds on the way may be a FastAPI marker, and nothing on
-the way may be a class. A builtin whose signature cannot be read is called as it is. The messages of the TypeErrors hold
-no repr of key_scope or of what it binds.
+- a functools.partial, with what it binds, read from the partial itself; a subclass that overrides `__call__` is
+  refused;
+- a bound method, with the object it binds;
+- the `__call__` method-wrapper of an object, to that object, if it is the call that the object's type uses;
+- a staticmethod, to its function;
+- an object whose class defines `__call__` in Python, bound as Python binds it (a method to the object, a classmethod
+  to its class, a staticmethod not at all); a partial set as `__call__` itself is refused, since Python 3.14 and later
+  bind it to the object and earlier versions do not: `staticmethod(partial(...))` says which is meant.
+
+It must end in a Python function, whose parameters are read from its code object with what is bound on the way (never
+from its annotations, which are neither read nor evaluated), or in a builtin written in C (a builtin function or method,
+a method descriptor, a slot wrapper or method-wrapper, or an operator.attrgetter, itemgetter or methodcaller), whose
+signature is checked when inspect can read one. A callable that such a builtin gets, which it may call with the Request
+(operator.call, Context.run), is checked as a key_scope of its own. Anything else is refused: what the call of another
+C type runs cannot be read. On top of that, each function that functools.wraps names (`__wrapped__`) and each Signature
+set as `__signature__` on the way is checked the same way: a claim can refuse what the code takes, never accept it.
+
+Each of these must be callable with one positional argument, with no other named parameter but those bound on the way
+(*args and **kwargs are fine). No value that a partial or a method binds on the way may be a FastAPI marker, and nothing
+on the way may be a class. The messages of the TypeErrors hold no repr of key_scope or of what it binds.
 """
 
 import inspect
-import sys
+import operator
 import types
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from fastapi import params
-
-if sys.version_info >= (3, 14):
-    import annotationlib
 
 # What FastAPI resolves for a dependency's parameters: Depends and Security (a subclass of Depends), and FieldInfo, the
 # class of Path, Query, Header, Cookie, Body, Form and File (through params.Param and params.Body) and of a bare
@@ -47,11 +54,26 @@ FASTAPI_MARKERS: tuple[type, ...] = (params.Depends, params.FieldInfo)  # type: 
 # Calls followed at most (partials, methods, __call__ and __wrapped__), against cycles.
 _MAX_STEPS = 64
 
-# From Python 3.14, inspect.signature() evaluates annotations when it reads them, and raises NameError for a name
-# imported only for type checking unless asked for FORWARDREF, which makes such a name a ForwardRef.
-_SIGNATURE_OPTIONS: dict[str, Any] = {}
-if sys.version_info >= (3, 14):
-    _SIGNATURE_OPTIONS['annotation_format'] = annotationlib.Format.FORWARDREF
+# Builtins written in C: what they run is C code, which calls nothing but what they get.
+_C_FUNCTIONS = (
+    types.BuiltinFunctionType,
+    types.MethodDescriptorType,
+    types.WrapperDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.MethodWrapperType,
+)
+# Callable objects of C types that call nothing they hold, and the signature of their call, which inspect cannot read.
+_C_GETTERS = (operator.attrgetter, operator.itemgetter, operator.methodcaller)
+_ONE_ARGUMENT = inspect.Signature([inspect.Parameter('obj', inspect.Parameter.POSITIONAL_ONLY)])
+
+# Read through the descriptors of the C types themselves: whatever a subclass or a metaclass defines under these names,
+# they give what Python uses to call the object.
+_PARTIAL_FIELDS = tuple(vars(partial)[name] for name in ('func', 'args', 'keywords'))
+_STATIC_FUNCTION = vars(staticmethod)['__func__']
+_STATIC_CALL = vars(staticmethod)['__call__']
+_TYPE_MRO = type.__dict__['__mro__']
+_TYPE_DICT = type.__dict__['__dict__']
+_TYPE_NAME = type.__dict__['__name__']
 
 _NAMED = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 _MISSING = object()
@@ -66,11 +88,11 @@ _NOT_A_CLASS = (
 )
 _ONE_PARAMETER = (
     'key_scope must take the Request as its only parameter (it may also take *args, **kwargs and parameters that a '
-    'functools.partial binds by keyword): idemptx calls it with the Request alone and resolves none of its other '
-    'parameters, so one with Depends(...), Header(...) or another FastAPI parameter as its default or in '
-    'Annotated[...] would stay the same for every request. Have a dependency put the verified identity in '
-    'request.state and read it there, and give key_scope any other value through a closure, or bind it by keyword '
-    'with functools.partial.'
+    'functools.partial binds: by position those before the Request, or by keyword): idemptx calls it with the Request '
+    'alone and resolves none of its other parameters, so one with Depends(...), Header(...) or another FastAPI '
+    'parameter as its default or in Annotated[...] would stay the same for every request. Have a dependency put the '
+    'verified identity in request.state and read it there, and give key_scope any other value through a closure, or '
+    'bind it with functools.partial.'
 )
 _BINDS_A_MARKER = (
     'key_scope is not a FastAPI dependency: a partial or a method binds Depends(...), Header(...) or another FastAPI '
@@ -81,6 +103,24 @@ _TOO_DEEP = (
     f'key_scope cannot be checked: it goes through more than {_MAX_STEPS} partials, methods, callable objects or '
     'wrappers. Pass a plain function.'
 )
+_PARTIAL_SUBCLASS = (
+    'key_scope cannot be checked: it goes through a subclass of functools.partial that overrides __call__, whose code '
+    'is not what the partial binds. Pass a plain function, or a functools.partial itself.'
+)
+_PARTIAL_AS_CALL = (
+    'key_scope cannot be checked: a class on the way sets a functools.partial as its __call__, which Python 3.14 and '
+    'later call with the instance first, and earlier versions without it. Write staticmethod(partial(...)) to call it '
+    'without the instance, or define __call__ as a method.'
+)
+_CANNOT_FOLLOW = (
+    'key_scope cannot be checked: calling it runs a callable object written in C, or the call of another type, whose '
+    'code idemptx cannot read. Pass a plain function, a functools.partial of one, a bound method, or an instance whose '
+    'class defines __call__.'
+)
+
+
+class _Refused(Exception):
+    """Raised while following key_scope, to refuse it with its message."""
 
 
 def check_key_scope(key_scope: object) -> None:
@@ -88,24 +128,38 @@ def check_key_scope(key_scope: object) -> None:
     if key_scope is None:
         return
     # Before the check for callable: Depends(...) is not callable, and deserves its own message.
-    if isinstance(key_scope, params.Depends):  # Security(...) too
+    if issubclass(type(key_scope), params.Depends):  # Security(...) too
         raise TypeError(_NOT_DEPENDS)
-    if inspect.isclass(key_scope):
+    if issubclass(type(key_scope), type):
         raise TypeError(_NOT_A_CLASS)
     if not callable(key_scope):
         raise TypeError(
             'key_scope must be a function that receives the Request and returns the scope, '
-            f'got an object of type {type(key_scope).__name__}.'
+            f'got an object of type {_TYPE_NAME.__get__(type(key_scope))}.'
         )
-    code = _CodeBehind(key_scope)
-    if any(isinstance(value, FASTAPI_MARKERS) for value in code.bound_values):
-        raise TypeError(_BINDS_A_MARKER)
-    if code.calls_a_class:
-        raise TypeError(_NOT_A_CLASS)
-    claims = [] if code.has_a_call_inspect_may_misread else _claimed_signatures(key_scope)
-    signatures = [*(_without(code.keywords, claim) for claim in claims), *code.signatures]
-    if not all(signature is not None and _takes_the_request_alone(signature) for signature in signatures):
-        raise TypeError(_ONE_PARAMETER)
+    try:
+        code = _CodeBehind(key_scope)
+    except _Refused as refused:
+        message = str(refused)
+    else:
+        if any(_is_marker(value) for value in code.bound_values):
+            raise TypeError(_BINDS_A_MARKER)
+        if code.calls_a_class:
+            raise TypeError(_NOT_A_CLASS)
+        if all(signature is not None and _takes_the_request_alone(signature) for signature in code.signatures):
+            return
+        message = _ONE_PARAMETER
+    raise TypeError(message)
+
+
+def _is_marker(value: object) -> bool:
+    """Whether value is a FastAPI marker, from its actual type, or claims to be one through `__class__`."""
+    if issubclass(type(value), FASTAPI_MARKERS):
+        return True
+    try:
+        return isinstance(value, FASTAPI_MARKERS)
+    except Exception:  # its __class__ raises: no FastAPI marker does
+        return False
 
 
 def _without(keywords: Collection[str], signature: inspect.Signature) -> inspect.Signature:
@@ -131,23 +185,6 @@ def _takes_the_request_alone(signature: inspect.Signature) -> bool:
     return any(parameter.kind is inspect.Parameter.VAR_POSITIONAL for parameter in parameters)
 
 
-def _claimed_signatures(key_scope: Callable[..., Any]) -> list[inspect.Signature]:
-    """
-    The signatures inspect reads for key_scope, as it is and as functools.wraps describes it, with the names in their
-    annotations that cannot be resolved left as forward references. One that inspect cannot read, such as a
-    `__signature__` that is not a Signature, is left out, and that is safe: what a signature claims is never called, and
-    the signatures of the code that runs, which _CodeBehind reads from `__code__` and the arguments bound on the way,
-    decide whether key_scope takes the Request alone.
-    """
-    signatures = []
-    for follow_wrapped in (False, True):
-        try:
-            signatures.append(inspect.signature(key_scope, follow_wrapped=follow_wrapped, **_SIGNATURE_OPTIONS))
-        except Exception:  # ValueError, TypeError, or whatever a broken __signature__ or annotation raises
-            continue
-    return signatures
-
-
 class _Call(NamedTuple):
     """A callable, and what it gets besides the Request: arguments before it, and keywords."""
 
@@ -159,19 +196,16 @@ class _Call(NamedTuple):
 class _CodeBehind:
     """
     What calling key_scope(request) runs, followed through partials, bound methods, the `__call__` of callable objects
-    and `__wrapped__` chains, with the arguments bound on the way.
+    and `__wrapped__` chains, with the arguments bound on the way (the rule is in the docstring of this module).
+    Raises _Refused for a step that cannot be followed.
     """
 
     def __init__(self, key_scope: object) -> None:
-        # The signature of each function on the way, and of each builtin whose signature can be read, with the
-        # arguments bound on the way to it; None where they do not fit, or where it cannot be called.
+        # The signature of each function, builtin and claim on the way, with the arguments bound on the way to it; None
+        # where they do not fit it, or where it cannot be called.
         self.signatures: list[inspect.Signature | None] = []
         self.bound_values: list[object] = []
-        self.keywords: set[str] = set()  # the names that partials on the way bind by keyword
         self.calls_a_class = False
-        # Whether a callable object on the way has a __call__ that is not a plain function: Python 3.10's
-        # inspect.signature() drops its first parameter, the Request, and would refuse it there alone.
-        self.has_a_call_inspect_may_misread = False
         self._followed: list[_Call] = []  # kept alive while following, so that no id in _seen is reused
         self._seen: set[tuple[object, ...]] = set()
         self._pending = [_Call(key_scope, (), {})]
@@ -182,39 +216,72 @@ class _CodeBehind:
         if not self._first_time(call):
             return
         target, args, kwargs = call
+        cls = type(target)
         if not callable(target):
             self.signatures.append(None)
-        elif inspect.isclass(target):
+        elif issubclass(cls, type):
             self.calls_a_class = True
-        elif isinstance(target, partial) and type(target).__call__ is partial.__call__:
-            # Called with what it binds first, and what it binds by keyword unless the call passes it.
-            self.bound_values.extend((*target.args, *target.keywords.values()))
-            self.keywords.update(target.keywords)
-            self._pending.append(_Call(target.func, (*target.args, *args), {**target.keywords, **kwargs}))
-        elif isinstance(target, types.MethodType):
-            self.bound_values.append(target.__self__)
-            self._pending.append(_Call(target.__func__, (target.__self__, *args), kwargs))
+        elif cls is types.MethodType:
+            # What a bound method claims is its function's, checked there with the object bound.
+            method = cast(types.MethodType, target)
+            self.bound_values.append(method.__self__)
+            self._pending.append(_Call(method.__func__, (method.__self__, *args), kwargs))
         else:
-            self._follow_code(target, args, kwargs)
+            self._follow_call(target, args, kwargs)
+            self._follow_claims(target, args, kwargs)
 
-    def _follow_code(self, target: Callable[..., Any], args: tuple[object, ...], kwargs: dict[str, object]) -> None:
-        if inspect.isfunction(target):
+    def _follow_call(self, target: Any, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        cls = type(target)
+        if issubclass(cls, partial):
+            self._follow_partial(target, args, kwargs)
+        elif cls is types.FunctionType:
             self.signatures.append(_code_signature(target, args, kwargs))
+        elif cls is types.MethodWrapperType and target.__name__ == '__call__':
+            # obj.__call__ for a type whose call is written in C: calling it calls obj, if it is the call that the
+            # type of obj uses, not one that the type overrides.
+            if _call_attribute(target.__self__) is not _class_dict(target.__objclass__).get('__call__', _MISSING):
+                raise _Refused(_CANNOT_FOLLOW)
+            self._pending.append(_Call(target.__self__, args, kwargs))
+        elif any(cls is c_type for c_type in _C_FUNCTIONS):
+            self.signatures.extend(_builtin_signature(target, args, kwargs))
+            # A builtin may call what it gets with the Request: operator.call(func, request), Context.run(func, request).
+            for value in (getattr(target, '__self__', None), *args, *kwargs.values()):
+                if callable(value):
+                    self._pending.append(_Call(value, (), {}))
+        elif any(cls is c_type for c_type in _C_GETTERS):
+            self.signatures.append(_fit(_ONE_ARGUMENT, args, kwargs))
+        elif issubclass(cls, staticmethod) and _call_attribute(target) is _STATIC_CALL:
+            self._pending.append(_Call(_STATIC_FUNCTION.__get__(target), args, kwargs))
         else:
-            attribute = _call_attribute(target)
-            if attribute is not _MISSING and not isinstance(
-                attribute, types.FunctionType | types.WrapperDescriptorType
-            ):
-                self.has_a_call_inspect_may_misread = True
-            try:
-                calls = _calls_of(target, attribute)
-            except Exception:  # binding its __call__ raises, and so would calling it
-                self.signatures.append(None)
-                calls = []
-            if calls is None:
-                self.signatures.extend(_builtin_signature(target, args, kwargs))
-            else:
-                self._pending.extend(_Call(call, args, kwargs) for call in calls)
+            self._follow_call_attribute(target, args, kwargs)
+
+    def _follow_partial(self, target: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        if any('__call__' in _class_dict(base) for base in _mro(type(target)) if base is not partial):
+            raise _Refused(_PARTIAL_SUBCLASS)
+        func, bound_args, keywords = (field.__get__(target) for field in _PARTIAL_FIELDS)
+        # Called with what it binds first, and what it binds by keyword unless the call passes it.
+        self.bound_values.extend((*bound_args, *keywords.values()))
+        self._pending.append(_Call(func, (*bound_args, *args), {**keywords, **kwargs}))
+
+    def _follow_call_attribute(self, target: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        attribute = _call_attribute(target)
+        if attribute is _MISSING or issubclass(type(attribute), types.WrapperDescriptorType):
+            raise _Refused(_CANNOT_FOLLOW)  # a call written in C
+        if issubclass(type(attribute), partial):
+            raise _Refused(_PARTIAL_AS_CALL)
+        bind = _special_method(type(attribute), '__get__')
+        try:
+            call = attribute if bind is _MISSING else cast(Any, bind).__get__(attribute)(target, type(target))
+        except Exception:  # binding its __call__ raises, and so would calling it
+            self.signatures.append(None)
+            return
+        self._pending.append(_Call(call, args, kwargs))
+
+    def _follow_claims(self, target: object, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
+        """Checks the Signature that target's `__signature__` claims, and follows what functools.wraps names."""
+        claim = _explicit_signature(target)
+        if claim is not None:
+            self.signatures.append(_fit(claim, args, kwargs))
         wrapped = _wrapped(target)
         if wrapped is not None:
             # What a wrapper calls is not visible: functools.wraps says what it stands for, called as it is.
@@ -225,69 +292,91 @@ class _CodeBehind:
         if key in self._seen:
             return False
         if len(self._followed) >= _MAX_STEPS:
-            raise TypeError(_TOO_DEEP)
+            raise _Refused(_TOO_DEEP)
         self._seen.add(key)
         self._followed.append(call)
         return True
+
+
+def _mro(cls: type) -> tuple[type, ...]:
+    return cast(tuple[type, ...], _TYPE_MRO.__get__(cls))
+
+
+def _class_dict(cls: type) -> Mapping[str, object]:
+    return cast(Mapping[str, object], _TYPE_DICT.__get__(cls))
+
+
+def _special_method(cls: type, name: str) -> object:
+    """
+    What cls defines under name, looked up as Python looks up a special method, in the classes of its MRO and not in its
+    metaclass, or _MISSING.
+    """
+    return next((_class_dict(base)[name] for base in _mro(cls) if name in _class_dict(base)), _MISSING)
+
+
+def _call_attribute(obj: object) -> object:
+    """The `__call__` that the class of obj defines (`__call__ = None` is found too, and is not callable), or _MISSING."""
+    return _special_method(type(obj), '__call__')
+
+
+def _signature_holder(signature: inspect.Signature) -> Callable[..., None]:
+    """A function that inspect reads as having signature: its annotations are values already, never evaluated."""
+
+    def holder(*args: object, **kwargs: object) -> None:
+        pass
+
+    holder.__signature__ = signature  # type: ignore[attr-defined]
+    return holder
+
+
+def _fit(signature: inspect.Signature, args: tuple[object, ...], kwargs: dict[str, object]) -> inspect.Signature | None:
+    """
+    signature with args and kwargs bound as a partial binds them, and without the parameters bound by keyword; None if
+    they do not fit it.
+    """
+    try:
+        return _without(kwargs, inspect.signature(partial(_signature_holder(signature), *args, **kwargs)))
+    except (TypeError, ValueError):
+        return None
 
 
 def _code_signature(
     function: types.FunctionType, args: tuple[object, ...], kwargs: dict[str, object]
 ) -> inspect.Signature | None:
     """
-    The signature that the code of function declares, without its `__signature__`, its `__wrapped__` or its annotations
-    (which Python 3.14+ would evaluate), with args and kwargs bound as a partial binds them, and without the parameters
-    bound by keyword; None if they do not fit it.
+    The signature that the code of function declares, with args and kwargs bound as a partial binds them, and without
+    the parameters bound by keyword; None if they do not fit it. Read from a function made of its code alone, without
+    its `__signature__`, its `__wrapped__`, its defaults or its annotations, which are neither read nor evaluated.
     """
-    code_only = types.FunctionType(function.__code__, function.__globals__, closure=function.__closure__)
-    try:
-        return _without(kwargs, inspect.signature(partial(code_only, *args, **kwargs)))
-    except ValueError:
-        return None
-
-
-def _call_attribute(obj: object) -> object:
-    """
-    The `__call__` that the class of obj defines, looked up on the class as Python looks up special methods (`__call__
-    = None` is found too, and is not callable), or _MISSING.
-    """
-    return next((vars(cls)['__call__'] for cls in type(obj).__mro__ if '__call__' in vars(cls)), _MISSING)
-
-
-def _calls_of(obj: object, attribute: object) -> list[object] | None:
-    """
-    What calling obj runs: attribute, the `__call__` that its class defines, bound as Python binds it (a method to obj,
-    a classmethod to its class, a staticmethod not at all), or None if its class is written in C. A partial binds like
-    a method only from Python 3.14, where it became a method descriptor: it is followed both bound and not, so that the
-    same key_scope is accepted or refused on every version of Python.
-    """
-    if attribute is _MISSING or isinstance(attribute, types.WrapperDescriptorType):
-        return None
-    if isinstance(attribute, partial):
-        return [attribute, types.MethodType(attribute, obj)]
-    bind = getattr(type(attribute), '__get__', None)
-    return [attribute if bind is None else bind(attribute, obj, type(obj))]
+    code_only = types.FunctionType(function.__code__, {}, closure=function.__closure__)
+    return _fit(inspect.signature(code_only), args, kwargs)
 
 
 def _builtin_signature(
     builtin: Callable[..., Any], args: tuple[object, ...], kwargs: dict[str, object]
 ) -> list[inspect.Signature | None]:
     """
-    The signature of a callable whose code is not written in Python, with args and kwargs bound as a partial binds
-    them, and without the parameters bound by keyword: [None] if they do not fit it, and [] if inspect cannot read it, a
-    builtin then called as it is.
+    The signature of a builtin written in C, with args and kwargs bound as a partial binds them, and without the
+    parameters bound by keyword: [None] if they do not fit it, and [] if inspect cannot read it, the builtin then called
+    as it is.
     """
     try:
-        inspect.signature(builtin)
+        signature = inspect.signature(builtin)
     except Exception:
         return []
+    return [_fit(signature, args, kwargs)]
+
+
+def _explicit_signature(target: object) -> inspect.Signature | None:
+    """The Signature that target's `__signature__` claims, if any: read as it is, without evaluating anything."""
     try:
-        return [_without(kwargs, inspect.signature(partial(builtin, *args, **kwargs)))]
-    except ValueError:
-        return [None]
+        claim = getattr(target, '__signature__', None)
+    except Exception:  # a property that raises: inspect could not read it either
+        return None
+    return cast(inspect.Signature, claim) if issubclass(type(claim), inspect.Signature) else None
 
 
-def _wrapped(target: object) -> Callable[..., Any] | None:
+def _wrapped(target: object) -> object:
     """What functools.wraps says that target stands for (its `__wrapped__`), if it is callable."""
     try:
         wrapped = getattr(target, '__wrapped__', None)

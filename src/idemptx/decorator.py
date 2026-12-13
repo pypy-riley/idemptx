@@ -54,8 +54,9 @@ an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request
 identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``. It
 must take the Request as its only parameter (``*args`` and ``**kwargs`` aside), or `@idempotent` raises TypeError when
 it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure, or
-bind them by keyword with ``functools.partial``, e.g. ``partial(scope, prefix='user-v1')`` for ``def scope(request,
-prefix)``.
+bind them with ``functools.partial``, by keyword, e.g. ``partial(scope, prefix='user-v1')`` for ``def scope(request,
+prefix)``, or by position those before the Request, e.g. ``partial(scope, 'user-v1')`` for ``def scope(prefix,
+request)``.
 
 A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
 worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
@@ -1403,22 +1404,26 @@ def idempotent(
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
             that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object
             that is not callable, or a callable that the request cannot be passed to by position, or that has
-            another parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds by keyword
-            aside), whatever its default or annotation, so that a FastAPI marker such as ``Depends(...)``,
-            ``Header()`` or a pydantic ``Field()``, which idemptx would not resolve, cannot be among them.
-            Annotations play no part in it. This holds for the code that runs, whatever its ``__signature__`` says: a
-            wrapper and each function it wraps, the function of a ``partial`` with what it binds, the ``__call__`` of
-            an object; and for what ``inspect`` reads, as it is and as ``functools.wraps`` describes it, unless an
-            object on the way has a ``__call__`` that is not a plain function, which ``inspect`` misreads on Python
-            3.10. Also if a ``partial`` or a method binds such a marker, by position or by keyword.
+            another parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds aside: by
+            position those before the request, or by keyword), whatever its default or annotation, so that a FastAPI
+            marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would not resolve,
+            cannot be among them. Annotations are neither read nor evaluated. The call is followed to the code that
+            runs, through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the ``__call__``
+            of objects and ``staticmethod``, and must end in a Python function, whose parameters are read from its
+            code, or in a builtin written in C; each function that ``functools.wraps`` names and each Signature set as
+            ``__signature__`` on the way must take the request alone too. Also if what it cannot follow is on the way:
+            a callable object written in C, such as an ``lru_cache`` wrapper, a subclass of ``partial`` that overrides
+            ``__call__``, or a ``partial`` set as a class's ``__call__`` (``staticmethod(partial(...))`` is followed);
+            or if a ``partial`` or a method binds such a marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
     For a request with an ``Idempotency-Key``, an ``HTTPException`` raised by ``key_scope`` reaches FastAPI as it is.
     If ``key_scope`` raises anything else, or returns anything but a ``str`` that is not blank and can be encoded as
     UTF-8, the decorated function raises RuntimeError, which FastAPI answers with a 500; the reason is logged as an
-    error, with the route's own path template but without the scope, the exception's message, its traceback or the
-    request's path.
+    error, with the function's name, the HTTP method, the route's own path template, what went wrong and the type name
+    of the exception or of the value returned, but without the scope, the exception's message, its traceback or the
+    request's actual path.
     """
     check_key_scope(key_scope)
     if isinstance(signature_headers, str):

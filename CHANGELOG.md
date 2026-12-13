@@ -22,14 +22,20 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   nothing is logged; a coroutine it returns that has not started then is closed. An `HTTPException` it raises is
   passed on; any other exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, judged from
   its actual type whatever it overrides, `__class__` included, fails the request with a `RuntimeError` (a `500`) and
-  logs one error without the scope, the exception's message or the request's path.
+  logs one error with the HTTP method, the route's path template, what went wrong and the type's name, without the
+  scope, the exception's message, its traceback or the request's actual path.
   The decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`,
-  `**kwargs` and those that a `functools.partial` binds by keyword aside): `Depends(...)`, a class, or a function with
-  any other parameter, whatever its default or annotation, so that a FastAPI marker such as `Header()`, `Depends(...)`
-  or a pydantic `Field()`, which idemptx would not resolve, can never be among them; also behind `functools.wraps`, in
-  a `partial` and in the `__call__` of an object. Give `key_scope` other values through a closure, or bind them by
-  keyword with `functools.partial`, e.g. `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`; a
-  `partial` must not bind a FastAPI marker either. See
+  `**kwargs` and those that a `functools.partial` binds aside: by position those before the request, or by keyword):
+  `Depends(...)`, a class, or a function with any other parameter, whatever its default or annotation, so that a
+  FastAPI marker such as `Header()`, `Depends(...)` or a pydantic `Field()`, which idemptx would not resolve, can never
+  be among them. The call is followed, from each object's actual type, through `functools.wraps`, a `partial`, a bound
+  method or its `__call__` method-wrapper and the `__call__` of an object, to a Python function, whose parameters are
+  read from its code (annotations are neither read nor evaluated), or to a builtin written in C; what cannot be
+  followed is refused: a callable object written in C such as an `lru_cache` wrapper, a subclass of `partial` that
+  overrides `__call__`, or a `partial` set as a class's `__call__` (write `staticmethod(partial(...))`). Give
+  `key_scope` other values through a closure, or bind them with `functools.partial`, e.g.
+  `partial(scope, prefix='user-v1')` for `def scope(request, prefix)` or `partial(scope, 'user-v1')` for
+  `def scope(prefix, request)`; a `partial` must not bind a FastAPI marker either. See
   [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
 - `KeyScope`, the type of `key_scope`, exported from `idemptx`.
 

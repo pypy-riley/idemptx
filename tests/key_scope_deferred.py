@@ -6,9 +6,12 @@ the Request must be refused whatever its annotations say, and one that takes the
 this module on Python 3.14+ only: earlier versions evaluate annotations when a function is defined, so importing it
 there raises NameError.
 
+The annotations of the functions named counted_* count each time they are evaluated, in ANNOTATIONS_EVALUATED.
+
 Names ending in _ONLY_FOR_TYPE_CHECKING are never defined, as with names imported under `if TYPE_CHECKING:`.
 """
 
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Annotated, Union
 
 from fastapi import Depends, Header, Request
@@ -155,4 +158,58 @@ SCOPES_WITH_OTHER_PARAMETERS = {
 SCOPES_TAKING_THE_REQUEST_ALONE = {
     'request-with-unresolvable-annotations': request_with_unresolvable_annotations,
     'request-annotated-for-type-checking': request_annotated_for_type_checking,
+}
+
+
+# How many times an annotation of the functions below was evaluated: each of them calls counted().
+ANNOTATIONS_EVALUATED = 0
+
+
+def counted(value: object) -> object:
+    global ANNOTATIONS_EVALUATED
+    ANNOTATIONS_EVALUATED += 1
+    return value
+
+
+def counted_request_alone(request: counted(Request)) -> counted(str):
+    return f'user-v1:{request.headers["x-user"]}'
+
+
+def counted_with_other_parameter(request: counted(Request), x_tenant: counted(str) = '') -> counted(str):
+    return f'tenant-v1:{x_tenant}'
+
+
+@wraps(counted_request_alone)
+def counted_wrapper(*args: counted(object), **kwargs: counted(object)) -> counted(str):
+    return counted_request_alone(*args, **kwargs)
+
+
+@wraps(counted_with_other_parameter)
+def counted_wrapper_of_other_parameter(*args: counted(object), **kwargs: counted(object)) -> counted(str):
+    return counted_with_other_parameter(*args, **kwargs)
+
+
+class CountedCall:
+    def __call__(self, request: counted(Request)) -> counted(str):
+        return counted_request_alone(request)
+
+
+class CountedCallWithOtherParameter:
+    def __call__(self, request: counted(Request), x_tenant: counted(str) = '') -> counted(str):
+        return f'tenant-v1:{x_tenant}'
+
+
+COUNTED_SCOPES_TAKING_THE_REQUEST_ALONE = {
+    'function': counted_request_alone,
+    'wrapper': counted_wrapper,
+    'callable-object': CountedCall(),
+    'bound-method': CountedCall().__call__,
+    'keyword-partial': partial(counted_with_other_parameter, x_tenant='acme'),
+}
+
+COUNTED_SCOPES_WITH_OTHER_PARAMETERS = {
+    'function': counted_with_other_parameter,
+    'wrapper': counted_wrapper_of_other_parameter,
+    'callable-object': CountedCallWithOtherParameter(),
+    'partial': partial(counted_with_other_parameter),
 }

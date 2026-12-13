@@ -11,9 +11,10 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
 - `src/idemptx/decorator.py`: the `@idempotent` decorator (key scope, key and request signature, lock, cache,
   waiting).
 - `src/idemptx/_key_scope_check.py`: the check `@idempotent` runs on `key_scope` when it is applied: a function that
-  takes the Request as its only parameter (others only if a partial binds them by keyword), in the code that runs and
-  in what `inspect` reads, with no FastAPI marker among the arguments that partials and methods bind. Annotations play
-  no part in it.
+  takes the Request as its only parameter (others only if a partial binds them: by position those before the Request,
+  or by keyword), with no FastAPI marker among the arguments that partials and methods bind. It follows the call, from
+  the actual type of each object, to the code that runs: it must end in a Python function, read from its code object,
+  or a builtin written in C, and what it cannot follow is refused. Annotations are neither read nor evaluated.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
