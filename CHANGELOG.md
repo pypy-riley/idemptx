@@ -9,6 +9,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
 ### Added
 
 - `key_scope` option of `@idempotent`, keyword-only: a function that takes the request and returns its scope, a string
@@ -25,8 +27,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `HTTPException` that it, or the awaitable it returns, raises is passed on; any other exception, a failure to wait for
   a `Future` it returns (whatever that raises, an `HTTPException` included), or a result that is not a non-blank `str`
   that can be encoded as UTF-8, judged from its actual type whatever it overrides, `__class__` included, fails the
-  request with a `RuntimeError` (a `500`) and logs one error with the HTTP method, the route's path template, what went
-  wrong and the type's name, without the scope, the exception's message, its traceback or the request's actual path. The
+  request with a `RuntimeError` (a `500`) and logs one error with the function's name, the HTTP method, the route's path
+  template, what went wrong and the type's name, without the scope, the exception's message, its traceback or the
+  request's actual path. The
   decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`, `**kwargs` and
   those that a `functools.partial` binds aside, as long as it leaves one position, for the request: by keyword, or by
   position those before the request and, on Python 3.14 and later, those after a `functools.Placeholder` that holds its
@@ -46,19 +49,25 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, `partial(scope, 'user-v1')` for
   `def scope(prefix, request)` or, on Python 3.14 and later, `partial(scope, Placeholder, 'user-v1')` for
   `def scope(request, prefix)`; a `partial` must not bind a FastAPI marker either. See [Isolating keys per user or
-  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
-- `KeyScope`, the type of `key_scope`, exported from `idemptx`.
-
-Without `key_scope`, or with `key_scope=None`, storage keys and Redis key names are those of 0.3.0 and 0.3.1:
-processes of these versions share locks and responses, and responses that they stored still replay. Setting, changing
-or removing `key_scope` on an endpoint changes its keys: read *Turning `key_scope` on, changing it or turning it off* in
-the README first.
+  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope) (#22).
+- `KeyScope`, the type of `key_scope`, exported from `idemptx` (#22).
 
 ### Changed
 
 - README: *Isolation between users* under Limitations describes `key_scope`, and what it changes for
   `signature_headers`, renewed access tokens and keys that other clients can guess. `SECURITY.md` says what a
-  `key_scope` guarantees and which mistakes in using it are not vulnerabilities in idemptx.
+  `key_scope` guarantees and which mistakes in using it are not vulnerabilities in idemptx (#22).
+
+### Upgrading from 0.3.x
+
+No change to your code or configuration is needed. 0.4.0 adds the `key_scope` option, keyword-only and off by default,
+and the `KeyScope` type; the other options and their defaults, the backend interface and the dependencies, supported
+Python versions included, are those of 0.3.x. Without `key_scope`, or with `key_scope=None`, 0.4.0 uses the same storage
+keys, Redis key names, cache records and lock scripts as 0.3.x, so it replays the responses that 0.3.x stored, and
+instances that run 0.3.x and 0.4.0 can serve the same requests at the same time, as during a rolling deploy. Setting
+`key_scope` on an endpoint, changing what it returns or removing it changes that endpoint's keys: read *Turning
+`key_scope` on, changing it or turning it off* under [Isolating keys per user or tenant
+(`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope) first.
 
 ## [0.3.1] - 2026-12-13
 
@@ -483,6 +492,7 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0

@@ -6,12 +6,14 @@ Security fixes are released as a new version of the newest release line only:
 
 | Version                                        | Gets security fixes                  |
 |------------------------------------------------|--------------------------------------|
-| 0.3.x                                          | Yes, in a new 0.3.x release          |
-| Release candidates of 0.3.0 (`0.3.0rc1`, ...)  | No: upgrade to the newest 0.3.x      |
+| 0.4.x                                          | Yes, in a new 0.4.x release          |
+| 0.3.x                                          | No: upgrade to the newest 0.4.x      |
+| Release candidates of 0.3.0 (`0.3.0rc1`, ...)  | No: upgrade to the newest 0.4.x      |
 | 0.2.x and earlier                              | No                                   |
 
-To get a fix, upgrade to the newest release. 0.2.x is no longer maintained: to move to 0.3, follow
-[Upgrading from 0.2.x](CHANGELOG.md#upgrading-from-02x) in the changelog.
+To get a fix, upgrade to the newest release. Moving from 0.3 to 0.4 needs no change to your code or configuration:
+see [Upgrading from 0.3.x](CHANGELOG.md#upgrading-from-03x) in the changelog. 0.2.x is no longer maintained: to move
+from it, follow [Upgrading from 0.2.x](CHANGELOG.md#upgrading-from-02x) first.
 
 ## Reporting a vulnerability
 
