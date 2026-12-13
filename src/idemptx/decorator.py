@@ -646,7 +646,13 @@ async def _take_pending_cancellation() -> BaseException | None:
 
 
 async def _call_endpoint_to_completion(
-    func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any], may_start: Callable[[], bool]
+    func: Callable,
+    is_async: bool,
+    args: tuple,
+    kwargs: dict[str, Any],
+    may_start: Callable[[], bool],
+    *,
+    on_cancelled: Callable[[], None] | None = None,
 ) -> tuple[Any, BaseException | None]:
     """
     Calls the endpoint like _call_endpoint, but only while `may_start()` holds when it starts, and does not let a
@@ -670,6 +676,10 @@ async def _call_endpoint_to_completion(
     came from catch its own CancelledError, so a new one would not end there (no 504 from a timeout middleware). If
     the endpoint raised after such a cancellation, even a CancelledError of its own, the cancellation is raised from
     its exception.
+
+    `on_cancelled`, if given, is called on the event loop the moment the request is cancelled while a plain-function
+    endpoint runs in its thread, before the endpoint returns; a cancellation found pending once it returned does not
+    call it, and is returned (or raised) as above.
     """
     if is_async:
         if not may_start():
@@ -700,6 +710,8 @@ async def _call_endpoint_to_completion(
             call.cancel()
             raise
         cancellation = exc
+        if on_cancelled is not None:
+            on_cancelled()
         await _wait_shielded(call)  # a later cancellation adds nothing: this one is re-raised
     else:
         # anyio does not cancel a task whose wait is already over: a cancel scope cancelled just as the endpoint
