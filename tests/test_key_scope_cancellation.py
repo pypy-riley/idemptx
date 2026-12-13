@@ -19,6 +19,7 @@ import logging
 import threading
 import warnings
 import weakref
+from collections.abc import Callable
 
 import anyio.from_thread
 import anyio.to_thread
@@ -504,14 +505,15 @@ async def test_shared_work_that_fails_after_its_request_stopped_waiting_is_not_h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['result', 'exception', 'cancelled'])
+@pytest.mark.parametrize('outcome', ['result', 'exception', 'http-exception', 'cancelled'])
 @pytest.mark.parametrize('kind', ['future', 'task'])
 async def test_shared_work_that_key_scope_returns_gives_its_outcome_to_the_request_waiting_for_it(
     caplog, kind, outcome
 ):
     """
-    A request that waits for a Future or a Task that key_scope returned gets its result, or fails with a 500 when it
-    raises or other code cancels it, which is not the request's cancellation; an exception is retrieved either way.
+    A request that waits for a Future or a Task that key_scope returned gets its result, or the HTTPException it raises
+    as key_scope's own, or fails with a 500 when it raises anything else or other code cancels it, which is not the
+    request's cancellation; an exception is retrieved either way.
     """
     loop = asyncio.get_running_loop()
     errors: list[dict] = []
@@ -533,6 +535,8 @@ async def test_shared_work_that_key_scope_returns_gives_its_outcome_to_the_reque
                 settle.set_result('user-v1:alice')
             elif outcome == 'exception':
                 settle.set_exception(LookupError('alice@example.com'))
+            elif outcome == 'http-exception':
+                settle.set_exception(HTTPException(status_code=401, detail='Not authenticated'))
             else:
                 shared.cancel()
             await asyncio.wait({request}, timeout=STEP_TIMEOUT)
@@ -550,6 +554,14 @@ async def test_shared_work_that_key_scope_returns_gives_its_outcome_to_the_reque
     if outcome == 'result':
         assert status(response) == 'new'
         assert calls == ['alice']
+        return
+    if outcome == 'http-exception':  # the application's answer, as from key_scope itself: passed on, not logged
+        assert failure is None
+        assert response.status_code == 401
+        assert response.json() == {'detail': 'Not authenticated'}
+        assert calls == []
+        assert sum(storage.counts.values()) == 0
+        assert idemptx_records(caplog) == []
         return
     assert type(failure) is RuntimeError  # answered with a 500
     assert str(failure) == decorator_module._KEY_SCOPE_FAILED
@@ -584,17 +596,39 @@ async def test_future_of_another_event_loop_fails_the_request_without_being_wait
 class UnwatchableFuture(asyncio.Future):
     """A Future whose add_done_callback, which asyncio.wait calls, raises: what the application overrides may fail."""
 
+    def __init__(self, make_error: Callable[[], Exception], *, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(loop=loop)
+        self.make_error = make_error
+
     def add_done_callback(self, fn, *, context=None) -> None:
-        raise LookupError('alice@example.com')
+        raise self.make_error()
 
 
 @pytest.mark.asyncio
-async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed_error(caplog):
-    # Its exception is not passed on to the client nor logged: the request fails as if the Future had raised it.
+@pytest.mark.parametrize('done', [False, True], ids=['pending', 'done'])
+@pytest.mark.parametrize(
+    ('make_error', 'raised'),
+    [
+        pytest.param(lambda: LookupError('alice@example.com'), 'LookupError', id='lookup-error'),
+        pytest.param(
+            lambda: HTTPException(status_code=409, detail='alice@example.com'), 'HTTPException', id='http-exception'
+        ),
+    ],
+)
+async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed_error(
+    caplog, make_error, raised, done
+):
+    """
+    Waiting for the Future failed, whatever it raised, an HTTPException included, which is not the application
+    answering the request: that exception is neither passed on to the client nor logged, and the request fails with the
+    fixed error.
+    """
     loop = asyncio.get_running_loop()
     errors: list[dict] = []
     loop.set_exception_handler(lambda loop, context: errors.append(context))
-    shared = UnwatchableFuture(loop=loop)
+    shared = UnwatchableFuture(make_error, loop=loop)
+    if done:
+        shared.set_result('user-v1:alice')
     returned = [shared]
     storage = HookedBackend(InMemoryBackend())
     calls: list[str] = []
@@ -603,8 +637,9 @@ async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed
         async with client_for(app) as client:
             with pytest.raises(RuntimeError, match='key_scope did not return a valid scope'):  # answered with a 500
                 await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
-            assert not shared.done()  # left running: not cancelled
-            shared.set_exception(LookupError('alice@example.com'))
+            if not done:
+                assert not shared.done()  # left running: not cancelled
+                shared.set_exception(LookupError('alice@example.com'))
             await asyncio.sleep(0)  # its done callbacks run: idemptx's own retrieves its exception
         alive = weakref.ref(shared)
         returned.clear()
@@ -617,7 +652,7 @@ async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed
     assert calls == []
     assert sum(storage.counts.values()) == 0
     [record] = idemptx_records(caplog)
-    assert '.<lambda> failed for POST /pay: raised (LookupError).' in record.getMessage()
+    assert f'.<lambda> failed for POST /pay: raised ({raised}).' in record.getMessage()
     assert 'alice@example.com' not in caplog.text
 
 

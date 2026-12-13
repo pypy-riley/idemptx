@@ -70,9 +70,11 @@ when its request is cancelled is closed.
 
 The scope must be a string that is not blank (empty or whitespace only) and that can be encoded as UTF-8: the same
 string for every attempt of a request, e.g. ``f'user-v1:{user.id}'`` for a user that a dependency verified and put in
-``request.state``. An HTTPException that the function raises is passed on as it is (a 401 or 403, say). If it raises
-anything else, or returns anything but such a string, the request fails with a RuntimeError (a 500). Either way it
-fails before its signature is computed, the backend is called or the endpoint runs.
+``request.state``. An HTTPException that the function, or the awaitable it returns, raises is passed on as it is (a
+401 or 403, say). If it raises anything else, or returns anything but such a string, the request fails with a
+RuntimeError (a 500), and so it does if waiting for a Future that it returns fails, which only methods that a subclass
+of Future overrides can make it do, whatever that raises. Either way it fails before its signature is computed, the
+backend is called or the endpoint runs.
 """
 
 # Seconds between cache/lock polls while waiting for another request with the same key.
@@ -442,6 +444,19 @@ def _of_another_loop(value: object) -> bool:
         return True
 
 
+class _WaitFailed(Exception):
+    """
+    What _await_once gives instead of an exception that waiting for a Future raised, rather than the Future itself:
+    only methods that a subclass of asyncio.Future overrides can make asyncio.wait raise. The request fails with the
+    fixed error whatever it is, an HTTPException included, which is not the application answering the request. Only the
+    name of its type is kept, for the log.
+    """
+
+    def __init__(self, type_name: str) -> None:
+        super().__init__()
+        self.type_name = type_name
+
+
 async def _await_once(awaitable: object) -> tuple[object, BaseException | None]:
     """
     Awaits what key_scope returned once, and returns its result and None, or None and the exception it raised.
@@ -452,9 +467,10 @@ async def _await_once(awaitable: object) -> tuple[object, BaseException | None]:
     request cancelled while it waits stops waiting, leaves the Future running and has its outcome retrieved once it is
     done (see _dispose), then raises the cancellation it caught. Either way, asyncio never hands an exception of the
     Future to the loop's exception handler, which would log it, and the Future's own methods are not called to read its
-    outcome: those of asyncio.Future are. If asyncio.wait raises anything else, which only methods that a subclass
-    overrides can make it do, the request fails with that exception, as if the Future had raised it. A coroutine or
-    another awaitable is the request's own, and gets the cancellation.
+    outcome: those of asyncio.Future are. An exception that the Future raised, an HTTPException say, is returned as
+    key_scope's own. If asyncio.wait raises anything else, which only methods that a subclass overrides can make it do,
+    a _WaitFailed is returned instead: the request fails with the fixed error. A coroutine or another awaitable is the
+    request's own, and gets the cancellation.
     """
     if not issubclass(type(awaitable), asyncio.Future):
         try:
@@ -466,7 +482,7 @@ async def _await_once(awaitable: object) -> tuple[object, BaseException | None]:
         await asyncio.wait({future})
     except Exception as exc:
         _dispose(future)
-        return None, exc
+        return None, _WaitFailed(_type_name(exc))
     except BaseException:
         _dispose(future)
         raise
@@ -764,7 +780,8 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
     then. What key_scope returned and the request does not use is disposed of (see _dispose). Either way, nothing has
     been read or locked yet: there is nothing to store or give back.
 
-    An HTTPException that key_scope raises is passed on: the application raised it to answer the request with it. If
+    An HTTPException that key_scope, or what it returned, raises is passed on: the application raised it to answer the
+    request with it. One that waiting for a Future that key_scope returned raises is not (see _WaitFailed). If
     key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
     logged and RuntimeError is raised with a fixed message, outside the except clause and without the original
     exception, so that neither the scope nor the exception's message or traceback (which may hold user data) reaches
@@ -784,10 +801,11 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
         _dispose(result)
         raise
     if error is not None:
-        if issubclass(type(error), StarletteHTTPException):
+        error_cls = type(error)
+        if issubclass(error_cls, StarletteHTTPException):
             raise error
         problem: str | None = 'raised'
-        type_name = _type_name(error)
+        type_name = cast(_WaitFailed, error).type_name if error_cls is _WaitFailed else _type_name(error)
     else:
         # Checked apart from the call: a UnicodeEncodeError raised by key_scope itself is 'raised', not 'invalid unicode'.
         type_name = _type_name(result)
@@ -1469,12 +1487,12 @@ def idempotent(
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
-    For a request with an ``Idempotency-Key``, an ``HTTPException`` raised by ``key_scope`` reaches FastAPI as it is.
-    If ``key_scope`` raises anything else, or returns anything but a ``str`` that is not blank and can be encoded as
-    UTF-8, the decorated function raises RuntimeError, which FastAPI answers with a 500; the reason is logged as an
-    error, with the function's name, the HTTP method, the route's own path template, what went wrong and the type name
-    of the exception or of the value returned, but without the scope, the exception's message, its traceback or the
-    request's actual path.
+    For a request with an ``Idempotency-Key``, an ``HTTPException`` raised by ``key_scope``, or by the awaitable it
+    returns, reaches FastAPI as it is. If ``key_scope`` raises anything else, or returns anything but a ``str`` that is
+    not blank and can be encoded as UTF-8, or if waiting for a Future that it returns fails, the decorated function
+    raises RuntimeError, which FastAPI answers with a 500; the reason is logged as an error, with the function's name,
+    the HTTP method, the route's own path template, what went wrong and the type name of the exception or of the value
+    returned, but without the scope, the exception's message, its traceback or the request's actual path.
     """
     # One resolution of key_scope's call says both whether it is accepted and whether it runs a coroutine function.
     key_scope_is_async = check_key_scope(key_scope)

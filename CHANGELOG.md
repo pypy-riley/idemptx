@@ -14,36 +14,36 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - `key_scope` option of `@idempotent`, keyword-only: a function that takes the request and returns its scope, a string
   such as the ID of the authenticated user or tenant. Requests with different scopes never share a lock or a stored
   response, whatever their signatures. It is called once for each request with an `Idempotency-Key`, before the cache is
-  read or the lock taken; a coroutine function, or a `partial`, a bound method or an object whose call ends in one,
-  runs on the event loop, a plain function in a worker thread of its own limiter (at most 40 per event loop), not in the
-  threadpool of endpoints. An awaitable it returns is awaited once; a
-  `Task` or a `Future` is never cancelled, being the application's, and an exception it raises is retrieved, even once
-  its request has stopped waiting for it, never left for asyncio to hand to the event loop's exception handler; a
-  `Future` of another event loop fails the request. A plain function keeps its thread until it returns, even once its
-  request is cancelled; a request cancelled while `key_scope`, or what it returned, runs ends with that cancellation
-  before the cache is read or the lock taken, whatever `key_scope` then returns or raises, and nothing is logged; a
-  coroutine it returns that has not started then is closed. An `HTTPException` it raises is passed on; any other
-  exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, judged from its actual type
-  whatever it overrides, `__class__` included, fails the request with a `RuntimeError` (a `500`) and logs one error with
-  the HTTP method, the route's path template, what went wrong and the type's name, without the scope, the exception's
-  message, its traceback or the request's actual path. The decorator raises `TypeError` when `key_scope` does not take
-  the request as its only parameter (`*args`, `**kwargs` and those that a `functools.partial` binds aside: by position
-  those before the request, or by keyword): `Depends(...)`, a class, or a function with any other parameter, whatever
-  its default or annotation, so that a FastAPI marker such as `Header()`, `Depends(...)` or a pydantic `Field()`, which
-  idemptx would not resolve, can never be among them. The call is followed, from each object's actual type, through
-  `functools.wraps`, a `partial`, a bound method or its `__call__` method-wrapper and the `__call__` of an object, to a
-  Python function, whose parameters are read from its code (annotations are neither read nor evaluated) and whose code
-  flags alone tell whether `key_scope` runs on the event loop, or to an `operator.attrgetter`, `itemgetter` or
-  `methodcaller`; no other code of the application runs meanwhile, such as a `property`, a `__repr__` or a `__hash__`.
-  What cannot be followed is refused, with a fixed message: a builtin or another callable written in C, such as `len`,
-  an `lru_cache` wrapper, or `operator.call` and `Context.run`, which would pass the request on to code that cannot be
-  checked; a `__call__` that a `property` or another descriptor computes; a subclass of `partial` that overrides
-  `__call__`; a `partial` set as a class's `__call__` (write `staticmethod(partial(...))`); and a call that leads back
-  to itself, goes through more than 64 partials, methods, objects and wrappers or binds more than 256 arguments. Give
-  `key_scope` other values through a closure, or bind them with `functools.partial`, e.g.
-  `partial(scope, prefix='user-v1')` for `def scope(request, prefix)` or `partial(scope, 'user-v1')` for
-  `def scope(prefix, request)`; a `partial` must not bind a FastAPI marker either. See [Isolating keys per user or
-  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
+  read or the lock taken; a coroutine function, or a `partial`, a bound method or an object whose call ends in one, runs
+  on the event loop, a plain function in a worker thread of its own limiter (at most 40 per event loop), not in the
+  threadpool of endpoints. An awaitable it returns is awaited once; a `Task` or a `Future` is never cancelled, being the
+  application's, and an exception it raises is retrieved, even once its request has stopped waiting for it, never left
+  for asyncio to hand to the event loop's exception handler; a `Future` of another event loop fails the request. A plain
+  function keeps its thread until it returns, even once its request is cancelled; a request cancelled while `key_scope`,
+  or what it returned, runs ends with that cancellation before the cache is read or the lock taken, whatever `key_scope`
+  then returns or raises, and nothing is logged; a coroutine it returns that has not started then is closed. An
+  `HTTPException` that it, or the awaitable it returns, raises is passed on; any other exception, a failure to wait for
+  a `Future` it returns (whatever that raises, an `HTTPException` included), or a result that is not a non-blank `str`
+  that can be encoded as UTF-8, judged from its actual type whatever it overrides, `__class__` included, fails the
+  request with a `RuntimeError` (a `500`) and logs one error with the HTTP method, the route's path template, what went
+  wrong and the type's name, without the scope, the exception's message, its traceback or the request's actual path. The
+  decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`, `**kwargs` and
+  those that a `functools.partial` binds aside: by position those before the request, or by keyword): `Depends(...)`, a
+  class, or a function with any other parameter, whatever its default or annotation, so that a FastAPI marker such as
+  `Header()`, `Depends(...)` or a pydantic `Field()`, which idemptx would not resolve, can never be among them. The call
+  is followed, from each object's actual type, through `functools.wraps`, a `partial`, a bound method or its `__call__`
+  method-wrapper and the `__call__` of an object, to a Python function, whose parameters are read from its code
+  (annotations are neither read nor evaluated) and whose code flags alone tell whether `key_scope` runs on the event
+  loop, or to an `operator.attrgetter`, `itemgetter` or `methodcaller`; no other code of the application runs meanwhile,
+  such as a `property`, a `__repr__` or a `__hash__`. What cannot be followed is refused, with a fixed message: a
+  builtin or another callable written in C, such as `len`, an `lru_cache` wrapper, or `operator.call` and `Context.run`,
+  which would pass the request on to code that cannot be checked; a `__call__` that a `property` or another descriptor
+  computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a class's `__call__` (write
+  `staticmethod(partial(...))`); and a call that leads back to itself, goes through more than 64 partials, methods,
+  objects and wrappers or binds more than 256 arguments. Give `key_scope` other values through a closure, or bind them
+  with `functools.partial`, e.g. `partial(scope, prefix='user-v1')` for `def scope(request, prefix)` or
+  `partial(scope, 'user-v1')` for `def scope(prefix, request)`; a `partial` must not bind a FastAPI marker either. See
+  [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
 - `KeyScope`, the type of `key_scope`, exported from `idemptx`.
 
 Without `key_scope`, or with `key_scope=None`, storage keys and Redis key names are those of 0.3.0 and 0.3.1:
