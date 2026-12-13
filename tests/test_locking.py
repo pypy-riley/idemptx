@@ -229,7 +229,8 @@ def _free_port() -> int:
 @pytest.fixture(scope='module')
 def redis_server_url():
     """
-    A real Redis for the Lua lock scripts, which fakeredis cannot run without the optional `lupa` package.
+    A real Redis for the Lua scripts of the lock and of @coalesce, which fakeredis cannot run without the optional
+    `lupa` package.
 
     Uses IDEMPTX_TEST_REDIS_URL if set, else starts a throwaway redis-server; skips when neither is available.
     """
@@ -240,7 +241,7 @@ def redis_server_url():
 
     binary = shutil.which('redis-server')
     if binary is None:
-        pytest.skip('redis-server not installed: Lua lock scripts are only exercised against a real Redis')
+        pytest.skip('redis-server not installed: Lua scripts are only exercised against a real Redis')
 
     port = _free_port()
     process = subprocess.Popen(
