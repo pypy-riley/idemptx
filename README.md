@@ -291,14 +291,17 @@ have the wrapping dependency use `Security` with the same scopes, and don't add 
 The function must take the `Request` as its only parameter (it may also take `*args` and `**kwargs`), or `@idempotent`
 raises `TypeError` when it is applied. Any other parameter is refused, whatever its default or annotation, unless a
 `functools.partial` binds it: FastAPI does not resolve it, so a `Depends(...)`, a `Header()` or a pydantic `Field()` in
-it would stay the same for every request, and so would the scope. The same goes for a function behind `functools.wraps`
-and for the `__call__` of an object. To give the function another value, such as a prefix, don't make it a parameter
-with a default: `def user_scope(request, prefix='user-v1')` is refused. Define the function in a closure instead, e.g.
-in a `def make_scope(prefix)` that returns it, or bind the value with `functools.partial`: by keyword, such as
-`partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, or by position, such as `partial(scope, 'user-v1')`
-for `def scope(prefix, request)` (a parameter before the `Request` can only be bound by position). The `partial` must
-bind every parameter but the `Request`, and none of them to a `Depends(...)`, a `Header()` or any other value that
-FastAPI would resolve.
+it would stay the same for every request, and so would the scope. The same goes for a function behind `functools.wraps`,
+a bound method and its `__call__`, and the `__call__` of an object: idemptx follows the call to the function that runs
+and reads its parameters from its code, without reading or evaluating annotations. It refuses what it cannot follow: a
+callable object written in C, such as an `lru_cache` wrapper, a subclass of `partial` that overrides `__call__`, or a
+`partial` set as a class's `__call__` (write `staticmethod(partial(...))` instead). To give the function another value,
+such as a prefix, don't make it a parameter with a default: `def user_scope(request, prefix='user-v1')` is refused.
+Define the function in a closure instead, e.g. in a `def make_scope(prefix)` that returns it, or bind the value with
+`functools.partial`: by keyword, such as `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, or by
+position, such as `partial(scope, 'user-v1')` for `def scope(prefix, request)` (a parameter before the `Request` can
+only be bound by position). The `partial` must bind every parameter but the `Request`, and none of them to a
+`Depends(...)`, a `Header()` or any other value that FastAPI would resolve.
 
 With Starlette's `AuthenticationMiddleware`, the function can read `request.user`. Check that the user is
 authenticated and has an ID: an anonymous request has an `UnauthenticatedUser`, whose `display_name` is `''`, so
@@ -378,16 +381,18 @@ What to keep in mind:
   worker thread, at most 40 at a time per event loop, apart from the threadpool that runs plain `def` endpoints and
   dependencies. It cannot be interrupted: it keeps its thread until it returns, even once its request is cancelled, and
   a request that an anyio cancel scope cancels ends only then. A function that only reads `request.state` or
-  `request.user` is best written as `async def`. If the function returns an awaitable, idemptx awaits it once. It runs
-  for each request with a key, replays included, so keep it fast and free of side effects.
+  `request.user` is best written as `async def`. If the function returns an awaitable, idemptx awaits it once. A `Task`
+  or a `Future` that it returns stays the application's: idemptx never cancels it, even when the request is cancelled. A
+  coroutine that it returns and that has not started when the request is cancelled is closed. It runs for each request
+  with a key, replays included, so keep it fast and free of side effects.
 - **Privacy.** idemptx only hashes the scope into the key: it neither logs nor stores it. When the function fails
   (raises anything but an `HTTPException`, which reaches the client as it is and is not logged, or returns no valid
-  scope), idemptx logs one error with the function's name, the route's own path template, what went wrong and the
-  type of the exception or of the value returned, e.g.
-  `key_scope user_scope failed for POST /payments: raised (LookupError)`, but not the scope, the exception's message or
-  its traceback. The path template is that of the route in its own application: for an application mounted with
-  `app.mount('/tenants/{tenant}', ...)`, the part of the path that the mount matched, such as the tenant's name, is not
-  logged.
+  scope), idemptx logs one error with the function's name, the HTTP method, the route's own path template, what went
+  wrong and the type of the exception or of the value returned, e.g.
+  `key_scope user_scope failed for POST /payments: raised (LookupError)`, but not the scope, the request's actual path,
+  the exception's message or its traceback. The path template is that of the route in its own application: for an
+  application mounted with `app.mount('/tenants/{tenant}', ...)`, the part of the path that the mount matched, such as
+  the tenant's name, is not logged.
 
 **`signature_headers` with `key_scope`.** Within a scope, the signature check still applies, so keep the default,
 `('authorization', 'cookie')`, unless you have a reason to change it. With the default, a retry sent with a renewed

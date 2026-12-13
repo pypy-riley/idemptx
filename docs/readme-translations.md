@@ -133,6 +133,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | 標註 |
 | signature (of a function) | 函式簽章 |
 | closure | 閉包（closure） |
+| bound method | 綁定方法（bound method） |
+| coroutine | 協程 |
+| evaluate (an annotation) | 求值 |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -225,6 +228,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | 标注 |
 | signature (of a function) | 函数签名 |
 | closure | 闭包（closure） |
+| bound method | 绑定方法（bound method） |
+| coroutine | 协程 |
+| evaluate (an annotation) | 求值 |
 
 ### Español (`README.es.md`)
 
@@ -318,6 +324,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | anotación |
 | signature (of a function) | firma de la función |
 | closure | clausura (closure) |
+| bound method | método enlazado (bound method) |
+| coroutine | corrutina |
+| evaluate (an annotation) | evaluar |
 
 ### 日本語 (`README.ja.md`)
 
@@ -413,6 +422,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | 注釈 |
 | signature (of a function) | 関数のシグネチャ |
 | closure | クロージャ（closure） |
+| bound method | バインドされたメソッド（bound method） |
+| coroutine | コルーチン |
+| evaluate (an annotation) | 評価する |
 
 ### 한국어 (`README.ko.md`)
 
@@ -508,6 +520,9 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | 주석 |
 | signature (of a function) | 함수 시그니처 |
 | closure | 클로저(closure) |
+| bound method | 바인딩된 메서드(bound method) |
+| coroutine | 코루틴 |
+| evaluate (an annotation) | 평가하다 |
 
 ### Deutsch (`README.de.md`)
 
@@ -604,3 +619,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | annotation (of a parameter) | Annotation |
 | signature (of a function) | Funktionssignatur |
 | closure | Closure |
+| bound method | gebundene Methode (bound method) |
+| coroutine | Coroutine |
+| evaluate (an annotation) | auswerten |

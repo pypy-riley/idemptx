@@ -61,9 +61,9 @@ example:
   [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope)).
 - **Secrets leak**: the raw `Idempotency-Key`, the scope that `key_scope` returns, or the value of a header in
   `signature_headers` such as `Authorization` or `Cookie`, appears in idemptx's log messages or in the names of the
-  Redis keys it writes, where idemptx only puts hashes of them; or the message of an exception that `key_scope` raised,
-  or the request's path or a part of it (such as what the path of an `app.mount()` matched), appears in the error
-  idemptx logs when `key_scope` fails.
+  Redis keys it writes, where idemptx only puts hashes of them; or the message or the traceback of an exception that
+  `key_scope` raised, or the request's path or a part of it (such as what the path of an `app.mount()` matched), appears
+  in the error idemptx logs when `key_scope` fails.
 - **A dependency range allows a vulnerable version**: the requirements of idemptx allow a version of a dependency with
   a known vulnerability that affects idemptx, as redis-py's CVE-2023-28858 and CVE-2023-28859 did in 0.2.x.
 
