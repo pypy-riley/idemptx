@@ -765,9 +765,13 @@ _KEY_SCOPE_FAILED = (
     'key_scope did not return a valid scope for this request, so it was not processed; '
     'idemptx logged the reason as an error.'
 )
+# What the error that _resolve_key_scope logs says the request did not do: @coalesce, which takes no lock, says its own.
+_KEY_SCOPE_BEFORE = 'it took the lock or ran the endpoint'
 
 
-async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, request: Request) -> str:
+async def _resolve_key_scope(
+    key_scope: KeyScope, is_async: bool, name: str, request: Request, *, before: str = _KEY_SCOPE_BEFORE
+) -> str:
     """
     Calls key_scope(request) once and returns the scope, as a plain str, if it is valid.
 
@@ -789,8 +793,9 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
     exception, so that neither the scope nor the exception's message or traceback (which may hold user data) reaches
     idemptx's log or the RuntimeError. The log line holds the function's name (`name`), the route's path template, a
     fixed category ('raised', or what is wrong with the result) and the name of the actual type of the exception or the
-    result. The result is checked from its actual type alone: whatever it overrides, `__class__` included, the request
-    fails the same way.
+    result, and ends with what the request was answered before (`before`, a fixed phrase that is part of the logged
+    format, not one of its arguments: with the default, the line and its format are those of idemptx 0.4.0). The result
+    is checked from its actual type alone: whatever it overrides, `__class__` included, the request fails the same way.
     """
     result, error = await _call_key_scope(key_scope, is_async, request)
     cancellation = await _take_pending_cancellation()  # a cancel scope's, which it delivers here once it is cancelled
@@ -820,8 +825,7 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
             problem = 'invalid result'
         _dispose(result)
     logger.error(
-        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before it took the lock or ran '
-        'the endpoint.',
+        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before ' + before + '.',
         name,
         request.method,
         _route_template(request),
