@@ -9,6 +9,7 @@ import math
 import numbers
 import threading
 import time
+import types
 import uuid
 from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Sequence
 from contextvars import ContextVar, copy_context
@@ -59,7 +60,9 @@ prefix)``.
 A coroutine function, or a callable whose ``__call__`` is one, runs on the event loop. A plain function runs in a
 worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
 endpoints and dependencies in; a function that only reads ``request.state`` is best written as ``async def``. If the
-function returns an awaitable, it is awaited once.
+function returns an awaitable, it is awaited once. A Task or a Future it returns stays the application's: idemptx never
+cancels it, even when its request is cancelled. A coroutine it returns that has not started when its request is
+cancelled is closed.
 
 The scope must be a string that is not blank (empty or whitespace only) and that can be encoded as UTF-8: the same
 string for every attempt of a request, e.g. ``f'user-v1:{user.id}'`` for a user that a dependency verified and put in
@@ -312,30 +315,125 @@ class _BackendCall:
                     self.loop.call_soon_threadsafe(self.limiter.release)
 
 
+_NOTHING = object()
+
+
+class _KeyScopeHandoff:
+    """
+    What a plain-function key_scope returned in its worker thread, on its way to its request (see
+    _run_key_scope_in_thread). If the request stops waiting for it, what the function returned is disposed of (see
+    _dispose) by whichever comes second: the request giving up, if the function had returned, or the worker thread, once
+    the function returns. Either order, it is disposed of once.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.guard = threading.Lock()
+        self.value: object = _NOTHING
+        self.abandoned = False
+
+    def deliver(self, value: object) -> None:
+        """Called in the worker thread with what key_scope returned."""
+        with self.guard:
+            if not self.abandoned:
+                self.value = value
+                return
+        try:
+            self.loop.call_soon_threadsafe(_dispose, value)
+        except RuntimeError:  # the event loop is closed: there is no request or loop left to dispose of it on
+            _dispose(value)
+
+    def take(self) -> object:
+        """What key_scope returned, once its call has returned (None if it never ran)."""
+        with self.guard:
+            value, self.value = self.value, _NOTHING
+        return None if value is _NOTHING else value
+
+    def abandon(self) -> None:
+        """Called on the event loop when the request stops waiting for the call."""
+        with self.guard:
+            self.abandoned = True
+            value, self.value = self.value, _NOTHING
+        if value is not _NOTHING:
+            _dispose(value)
+
+
+def _deliver_key_scope(handoff: _KeyScopeHandoff, func: Callable[[], object]) -> None:
+    handoff.deliver(func())
+
+
 async def _run_key_scope_in_thread(func: Callable[[], object]) -> object:
     """
     Runs `func`, a call of a plain-function key_scope, in a worker thread, holding a token of the key_scope limiter
     (see _key_scope_limiter) until it returns, as _run_in_backend_thread does for backend calls, and returns its result
     or raises its exception.
 
-    A native Task.cancel() stops the wait at once, although the thread still runs `func`, which keeps its token. A
-    cancel scope's cancellation does not interrupt the call (run_sync waits for it shielded): it is taken once the call
-    has returned, and raised whatever the call returned or raised, so that the request stops before it computes its
-    signature, reads the cache or takes the lock. It is raised without the call's exception, which may hold user data.
+    A native Task.cancel() stops the wait at once, although the thread still runs `func`, which keeps its token, and
+    what `func` returns then is disposed of (see _KeyScopeHandoff). A cancel scope's cancellation does not interrupt the
+    call (run_sync waits for it shielded): the caller takes it once the call has returned (see _resolve_key_scope).
     """
-    call = _BackendCall(func, _key_scope_limiter())
-    error: Exception | None = None
+    handoff = _KeyScopeHandoff(asyncio.get_running_loop())
+    call = _BackendCall(partial(_deliver_key_scope, handoff, func), _key_scope_limiter())
     try:
         # run_sync only enters its limiter, with `async with`, around the call.
-        result = await anyio.to_thread.run_sync(call.run, limiter=cast(anyio.CapacityLimiter, call))
-    except Exception as exc:
-        error = exc
-    cancellation = await _take_pending_cancellation()
-    if cancellation is not None:
-        raise cancellation
-    if error is not None:
-        raise error
-    return result
+        await anyio.to_thread.run_sync(call.run, limiter=cast(anyio.CapacityLimiter, call))
+    except BaseException:
+        handoff.abandon()
+        raise
+    return handoff.take()
+
+
+def _is_awaitable(value: object) -> bool:
+    """
+    Whether `await value` awaits it, from its actual type: never through `__class__`, which an object can override to
+    claim another type or to raise. False if that cannot be told: the value is then checked as a scope, and refused.
+    """
+    try:
+        cls = type(value)
+        if cls is types.CoroutineType or issubclass(cls, asyncio.Future):
+            return True
+        if cls is types.GeneratorType:
+            return bool(
+                cast('types.GeneratorType[Any, Any, Any]', value).gi_code.co_flags & inspect.CO_ITERABLE_COROUTINE
+            )
+        return any('__await__' in vars(base) for base in type.__dict__['__mro__'].__get__(cls))
+    except Exception:
+        return False
+
+
+def _dispose(value: object) -> None:
+    """
+    Disposes of what key_scope returned, or what that returned in turn, when its request does not use it: a coroutine
+    that is not running is closed (always on the event loop but for a closed one), so that it does not warn that it was
+    never awaited, and a Future (a Task, say) is left to run, not cancelled, since other code may share it and owns it,
+    but its outcome is marked as retrieved once it is done, as asyncio.shield does. Anything else is left as it is.
+    """
+    try:
+        cls = type(value)
+        if cls is types.CoroutineType:
+            coroutine = cast('types.CoroutineType[Any, Any, Any]', value)
+            if inspect.getcoroutinestate(coroutine) in (inspect.CORO_CREATED, inspect.CORO_SUSPENDED):
+                coroutine.close()
+        elif issubclass(cls, asyncio.Future):
+            cast('asyncio.Future[Any]', value).add_done_callback(_retrieve_outcome)
+    except Exception:
+        pass  # its own cleanup failed: it is not what the request ends with
+
+
+def _retrieve_outcome(future: 'asyncio.Future[Any]') -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+async def _await_once(awaitable: object) -> object:
+    """
+    Awaits what key_scope returned once. A Future (a Task, say) is awaited through asyncio.shield: other code may share
+    it, so a request that is cancelled meanwhile stops waiting for it without cancelling it. A coroutine or another
+    awaitable is the request's own, and gets the cancellation.
+    """
+    if issubclass(type(awaitable), asyncio.Future):
+        return await asyncio.shield(cast('asyncio.Future[object]', awaitable))
+    return await cast(Awaitable[object], awaitable)
 
 
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
@@ -589,15 +687,15 @@ def _storage_key(method: str, path: str, idempotency_key: str, *, scope: str | N
 
 def _key_scope_problem(scope: object) -> str | None:
     """Returns what is wrong with a value returned by key_scope, as a fixed category, or None if it is a valid scope."""
-    # The actual type as well: an object can claim to be a str through __class__ (Mock(spec=str), say), which fools
-    # isinstance(), the check that lets type checkers know that scope is a str below.
-    if not (isinstance(scope, str) and issubclass(type(scope), str)):
+    # The actual type, never isinstance(): an object can claim to be a str through __class__ (Mock(spec=str), say), or
+    # make __class__ raise.
+    if not issubclass(type(scope), str):
         return 'wrong type'
     # The methods of str itself, not those a subclass may override.
-    if not str.strip(scope):
+    if not str.strip(cast(str, scope)):
         return 'empty'
     try:
-        str.encode(scope, 'utf-8')
+        str.encode(cast(str, scope), 'utf-8')
     except UnicodeEncodeError:
         return 'invalid unicode'
     return None
@@ -615,45 +713,43 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
 
     A coroutine function runs on the event loop. A plain function runs in a worker thread, under a limiter of its own
     (see _run_key_scope_in_thread). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
-    awaited once. Cancellation propagates as usual, and so does an HTTPException: the application raised it to answer
-    the request with it. A cancellation that comes while a plain function runs goes through once it has returned,
-    instead of what it returned or raised. Either way, nothing has been read or locked yet: there is nothing to store or
-    give back.
+    awaited once (see _await_once). A native Task.cancel() propagates as usual. A cancel scope's cancellation that
+    shielded work held back, such as a worker thread that key_scope or what it returned waited for, is taken once the
+    call and the awaitable have returned, before anything else is done with what they gave, and raised instead of it,
+    outside any except clause and without key_scope's exception, which may hold user data; nothing is logged then. What
+    key_scope returned and the request does not use is disposed of (see _dispose). Either way, nothing has been read or
+    locked yet: there is nothing to store or give back.
 
-    If key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
+    An HTTPException that key_scope raises is passed on: the application raised it to answer the request with it. If
+    key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
     logged and RuntimeError is raised with a fixed message, outside the except clause and without the original
     exception, so that neither the scope nor the exception's message or traceback (which may hold user data) reaches
     idemptx's log or the RuntimeError. The log line holds the function's name (`name`), the route's path template, a
-    fixed category ('raised', or what is wrong with the result) and the type name of the exception or the result.
+    fixed category ('raised', or what is wrong with the result) and the name of the actual type of the exception or the
+    result. The result is checked from its actual type alone: whatever it overrides, `__class__` included, the request
+    fails the same way.
     """
-    try:
-        if is_async:
-            result: object = key_scope(request)
-        else:
-            result = await _run_key_scope_in_thread(partial(key_scope, request))
-        if inspect.isawaitable(result):
-            result = await result
-    except StarletteHTTPException:
-        raise
-    except Exception as exc:
+    result, error = await _call_key_scope(key_scope, is_async, request)
+    cancellation = await _take_pending_cancellation()
+    if cancellation is not None:
+        _dispose(result)
+        raise cancellation
+    if error is not None:
+        if issubclass(type(error), StarletteHTTPException):
+            raise error
         problem: str | None = 'raised'
-        type_name = type(exc).__name__
+        type_name = _type_name(error)
     else:
         # Checked apart from the call: a UnicodeEncodeError raised by key_scope itself is 'raised', not 'invalid unicode'.
-        # Checking and closing the result are guarded too: whatever they raise, the request fails the same way.
-        type_name = type(result).__name__
+        type_name = _type_name(result)
         try:
             problem = _key_scope_problem(result)
+            if problem is None:
+                # A plain str with the same characters, whatever a subclass of str overrides.
+                return str.__str__(cast(str, result))
         except Exception:
             problem = 'invalid result'
-        if problem is None and isinstance(result, str):
-            # A plain str with the same characters, whatever a subclass of str overrides.
-            return str.__str__(result)
-        if inspect.iscoroutine(result):
-            try:
-                result.close()  # awaited once already: don't leave it to warn that it was never awaited
-            except Exception:
-                pass  # its own cleanup failed: it is not what the request fails with
+        _dispose(result)
     logger.error(
         'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before it took the lock or ran '
         'the endpoint.',
@@ -664,6 +760,36 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
         type_name,
     )
     raise RuntimeError(_KEY_SCOPE_FAILED) from None
+
+
+async def _call_key_scope(key_scope: KeyScope, is_async: bool, request: Request) -> tuple[object, Exception | None]:
+    """
+    Calls key_scope(request), and awaits what it returns once if that is awaitable, but only if the request is still
+    not cancelled by then: a coroutine that has not started is then closed instead (see _dispose). Returns the result
+    and None, or None and the exception that the call or the awaitable raised. A cancellation propagates.
+    """
+    try:
+        result: object = key_scope(request) if is_async else await _run_key_scope_in_thread(partial(key_scope, request))
+    except Exception as exc:
+        return None, exc
+    if not _is_awaitable(result):
+        return result, None
+    cancellation = await _take_pending_cancellation()
+    if cancellation is not None:
+        _dispose(result)
+        raise cancellation
+    try:
+        return await _await_once(result), None
+    except Exception as exc:
+        return None, exc
+
+
+def _type_name(value: object) -> str:
+    """The name of the actual type of value, read from the type itself, which neither the value nor a metaclass sets."""
+    try:
+        return str.__str__(type.__dict__['__name__'].__get__(type(value)))
+    except Exception:
+        return '<unknown>'
 
 
 def _route_template(request: Request) -> str:

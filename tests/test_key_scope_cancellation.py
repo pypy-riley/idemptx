@@ -1,8 +1,10 @@
 """
 key_scope and the cancellation of a request, by the server's Task.cancel() and by an anyio cancel scope.
 
-A cancellation while key_scope runs ends the request before it reads the cache or takes the lock: nothing is stored,
-and a retry runs the endpoint. A cancellation while the endpoint runs keeps the guarantees of 0.3.1, under the
+A cancellation while key_scope runs, or while the request awaits what it returned, ends the request before it reads the
+cache or takes the lock, whatever key_scope then returns or raises: nothing is stored or logged, and a retry runs the
+endpoint. What key_scope returns after its request was cancelled is disposed of once: a coroutine that has not started is
+closed, and a Task or a Future is left running, never cancelled. A cancellation while the endpoint runs keeps the guarantees of 0.3.1, under the
 request's scope: without key_scope, the response is stored under the key that 0.3.1 uses. A plain-function key_scope
 keeps its worker thread until it returns, with threads of its own, handed out first come, first served.
 
@@ -10,9 +12,13 @@ Races are ordered with events, never with sleeps (see tests/test_locking.py, who
 """
 
 import asyncio
+import gc
+import inspect
 import logging
 import threading
+import warnings
 
+import anyio.from_thread
 import anyio.to_thread
 import pytest
 from fastapi import FastAPI, HTTPException, Request
@@ -56,19 +62,37 @@ async def stored(storage, key: str, scope: str | None):
     )
 
 
+class ClassRaises:
+    """A result whose __class__ raises an HTTPException: an object can make isinstance() raise that way."""
+
+    @property  # type: ignore[misc]
+    def __class__(self):
+        raise HTTPException(status_code=409, detail='alice@example.com')
+
+
 class BlockingScope:
     """
-    A key_scope that holds its first call until it is released, then returns the scope of the user in the X-User
-    header: a plain function, in its worker thread, or a coroutine function, on the event loop.
+    A key_scope that holds its first call until it is released, then does what `then` says, and returns the scope of
+    the user in the X-User header on later calls. Its kinds:
+
+    - 'def': a plain function, held in its worker thread;
+    - 'async': a coroutine function, held at an await that a cancellation interrupts;
+    - 'async-thread': a coroutine function that waits in the threadpool, which anyio does not interrupt;
+    - 'def-coroutine': a plain function, held in its worker thread, that then returns a coroutine (kept in
+      `coroutines`) that returns the result;
+    - 'def-waiting-coroutine': a plain function that returns at once a coroutine that waits in the threadpool.
     """
 
     def __init__(self, kind: str, *, then: str = 'returns'):
         self.kind = kind
-        self.then = then  # what the first call does once released: 'returns', 'raises', 'http-exception' or 'invalid'
+        # What the first call does once released: 'returns', 'raises', 'http-exception', 'invalid' or 'class-raises'.
+        self.then = then
         self.calls = 0
         self.started = threading.Event()
         self.release = threading.Event()
         self.returned = threading.Event()
+        self.coroutines: list = []
+        self.coroutine_ran = threading.Event()
 
     def _enter(self) -> bool:
         self.calls += 1
@@ -77,30 +101,59 @@ class BlockingScope:
             return True
         return False
 
+    def _hold(self) -> None:
+        assert self.release.wait(STEP_TIMEOUT), 'the test never released key_scope'
+        self.returned.set()
+
+    def _finish(self, request: Request, first: bool) -> object:
+        if first and self.then == 'raises':
+            raise LookupError('no session for alice@example.com')
+        if first and self.then == 'http-exception':
+            raise HTTPException(status_code=401)
+        if first and self.then == 'invalid':
+            return ''
+        if first and self.then == 'class-raises':
+            return ClassRaises()
+        return scope_of_user(request)
+
+    def _blocking(self, request: Request) -> object:
+        first = self._enter()
+        if first:
+            self._hold()
+        return self._finish(request, first)
+
+    async def _later(self, request: Request, first: bool) -> object:
+        self.coroutine_ran.set()
+        return self._finish(request, first)
+
+    async def _waiting(self, request: Request) -> object:
+        first = self._enter()
+        if first:
+            await asyncio.Event().wait()  # until the request is cancelled
+        return self._finish(request, first)
+
+    async def _in_threadpool(self, request: Request) -> object:
+        return await run_in_threadpool(self._blocking, request)
+
+    def _returning_a_coroutine(self, request: Request):
+        first = self._enter()
+        if first:
+            self._hold()
+        self.coroutines.append(self._later(request, first))
+        return self.coroutines[-1]
+
+    def _returning_a_waiting_coroutine(self, request: Request):
+        return run_in_threadpool(self._blocking, request)
+
     @property
     def key_scope(self):
-        if self.kind == 'def':
-
-            def blocking_scope(request: Request) -> str:
-                if self._enter():
-                    assert self.release.wait(STEP_TIMEOUT), 'the test never released key_scope'
-                    self.returned.set()
-                    if self.then == 'raises':
-                        raise LookupError('no session for alice@example.com')
-                    if self.then == 'http-exception':
-                        raise HTTPException(status_code=401)
-                    if self.then == 'invalid':
-                        return ''
-                return scope_of_user(request)
-
-            return blocking_scope
-
-        async def waiting_scope(request: Request) -> str:
-            if self._enter():
-                await asyncio.Event().wait()  # until the request is cancelled
-            return scope_of_user(request)
-
-        return waiting_scope
+        return {
+            'def': self._blocking,
+            'async': self._waiting,
+            'async-thread': self._in_threadpool,
+            'def-coroutine': self._returning_a_coroutine,
+            'def-waiting-coroutine': self._returning_a_waiting_coroutine,
+        }[self.kind]
 
 
 def build_users_work_app(storage, work: BlockingWork, *, endpoint: str, **options) -> FastAPI:
@@ -131,10 +184,18 @@ def counting_endpoint(calls: list):
     return pay
 
 
+SCOPE_KINDS = ['def', 'async', 'async-thread', 'def-coroutine', 'def-waiting-coroutine']
+
+
+def idemptx_records(caplog) -> list:
+    return [record for record in caplog.records if record.name.startswith('idemptx')]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ['def', 'async'])
+@pytest.mark.parametrize('kind', SCOPE_KINDS)
 @pytest.mark.parametrize('source', CANCEL_SOURCES)
-async def test_cancellation_while_key_scope_runs_ends_the_request_before_the_backend_is_called(source, kind):
+async def test_cancellation_while_key_scope_runs_ends_the_request_before_the_backend_is_called(caplog, source, kind):
+    caplog.set_level(logging.DEBUG, logger='idemptx')
     storage = HookedBackend(InMemoryBackend())
     scope = BlockingScope(kind)
     calls: list[str] = []
@@ -161,20 +222,28 @@ async def test_cancellation_while_key_scope_runs_ends_the_request_before_the_bac
     assert retry.json() == {'call': 1}
     assert calls == ['alice']
     assert scope.calls == 2
+    assert idemptx_records(caplog) == []
+    if kind == 'def-coroutine':
+        # The coroutine returned after the cancellation never ran: it was closed instead.
+        await wait_until(lambda: inspect.getcoroutinestate(scope.coroutines[0]) == inspect.CORO_CLOSED)
+        assert scope.coroutines[0] is not scope.coroutines[-1]
     await wait_for_abandoned_tasks()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('then', ['raises', 'http-exception', 'invalid'])
-@pytest.mark.parametrize('source', ANYIO_CANCEL_SOURCES)
-async def test_anyio_cancellation_while_a_plain_key_scope_runs_goes_through_whatever_it_then_does(caplog, source, then):
-    # anyio does not interrupt the worker thread: the cancellation goes through once key_scope has returned, instead of
-    # its error, which is neither logged nor kept with the cancellation (it may hold user data).
+@pytest.mark.parametrize('then', ['raises', 'http-exception', 'invalid', 'class-raises'])
+@pytest.mark.parametrize('kind', ['def', 'async-thread', 'def-coroutine', 'def-waiting-coroutine'])
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_cancellation_while_key_scope_runs_goes_through_whatever_it_then_does(caplog, source, kind, then):
+    # Neither a worker thread nor the threadpool is interrupted: the cancellation goes through once key_scope or what it
+    # returned is done, instead of its error or its invalid result, which is neither logged, nor answered, nor kept with
+    # the cancellation (it may hold user data).
     caplog.set_level(logging.DEBUG, logger='idemptx')
     storage = HookedBackend(InMemoryBackend())
-    scope = BlockingScope('def', then=then)
+    scope = BlockingScope(kind, then=then)
+    calls: list[str] = []
     cancel = CANCEL_SOURCES[source]()
-    app = build_sync_app(storage, counting_endpoint([]), key_scope=scope.key_scope)
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=scope.key_scope)
 
     async with client_for(cancel.install(app)) as client:
         task = asyncio.create_task(send_as(client, 'alice'))
@@ -186,11 +255,155 @@ async def test_anyio_cancellation_while_a_plain_key_scope_runs_goes_through_what
             scope.release.set()
         await ended(task)
         await cancel.ended_cancelled(task)
+        assert await asyncio.to_thread(scope.returned.wait, STEP_TIMEOUT)
+        await wait_until(lambda: decorator_module._key_scope_limiter().borrowed_tokens == 0)
+        assert sum(storage.counts.values()) == 0
+        assert calls == []
+        retry = await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
 
-    assert scope.returned.is_set()
-    assert sum(storage.counts.values()) == 0
-    assert not [record for record in caplog.records if record.name.startswith('idemptx')]
+    assert status(retry) == 'new'
+    assert calls == ['alice']
+    assert idemptx_records(caplog) == []
     assert 'alice@example.com' not in caplog.text
+    if kind == 'def-coroutine':
+        await wait_until(lambda: inspect.getcoroutinestate(scope.coroutines[0]) == inspect.CORO_CLOSED)
+        assert not scope.coroutine_ran.is_set() or scope.calls == 2
+    await wait_for_abandoned_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_coroutine_a_plain_key_scope_returns_after_its_request_is_cancelled_is_closed_without_warning(source):
+    scope = BlockingScope('def-coroutine')
+    cancel = CANCEL_SOURCES[source]()
+    app = build_sync_app(InMemoryBackend(), counting_endpoint([]), key_scope=scope.key_scope)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        async with client_for(cancel.install(app)) as client:
+            task = asyncio.create_task(send_as(client, 'alice'))
+            try:
+                assert await asyncio.to_thread(scope.started.wait, STEP_TIMEOUT)
+                cancel.cancel(task)
+                await cancel.issued()
+            finally:
+                scope.release.set()
+            await ended(task)
+            await cancel.ended_cancelled(task)
+            await wait_until(lambda: len(scope.coroutines) == 1)
+            await wait_until(lambda: inspect.getcoroutinestate(scope.coroutines[0]) == inspect.CORO_CLOSED)
+        scope.coroutines.clear()
+        del task
+        gc.collect()
+
+    assert not scope.coroutine_ran.is_set()
+    assert [str(warning.message) for warning in caught if 'never awaited' in str(warning.message)] == []
+
+
+async def pending_task(started: asyncio.Event, finish: asyncio.Future) -> str:
+    started.set()
+    return await finish
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_left_running(source):
+    # A Task that key_scope returns may be shared with other code, which owns it: idemptx never cancels it.
+    loop = asyncio.get_running_loop()
+    started, finish = asyncio.Event(), loop.create_future()
+    tasks: list[asyncio.Task] = []
+    release = threading.Event()
+
+    def task_scope(request: Request):
+        tasks.append(anyio.from_thread.run_sync(lambda: loop.create_task(pending_task(started, finish))))
+        assert release.wait(STEP_TIMEOUT)
+        return tasks[0]
+
+    storage = HookedBackend(InMemoryBackend())
+    cancel = CANCEL_SOURCES[source]()
+    app = build_sync_app(storage, counting_endpoint([]), key_scope=task_scope)
+    errors: list[dict] = []
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
+    try:
+        async with client_for(cancel.install(app)) as client:
+            request = asyncio.create_task(send_as(client, 'alice'))
+            try:
+                await asyncio.wait_for(started.wait(), STEP_TIMEOUT)
+                cancel.cancel(request)
+                await cancel.issued()
+            finally:
+                release.set()
+            await ended(request)
+            await cancel.ended_cancelled(request)
+            await wait_until(lambda: decorator_module._key_scope_limiter().borrowed_tokens == 0)
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            assert not tasks[0].done()  # left running: not cancelled
+            finish.set_exception(LookupError('alice@example.com'))
+            await asyncio.wait({tasks[0]}, timeout=STEP_TIMEOUT)
+            assert isinstance(tasks[0].exception(), LookupError)
+        assert sum(storage.counts.values()) == 0
+        tasks.clear()
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+    assert errors == []  # its outcome was retrieved: no 'exception was never retrieved'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_future_that_key_scope_returns_is_not_cancelled_with_the_request_waiting_for_it(source):
+    loop = asyncio.get_running_loop()
+    shared = loop.create_future()
+    asked = asyncio.Event()
+
+    def future_scope(request: Request):
+        loop.call_soon_threadsafe(asked.set)
+        return shared
+
+    storage = HookedBackend(InMemoryBackend())
+    calls: list[str] = []
+    cancel = CANCEL_SOURCES[source]()
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=future_scope)
+    async with client_for(cancel.install(app)) as client:
+        request = asyncio.create_task(send_as(client, 'alice'))
+        await asyncio.wait_for(asked.wait(), STEP_TIMEOUT)
+        for _ in range(5):
+            await asyncio.sleep(0)  # the request now waits for the Future
+        cancel.cancel(request)
+        await cancel.issued()
+        await ended(request)
+        await cancel.ended_cancelled(request)
+        assert not shared.done()  # still the other code's to settle
+        shared.set_result('user-v1:alice')
+        assert sum(storage.counts.values()) == 0
+        retry = await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+    assert status(retry) == 'new'
+    assert calls == ['alice']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', ['returns', 'gives-up'])
+async def test_what_a_plain_key_scope_returns_is_disposed_of_once_whichever_comes_first(monkeypatch, first):
+    disposed: list[object] = []
+    monkeypatch.setattr(decorator_module, '_dispose', disposed.append)
+    handoff = decorator_module._KeyScopeHandoff(asyncio.get_running_loop())
+    value = object()
+
+    if first == 'returns':
+        await asyncio.to_thread(handoff.deliver, value)  # the request has not given up yet: it is kept for it
+        assert disposed == []
+        handoff.abandon()  # the request gives up: it disposes of it
+    else:
+        handoff.abandon()
+        await asyncio.to_thread(handoff.deliver, value)  # returned late: the thread has the loop dispose of it
+        await wait_until(lambda: disposed != [])
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert disposed == [value]
+    assert handoff.take() is None
 
 
 @pytest.mark.asyncio

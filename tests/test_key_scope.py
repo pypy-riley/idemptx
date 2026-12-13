@@ -966,6 +966,29 @@ def started_coroutine_whose_cleanup_raises():
     return coroutine
 
 
+class ClassRaises:
+    """A result whose __class__ raises what it was given: an object can make isinstance() raise that way."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+
+    @property  # type: ignore[misc]
+    def __class__(self):
+        raise self.error
+
+
+class RenamingType(type):
+    """A metaclass that gives its classes a __name__ of its own, which raises."""
+
+    @property
+    def __name__(cls):
+        raise ValueError(f'name for {SECRET_ID}')
+
+
+class Renamed(metaclass=RenamingType):
+    pass
+
+
 def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
     """A key_scope that fails in the given way; SECRET_ID is in every value it returns and every message it raises."""
 
@@ -995,7 +1018,14 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
     def returning(value):
         return lambda request: value
 
+    async def returns_from_a_coroutine(request: Request):
+        return ClassRaises(HTTPException(status_code=409, detail=SECRET_ID))
+
     return {
+        'class-raises-http-exception': returning(ClassRaises(HTTPException(status_code=409, detail=SECRET_ID))),
+        'class-raises-value-error': returning(ClassRaises(ValueError(SECRET_ID))),
+        'awaited-result-whose-class-raises': returns_from_a_coroutine,
+        'type-whose-name-raises': returning(Renamed()),
         'coroutine-whose-cleanup-raises': returns_started_coroutine,
         'claims-to-be-str': returning(Mock(spec=str)),
         'missing-state': user_scope,
@@ -1030,6 +1060,11 @@ FAILURES = {
     'coroutine-after-one-await': ('wrong type', 'coroutine'),
     'coroutine-whose-cleanup-raises': ('wrong type', 'coroutine'),
     'claims-to-be-str': ('wrong type', 'Mock'),
+    # Checked from its actual type: what __class__ raises never reaches the client or the log.
+    'class-raises-http-exception': ('wrong type', 'ClassRaises'),
+    'class-raises-value-error': ('wrong type', 'ClassRaises'),
+    'awaited-result-whose-class-raises': ('wrong type', 'ClassRaises'),
+    'type-whose-name-raises': ('wrong type', 'Renamed'),
 }
 
 
