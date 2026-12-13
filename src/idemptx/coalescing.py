@@ -39,6 +39,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ._key_scope_check import check_key_scope, key_scope_name
 from .decorator import (
+    _COALESCE_MARKER,
+    _IDEMPOTENT_MARKER,
+    _STACKING,
     KeyScope,
     _abandon,
     _call_endpoint,
@@ -51,12 +54,14 @@ from .decorator import (
     _is_async_callable,
     _key_scope_problem,
     _LeaseLostBeforeStart,
+    _own_attribute,
     _resolve_key_scope,
     _route_template,
     _take_pending_cancellation,
     _type_name,
     _wait_shielded,
     _WaitFailed,
+    _wrapped_chain,
 )
 from .responses import _matching_route, expose_sub_response, pop_sub_response, render_response
 
@@ -519,7 +524,9 @@ def coalesce(
     ``async def`` or plain ``def``, and returns the ``Response`` sent to the client, rendered from the endpoint's return
     value the way FastAPI does it. With ``@idempotent``, the only supported order is the route decorator, then
     ``@idempotent(..., required=False)``, then ``@coalesce(...)``, then an ``async def`` endpoint: a request with an
-    ``Idempotency-Key`` then goes to ``@idempotent`` alone.
+    ``Idempotency-Key`` then goes to ``@idempotent`` alone. @coalesce looks for itself and ``@idempotent`` below it
+    through the decorators that name the function they wrap as ``__wrapped__``, as ``functools.wraps`` does, and
+    through a bound method (``obj.method``), to the function it binds.
 
     Raises:
         TypeError: when the decorator is applied, if it is applied twice or above ``@idempotent``, if ``key_scope`` or
@@ -541,8 +548,11 @@ def coalesce(
     )
 
     def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Response]]:
-        if getattr(func, '__idemptx_coalesce__', None) is not None:
-            raise TypeError(_APPLIED_TWICE)
+        for below in _wrapped_chain(func):  # func, and what functools.wraps says it wraps
+            if _own_attribute(below, _IDEMPOTENT_MARKER) is not None:
+                raise TypeError(f'@coalesce must be applied below @idempotent, not above it: {_STACKING}.')
+            if _own_attribute(below, _COALESCE_MARKER) is not None:
+                raise TypeError(_APPLIED_TWICE)
         coalescer = _Coalescer(func, settings)
 
         @wraps(func)
@@ -558,7 +568,7 @@ def coalesce(
             call_raw=coalescer.call_raw,
             hooks=coalescer.hooks,
         )
-        setattr(wrapper, '__idemptx_coalesce__', info)
+        setattr(wrapper, _COALESCE_MARKER, info)
         return wrapper
 
     return decorator

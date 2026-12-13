@@ -24,7 +24,7 @@ from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ._key_scope_check import check_key_scope, key_scope_name
+from ._key_scope_check import _METHOD_FUNCTION, _MISSING, _entry, _own_dict, check_key_scope, key_scope_name
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
 from .responses import (
@@ -1409,6 +1409,95 @@ def idempotent(
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
 
 
+# Set by @coalesce on its wrapper, to what @idempotent right above it needs (see idemptx.coalescing._CoalesceInfo), and
+# by @idempotent on its own, so that @coalesce can refuse to be applied above it. A decorator between them is seen
+# through what functools.wraps leaves on its wrapper: a copy of both, or `__wrapped__` (see _wrapped_chain); a method
+# bound from a wrapper, through the function it binds (see _own_attribute).
+_COALESCE_MARKER = '__idemptx_coalesce__'
+_IDEMPOTENT_MARKER = '__idemptx_idempotent__'
+_STACKING = '@app.get(...), then @idempotent(..., required=False), then @coalesce(...), then the async def endpoint'
+# How many functions _wrapped_chain looks at: the one a decorator is applied to and those that it wraps.
+_MAX_WRAPPED = 64
+
+
+def _own_attribute(func: object, name: str) -> Any:
+    """
+    The attribute `name` that `func` holds itself, in its __dict__, or None: never one that a class computes, such as
+    any attribute of a Mock. A bound method (a types.MethodType, exactly) holds none itself: Python reads them on the
+    function it binds, its `__func__`, and so they are read here, through the slot of types.MethodType. The __dict__ is
+    read as _own_dict reads it, without running code of the application.
+    """
+    kind = type(func)  # not isinstance, which reads __class__, as a Mock with a spec answers it
+    while kind is types.MethodType:
+        func = _METHOD_FUNCTION.__get__(func)
+        kind = type(func)
+    own = _own_dict(func)
+    value = _MISSING if own is None else _entry(own, name)
+    return None if value is _MISSING else value
+
+
+def _wrapped_chain(func: object) -> list[object]:
+    """
+    `func`, then the function that its `__wrapped__` names, as functools.wraps sets it, then the one that this one's
+    names, and so on: each read as _own_attribute reads it (a bound method's on the function it binds, while the method
+    itself stands in the chain), each once, at most _MAX_WRAPPED in all.
+    """
+    chain = [func]
+    while len(chain) < _MAX_WRAPPED:
+        below = _own_attribute(chain[-1], '__wrapped__')
+        if below is None or any(below is seen for seen in chain):
+            break
+        chain.append(below)
+    return chain
+
+
+def _coalesce_below(func: object) -> Any:
+    """What the @coalesce that `func` is, or that a decorator `func` is wraps, set on its wrapper, or None."""
+    for below in _wrapped_chain(func):
+        info = _own_attribute(below, _COALESCE_MARKER)
+        if info is not None:
+            return info
+    return None
+
+
+def _endpoint_below(func: Callable[..., Any], info: Any, required: bool) -> Callable[..., Any]:
+    """
+    For @idempotent applied to `func`, a @coalesce wrapper (`info` is what it set): the endpoint that @coalesce wraps,
+    called without it, which @idempotent runs for a request with an Idempotency-Key. Such a request never goes through
+    @coalesce, and @idempotent stores and replays the endpoint's own result, as without @coalesce. Nothing that
+    @coalesce set is changed: the same @coalesce wrapper may serve another route by itself.
+    """
+    kind = type(func)
+    if kind is types.MethodType:  # bound from a @coalesce wrapper, or from what wraps one
+        raise TypeError(
+            '@idempotent cannot be applied to a method bound from @coalesce: it would call the endpoint without the '
+            'object the method is bound to. Apply both decorators in the class, or both to the bound method: '
+            f'{_STACKING}.'
+        )
+    if info.wrapper is not func:  # a copy of what @coalesce set, or one that a __wrapped__ leads to
+        raise TypeError(
+            f'@idempotent must be applied right above @coalesce, with no decorator between them: {_STACKING}.'
+        )
+    if not info.endpoint_is_async:
+        raise TypeError(
+            '@idempotent above @coalesce supports only an async def endpoint: with a plain def endpoint, a cancelled '
+            'request could give up its Idempotency-Key while the endpoint still runs in its thread.'
+        )
+    if required:
+        logger.warning(
+            '@idempotent(required=True) is applied above @coalesce on %s.%s: every request without an Idempotency-Key '
+            'is refused, so @coalesce never coalesces any. Pass required=False.',
+            func.__module__,
+            func.__qualname__,
+        )
+    call_raw = info.call_raw
+
+    async def endpoint(*args: Any, **kwargs: Any) -> Any:
+        return await call_raw(args, kwargs)
+
+    return endpoint
+
+
 def idempotent(
     storage_backend: Annotated[
         StorageBackend | AsyncStorageBackend, 'Implements the idempotency storage logic (e.g., RedisBackend)'
@@ -1471,6 +1560,12 @@ def idempotent(
     ``key_scope``, keys are byte for byte those of idemptx 0.3.0, so responses and locks stored before the upgrade are
     still found.
 
+    Applied right above ``@coalesce(...)``, over an ``async def`` endpoint, a request with an ``Idempotency-Key`` runs
+    the endpoint itself, without ``@coalesce``, and one without a key goes to ``@coalesce`` (with ``required=False``;
+    ``required=True`` refuses it, and logs a warning when applied). A decorator between them is seen if its wrapper
+    names the function it wraps as ``__wrapped__``, as ``functools.wraps`` does, or holds a copy of its attributes; a
+    method bound from a wrapper (``obj.method``) is seen through the function it binds.
+
     Raises:
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
             that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object that
@@ -1494,7 +1589,9 @@ def idempotent(
             ``partial`` that overrides ``__call__``; a ``partial`` set as a class's ``__call__``
             (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, takes more than 64 steps
             (each partial, method, object, wrapper and function on the way, the one it ends in included) or binds more
-            than 256 arguments. Or if a ``partial`` or a method binds such a marker, by position or by keyword.
+            than 256 arguments. Or if a ``partial`` or a method binds such a marker, by position or by keyword. Also
+            if it is applied above ``@coalesce`` with another decorator between them that can be seen, to a method
+            bound from ``@coalesce``, or above ``@coalesce`` over a plain ``def`` endpoint.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
@@ -1514,6 +1611,9 @@ def idempotent(
 
     def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Any]]:
         is_async = _is_async_callable(func)
+        # What runs for a request with an Idempotency-Key: the endpoint, or, right above @coalesce, the one it wraps.
+        coalesced = _coalesce_below(func)
+        endpoint = func if coalesced is None else _endpoint_below(func, coalesced, required)
         response_capture = ResponseCapture(
             endpoint_name=f'{func.__module__}.{func.__qualname__}', cache_status_codes=cache_status_codes
         )
@@ -1566,7 +1666,7 @@ def idempotent(
 
                 response = await _run_under_lease(
                     lease,
-                    partial(_call_endpoint_to_completion, func, is_async, args, kwargs),
+                    partial(_call_endpoint_to_completion, endpoint, is_async, args, kwargs),
                     render=partial(render_response, request=request, endpoint=wrapper, sub_response=sub_response),
                     response_capture=response_capture,
                     idempotency_key=idempotency_key,
@@ -1582,6 +1682,7 @@ def idempotent(
 
         # Name of the hidden Response parameter added for FastAPI, None if the endpoint declares its own.
         sub_response_parameter = expose_sub_response(wrapper, func)
+        setattr(wrapper, _IDEMPOTENT_MARKER, True)
         return wrapper
 
     return decorator
