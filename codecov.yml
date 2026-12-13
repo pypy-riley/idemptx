@@ -1,0 +1,13 @@
+# Codecov settings. The test jobs of .github/workflows/ci.yml upload the coverage (see "CI" in CONTRIBUTING.md).
+# Coverage only informs: Codecov posts no comment on pull requests, and its statuses report coverage and its change
+# without ever failing.
+comment: false
+
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true

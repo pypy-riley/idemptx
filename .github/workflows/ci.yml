@@ -71,6 +71,12 @@ jobs:
       Test (Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},
       Redis ${{ matrix.redis-server }})
     runs-on: ubuntu-latest
+    # id-token: write lets the Codecov step below authenticate with a GitHub OIDC token instead of a stored one. A job's
+    # permissions replace the workflow's, so contents: read is repeated. release.yml, which runs this workflow, grants
+    # id-token: write to it as well: a called workflow cannot have a permission its caller does not grant.
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -157,6 +163,26 @@ jobs:
           "
       - name: Test with coverage
         run: make test-cov
+      # Sends the coverage.xml that make test-cov writes to Codecov, which merges the reports of all the test jobs of a
+      # commit; each upload is named after its job. Pull requests from forks get no OIDC token: for those the action
+      # uploads without one. Coverage only informs, so neither a failed upload nor a Codecov outage may fail this job,
+      # which the ruleset on main requires and a release waits for: fail_ci_if_error: false covers the upload itself,
+      # continue-on-error the steps of the action before it, such as fetching the OIDC token. The action downloads the
+      # Codecov CLI with curl, which has no overall time limit: a connection that stalls would otherwise run until the
+      # job's own limit of 360 minutes cancels the whole job, which continue-on-error cannot help with. timeout-minutes
+      # stops the step instead, and continue-on-error then lets the job go on.
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          use_oidc: true
+          files: ./coverage.xml
+          disable_search: true
+          name: >-
+            Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},
+            Redis ${{ matrix.redis-server }}
+          fail_ci_if_error: false
       # The lint job type-checks on Python 3.12. This job does it again on the newest Python, with the newest versions
       # it allows, both for the oldest Python as mypy's target (make typecheck) and for its own.
       - name: Type check

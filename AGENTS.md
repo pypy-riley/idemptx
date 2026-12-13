@@ -43,7 +43,7 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
   (Installation, Redis Compatibility); CONTRIBUTING.md lists the steps for a new redis-py major.
 - The Python badge at the top of `README.md` is static, not read from PyPI: it lists the Python versions the test
   jobs of `ci.yml` run. When those change, change the badge too, as is in every `README.<language>.md` (badges are not
-  translated), and update their hashes.
+  translated), and update their hashes. The Coverage badge next to the CI badge reads Codecov and needs no update.
 - Community files: `SECURITY.md` (supported versions, private vulnerability reporting, scope), the issue forms in
   `.github/ISSUE_TEMPLATE/` and `.github/PULL_REQUEST_TEMPLATE.md`. The pull request checklist restates rules of
   this file and CONTRIBUTING.md: a change to one of those rules updates it too.
@@ -56,7 +56,7 @@ dependencies are not installed" until `make install` has run.
 ```bash
 make install    # poetry install (runtime + dev dependencies)
 make test       # pytest tests/
-make test-cov   # pytest with a coverage report of missing lines (what CI runs)
+make test-cov   # pytest with a coverage report of missing lines and coverage.xml (what CI runs)
 make lint       # ruff check src tests scripts examples
 make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
 make format     # ruff format src tests scripts examples
@@ -78,7 +78,11 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 mak
 
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
 resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
-included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally.
+included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally. Each test
+job also uploads the `coverage.xml` of `make test-cov` to Codecov, authenticated with a GitHub OIDC token rather than a
+stored secret. The upload must never fail a job or hold it up: keep `fail_ci_if_error: false`, `continue-on-error: true`
+and `timeout-minutes` on that step, so that a failed or hanging upload leaves the job's result to its other checks;
+`codecov.yml` keeps Codecov's statuses informational (see "Coverage" in CONTRIBUTING.md).
 
 ## Core invariant
 

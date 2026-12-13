@@ -15,8 +15,9 @@ check-env:
 test: check-env
 	poetry run pytest tests/
 
+# Also writes coverage.xml, which CI uploads to Codecov (see "Coverage" in CONTRIBUTING.md).
 test-cov: check-env
-	poetry run pytest --cov=idemptx --cov-report=term-missing tests/
+	poetry run pytest --cov=idemptx --cov-report=term-missing --cov-report=xml tests/
 
 lint: check-env
 	poetry run ruff check src tests scripts examples
@@ -53,6 +54,6 @@ publish: build
 	poetry publish
 
 clean:
-	rm -rf dist .pytest_cache .ruff_cache .coverage htmlcov
+	rm -rf dist .pytest_cache .ruff_cache .coverage coverage.xml htmlcov
 	find . -name '*.pyc' -exec rm -f {} +
 	find . -name '__pycache__' -exec rm -rf {} +

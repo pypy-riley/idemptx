@@ -19,6 +19,7 @@ build/
 
 # Test / coverage
 .coverage
+coverage.xml
 .cache/
 htmlcov/
 
