@@ -33,14 +33,18 @@ redis = ">=4.5.5,<9"
 
 [tool.poetry.group.dev.dependencies]
 ruff = "^0.3.4"
-pre-commit = "^3.7.0"
-pytest = "^8.3.5"
-pytest-asyncio = "^0.26.0"
+# pre-commit installs filelock through virtualenv, and every filelock release with the fixes for its security
+# advisories (4.3.0 has all of them) needs Python 3.11: neither is installed on Python 3.10 (see CONTRIBUTING.md).
+pre-commit = { version = "^3.7.0", python = ">=3.11" }
+filelock = { version = ">=4.3.0", python = ">=3.11" }
+# 9.0.3 fixes a security advisory. pytest-asyncio allows pytest 9 from 1.3.0 on.
+pytest = "^9.0.3"
+pytest-asyncio = "^1.3.0"
 httpx = "^0.28.1"
 fakeredis = "^2.28.1"
 pytest-cov = "^6.1.1"
 # Imported by .github/workflows/redis-canary.yml to compare redis-py versions. No caret: the major version of
-# packaging is the year, so ^ would cap it there. pytest asks for >=20 as well.
+# packaging is the year, so ^ would cap it there.
 packaging = ">=20"
 # `make typecheck`. A new mypy release can report new errors, so only its patch version moves, as with ruff.
 mypy = "~2.4"
@@ -56,6 +60,9 @@ format.quote-style = "single"
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+# Each asynchronous fixture runs in the event loop of its test, as all of them are function-scoped. pytest-asyncio
+# warns at every run while this is unset.
+asyncio_default_fixture_loop_scope = "function"
 
 # `make typecheck`: the public API as a user's type checker sees it, on the oldest supported Python, and the examples.
 [tool.mypy]
