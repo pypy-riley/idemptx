@@ -104,6 +104,25 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
+The ruleset that protects `main` (see [Branches, commits and pull requests](#branches-commits-and-pull-requests))
+requires these 17 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
+`README translations`, `Payments example`, `Build and smoke-test wheel (Python 3.10)`,
+`Build and smoke-test wheel (Python 3.15)`, and the twelve
+`Test (Python <python>, redis-py <redis-py>, FastAPI <fastapi>, Redis <redis-server>)` jobs, one for each entry of
+the matrix of the `test` job in `.github/workflows/ci.yml`: their full names come from there. A required check that
+no job reports any more keeps every pull request waiting for it, and a new job is not required until it is added to
+the ruleset. So a pull request that adds, removes or renames a job, or changes a job's matrix (the test combinations,
+the Python versions of the build job), says so in its description, and the ruleset changes with it:
+
+1. Once every job of that pull request has reported success, new ones included, and before it is merged, a
+   maintainer opens **Settings → Rules → Rulesets → Protect main**, removes the names that no job reports any more,
+   adds the new ones with GitHub Actions as their source, and clicks **Save changes**. If the pull request removes or
+   renames a required check, that missing check blocks a normal merge until a maintainer updates the ruleset.
+2. Merge that pull request.
+3. Other open pull requests do not report the new checks yet. Their authors bring the latest `main` into their
+   branch (merge or rebase) and push it, which runs CI again. If the change only removed checks and added no new
+   required name, they need not run again.
+
 The Python badge at the top of `README.md` lists the Python versions of the test jobs. It is a static badge: PyPI's
 metadata describes the newest stable release, not `main`. When the test jobs' Python versions change, change the
 badge in the same pull request, in `README.md` and, unchanged, in every translation (see
@@ -131,7 +150,10 @@ For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
 1. The canary tests its betas, then the release. Fix what fails.
 2. In a pull request, raise the upper bound in `pyproject.toml` (e.g. `<10`). The `latest` CI jobs then install 9.x
    (on the Python versions it supports). In the same pull request:
-   - add a job with `redis-py: '8.*'` to the matrix in `ci.yml`, so 8.x stays tested;
+   - add a job with `redis-py: '8.*'` to the matrix in `ci.yml`, so 8.x stays tested. Once the new job has reported
+     success for the first time, and before the pull request is merged, ask a maintainer to remove the names that no
+     job reports any more from **Protect main** and add the new one, with GitHub Actions as its source (see
+     [CI](#ci));
    - update the redis requirement that the build job of `ci.yml` expects in the wheel's metadata;
    - update README.md: the range under Installation and Redis Compatibility, and the notes there on what changed
      (defaults for retries, timeouts, connections and protocol).
@@ -216,6 +238,11 @@ request with a single commit, GitHub may fill in that commit's title instead. De
 The checklist in `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub puts in every new pull request, restates these
 rules: when you change one of them, change the checklist too.
 
+`main` is protected by a ruleset, **Protect main**: changes reach it only through a pull request, and only once all
+17 checks of CI pass (see [CI](#ci)); no approving review is required. Nobody can push to `main` directly, force-push
+it or delete it. Repository admins can bypass the ruleset, but only to merge a pull request: they cannot push to
+`main` directly either.
+
 A pull request with a user-visible change (behavior, public API, options, dependencies, supported versions) adds an
 entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md), in the same pull request. Use the
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) category that fits (Added, Changed, Deprecated, Removed,
@@ -241,7 +268,8 @@ Releases are published by `.github/workflows/release.yml` when a `v*` tag is pus
    and `[0.3.0]` compares the previous tag with the new one. A release that starts a new release line (0.4.0, or its
    first pre-release) also updates *Supported versions* in [SECURITY.md](SECURITY.md).
 
-2. Tag the merged commit on `main` with `v` followed by exactly the version in `pyproject.toml`, and push the tag:
+2. Tag the merged commit on `main` with `v` followed by exactly the version in `pyproject.toml`, and push the tag.
+   Check it before pushing: a pushed `v*` tag cannot be deleted or moved without disabling a ruleset (see below).
 
    ```bash
    git switch main && git pull
@@ -261,9 +289,20 @@ Releases are published by `.github/workflows/release.yml` when a `v*` tag is pus
 4. Approve the deployment: open the workflow run under **Actions**, click **Review deployments**, select `pypi`
    and approve.
 
-If the tag does not match the version, delete it (`git push origin :refs/tags/v0.3.0` and `git tag -d v0.3.0`), fix
-the version on `main`, and tag again. PyPI never accepts the same version twice, so a version that was published
-cannot be re-released: bump it instead.
+If the tag does not match the version: after CI passes, a tag mismatch fails the version check before the workflow
+builds the release distributions or publishes to PyPI. The tag stays, though: a ruleset, **Protect release tags**,
+keeps every `v*` tag from being deleted or moved, by anyone, admins included (pushing a new tag is not affected). To
+delete it, ask a maintainer with permission to edit the repository's rulesets to do these steps. While the ruleset is
+disabled, it protects no release tags.
+
+1. Under **Settings → Rules → Rulesets**, open **Protect release tags**, set **Enforcement status** to **Disabled**
+   and click **Save changes**.
+2. Delete the tag on GitHub: `git push origin :refs/tags/v0.3.0`.
+3. Right away, set **Enforcement status** back to **Active** and click **Save changes** again.
+4. Then delete the local tag: `git tag -d v0.3.0`.
+5. Fix the version in a pull request, as in step 1 of [Steps](#steps), and once it is merged, tag again.
+
+PyPI never accepts the same version twice, so a version that was published cannot be re-released: bump it instead.
 
 ### One-time setup
 
