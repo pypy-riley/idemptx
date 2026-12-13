@@ -62,8 +62,9 @@ A coroutine function, or a callable whose ``__call__`` is one, runs on the event
 worker thread, at most 40 at a time per event loop, apart from the threadpool that Starlette runs plain-function
 endpoints and dependencies in; a function that only reads ``request.state`` is best written as ``async def``. If the
 function returns an awaitable, it is awaited once. A Task or a Future it returns stays the application's: idemptx never
-cancels it, even when its request is cancelled. A coroutine it returns that has not started when its request is
-cancelled is closed.
+cancels it, even when its request is cancelled, and retrieves an exception it raises, even once the request has stopped
+waiting for it, so that asyncio never hands it to the event loop's exception handler; a Future of another event loop
+fails the request. A coroutine it returns that has not started when its request is cancelled is closed.
 
 The scope must be a string that is not blank (empty or whitespace only) and that can be encoded as UTF-8: the same
 string for every attempt of a request, e.g. ``f'user-v1:{user.id}'`` for a user that a dependency verified and put in
@@ -406,8 +407,11 @@ def _dispose(value: object) -> None:
     """
     Disposes of what key_scope returned, or what that returned in turn, when its request does not use it: a coroutine
     that is not running is closed (always on the event loop but for a closed one), so that it does not warn that it was
-    never awaited, and a Future (a Task, say) is left to run, not cancelled, since other code may share it and owns it,
-    but its outcome is marked as retrieved once it is done, as asyncio.shield does. Anything else is left as it is.
+    never awaited, and a Future (a Task, say) of the running event loop is left to run, not cancelled, since other code
+    may share it and owns it, but its outcome is retrieved once it is done, so that asyncio never hands an exception it
+    raises to the loop's exception handler, which would log it. A Future of another event loop, which idemptx never
+    waits for, and anything else are left as they are. The Future's own methods are not called: those of
+    asyncio.Future are, whatever a subclass overrides.
     """
     try:
         cls = type(value)
@@ -415,26 +419,61 @@ def _dispose(value: object) -> None:
             coroutine = cast('types.CoroutineType[Any, Any, Any]', value)
             if inspect.getcoroutinestate(coroutine) in (inspect.CORO_CREATED, inspect.CORO_SUSPENDED):
                 coroutine.close()
-        elif issubclass(cls, asyncio.Future):
-            cast('asyncio.Future[Any]', value).add_done_callback(_retrieve_outcome)
+        elif issubclass(cls, asyncio.Future) and not _of_another_loop(value):
+            asyncio.Future.add_done_callback(cast('asyncio.Future[Any]', value), _retrieve_outcome)
     except Exception:
         pass  # its own cleanup failed: it is not what the request ends with
 
 
 def _retrieve_outcome(future: 'asyncio.Future[Any]') -> None:
-    if not future.cancelled():
-        future.exception()
+    if not asyncio.Future.cancelled(future):
+        asyncio.Future.exception(future)
 
 
-async def _await_once(awaitable: object) -> object:
+def _of_another_loop(value: object) -> bool:
+    """Whether value is a Future of another event loop than the running one, which it cannot be awaited from."""
+    if not issubclass(type(value), asyncio.Future):
+        return False
+    try:
+        return asyncio.Future.get_loop(cast('asyncio.Future[Any]', value)) is not asyncio.get_running_loop()
+    except Exception:
+        return True
+
+
+async def _await_once(awaitable: object) -> tuple[object, BaseException | None]:
     """
-    Awaits what key_scope returned once. A Future (a Task, say) is awaited through asyncio.shield: other code may share
-    it, so a request that is cancelled meanwhile stops waiting for it without cancelling it. A coroutine or another
-    awaitable is the request's own, and gets the cancellation.
+    Awaits what key_scope returned once, and returns its result and None, or None and the exception it raised.
+
+    A Future (a Task, say) of the running event loop may be shared with other code, which owns it: the request waits
+    for it with asyncio.wait, which never cancels it, then reads its outcome, which marks an exception as retrieved; a
+    Future that other code cancelled counts as raising CancelledError, which is not the request's cancellation. A
+    request cancelled while it waits stops waiting, leaves the Future running and has its outcome retrieved once it is
+    done (see _dispose), then raises the cancellation it caught. Either way, asyncio never hands an exception of the
+    Future to the loop's exception handler, which would log it, and the Future's own methods are not called to read its
+    outcome: those of asyncio.Future are. If asyncio.wait raises anything else, which only methods that a subclass
+    overrides can make it do, the request fails with that exception, as if the Future had raised it. A coroutine or
+    another awaitable is the request's own, and gets the cancellation.
     """
-    if issubclass(type(awaitable), asyncio.Future):
-        return await asyncio.shield(cast('asyncio.Future[object]', awaitable))
-    return await cast(Awaitable[object], awaitable)
+    if not issubclass(type(awaitable), asyncio.Future):
+        try:
+            return await cast(Awaitable[object], awaitable), None
+        except Exception as exc:
+            return None, exc
+    future = cast('asyncio.Future[object]', awaitable)
+    try:
+        await asyncio.wait({future})
+    except Exception as exc:
+        _dispose(future)
+        return None, exc
+    except BaseException:
+        _dispose(future)
+        raise
+    if asyncio.Future.cancelled(future):
+        return None, asyncio.CancelledError()
+    error = asyncio.Future.exception(future)
+    if error is not None:
+        return None, error
+    return asyncio.Future.result(future), None
 
 
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
@@ -763,26 +802,25 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
     raise RuntimeError(_KEY_SCOPE_FAILED) from None
 
 
-async def _call_key_scope(key_scope: KeyScope, is_async: bool, request: Request) -> tuple[object, Exception | None]:
+async def _call_key_scope(key_scope: KeyScope, is_async: bool, request: Request) -> tuple[object, BaseException | None]:
     """
-    Calls key_scope(request), and awaits what it returns once if that is awaitable, but only if the request is still
-    not cancelled by then: a coroutine that has not started is then closed instead (see _dispose). Returns the result
-    and None, or None and the exception that the call or the awaitable raised. A cancellation propagates.
+    Calls key_scope(request), and awaits what it returns once if that is awaitable (see _await_once), but only if the
+    request is still not cancelled by then: a coroutine that has not started is then closed instead (see _dispose).
+    Returns the result and None, or None and the exception that the call or the awaitable raised. A Future of another
+    event loop is not awaited, which could only fail or never end: it is returned as the result, of the wrong type. A
+    cancellation propagates.
     """
     try:
         result: object = key_scope(request) if is_async else await _run_key_scope_in_thread(partial(key_scope, request))
     except Exception as exc:
         return None, exc
-    if not _is_awaitable(result):
+    if not _is_awaitable(result) or _of_another_loop(result):
         return result, None
     cancellation = await _take_pending_cancellation()
     if cancellation is not None:
         _dispose(result)
         raise cancellation
-    try:
-        return await _await_once(result), None
-    except Exception as exc:
-        return None, exc
+    return await _await_once(result)
 
 
 def _type_name(value: object) -> str:

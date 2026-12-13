@@ -4,8 +4,9 @@ key_scope and the cancellation of a request, by the server's Task.cancel() and b
 A cancellation while key_scope runs, or while the request awaits what it returned, ends the request before it reads the
 cache or takes the lock, whatever key_scope then returns or raises: nothing is stored or logged, and a retry runs the
 endpoint. What key_scope returns after its request was cancelled is disposed of once: a coroutine that has not started is
-closed, and a Task or a Future is left running, never cancelled. A cancellation while the endpoint runs keeps the guarantees of 0.3.1, under the
-request's scope: without key_scope, the response is stored under the key that 0.3.1 uses. A plain-function key_scope
+closed, and a Task or a Future is left running, never cancelled, and an exception it raises later is retrieved, never
+handed to the event loop's exception handler. A cancellation while the endpoint runs keeps the guarantees of 0.3.1, under
+the request's scope: without key_scope, the response is stored under the key that 0.3.1 uses. A plain-function key_scope
 keeps its worker thread until it returns, with threads of its own, handed out first come, first served.
 
 Races are ordered with events, never with sleeps (see tests/test_locking.py, whose cancel sources these tests use).
@@ -17,6 +18,7 @@ import inspect
 import logging
 import threading
 import warnings
+import weakref
 
 import anyio.from_thread
 import anyio.to_thread
@@ -305,14 +307,65 @@ async def pending_task(started: asyncio.Event, finish: asyncio.Future) -> str:
     return await finish
 
 
+class WatchedFuture(asyncio.Future):
+    """
+    A Future that sets `watched` once something waits for it with a callback, as asyncio.wait does: idemptx adds its own
+    callbacks with asyncio.Future's method, which this override does not see.
+    """
+
+    def __init__(self, *, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(loop=loop)
+        self.watched = asyncio.Event()
+
+    def add_done_callback(self, fn, *, context=None) -> None:
+        super().add_done_callback(fn, context=context)
+        self.watched.set()
+
+
+class WatchedTask(asyncio.Task):
+    """A Task that sets `watched` once something waits for it with a callback (see WatchedFuture)."""
+
+    def __init__(self, coro, *, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(coro, loop=loop)
+        self.watched = asyncio.Event()
+
+    def add_done_callback(self, fn, *, context=None) -> None:
+        super().add_done_callback(fn, context=context)
+        self.watched.set()
+
+
+def shared_work(kind: str) -> tuple[asyncio.Future, asyncio.Future]:
+    """Work that other code owns and settles through `inner`: a Future itself, or a Task that waits for one."""
+    loop = asyncio.get_running_loop()
+    inner: asyncio.Future = loop.create_future()
+    if kind == 'future':
+        future = WatchedFuture(loop=loop)
+        return future, future
+    return WatchedTask(pending_task(asyncio.Event(), inner), loop=loop), inner
+
+
+def handed_to_the_loop(errors: list) -> list:
+    """What asyncio handed to the loop's exception handler, as text: an exception never retrieved, say."""
+    return [f'{context.get("message")}: {context.get("exception")!r}' for context in errors]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', CANCEL_SOURCES)
-async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_left_running(source):
-    # A Task that key_scope returns may be shared with other code, which owns it: idemptx never cancels it.
+async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_left_running(monkeypatch, source):
+    # A Task that key_scope returns may be shared with other code, which owns it: idemptx never cancels it, and an
+    # exception it raises later is retrieved, not left for asyncio to hand to the loop's exception handler.
     loop = asyncio.get_running_loop()
     started, finish = asyncio.Event(), loop.create_future()
     tasks: list[asyncio.Task] = []
     release = threading.Event()
+    disposed = asyncio.Event()
+    dispose = decorator_module._dispose
+
+    def disposing(value: object) -> None:
+        dispose(value)
+        disposed.set()
+
+    monkeypatch.setattr(decorator_module, '_dispose', disposing)
 
     def task_scope(request: Request):
         tasks.append(anyio.from_thread.run_sync(lambda: loop.create_task(pending_task(started, finish))))
@@ -335,52 +388,190 @@ async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_
                 release.set()
             await ended(request)
             await cancel.ended_cancelled(request)
-            await wait_until(lambda: decorator_module._key_scope_limiter().borrowed_tokens == 0)
-            for _ in range(3):
-                await asyncio.sleep(0)
+            await asyncio.wait_for(disposed.wait(), STEP_TIMEOUT)  # the Task returned too late is disposed of
 
             assert not tasks[0].done()  # left running: not cancelled
             finish.set_exception(LookupError('alice@example.com'))
-            await asyncio.wait({tasks[0]}, timeout=STEP_TIMEOUT)
-            assert isinstance(tasks[0].exception(), LookupError)
+            await asyncio.wait({tasks[0]}, timeout=STEP_TIMEOUT)  # waits without reading its exception
         assert sum(storage.counts.values()) == 0
+        alive = weakref.ref(tasks[0])
         tasks.clear()
+        del request
         gc.collect()
+        assert alive() is None
     finally:
         loop.set_exception_handler(None)
-    assert errors == []  # its outcome was retrieved: no 'exception was never retrieved'
+    assert handed_to_the_loop(errors) == []
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['future', 'task'])
 @pytest.mark.parametrize('source', CANCEL_SOURCES)
-async def test_future_that_key_scope_returns_is_not_cancelled_with_the_request_waiting_for_it(source):
+async def test_shared_work_that_fails_after_its_request_stopped_waiting_is_not_handed_to_the_event_loop(
+    caplog, source, kind
+):
+    """
+    A request cancelled while it waits for a Future or a Task that key_scope returned stops waiting, and leaves it
+    running: when it fails later, its exception is retrieved, so that asyncio does not hand it, user data included, to
+    the loop's exception handler.
+    """
+    caplog.set_level(logging.DEBUG, logger='idemptx')
     loop = asyncio.get_running_loop()
-    shared = loop.create_future()
-    asked = asyncio.Event()
+    errors: list[dict] = []
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
+    shared, settle = shared_work(kind)
+    returned = [shared]
 
-    def future_scope(request: Request):
-        loop.call_soon_threadsafe(asked.set)
-        return shared
+    def shared_scope(request: Request):
+        return returned[0]
 
     storage = HookedBackend(InMemoryBackend())
     calls: list[str] = []
     cancel = CANCEL_SOURCES[source]()
-    app = build_sync_app(storage, counting_endpoint(calls), key_scope=future_scope)
-    async with client_for(cancel.install(app)) as client:
-        request = asyncio.create_task(send_as(client, 'alice'))
-        await asyncio.wait_for(asked.wait(), STEP_TIMEOUT)
-        for _ in range(5):
-            await asyncio.sleep(0)  # the request now waits for the Future
-        cancel.cancel(request)
-        await cancel.issued()
-        await ended(request)
-        await cancel.ended_cancelled(request)
-        assert not shared.done()  # still the other code's to settle
-        shared.set_result('user-v1:alice')
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=shared_scope)
+    try:
+        async with client_for(cancel.install(app)) as client:
+            request = asyncio.create_task(send_as(client, 'alice'))
+            await asyncio.wait_for(shared.watched.wait(), STEP_TIMEOUT)  # the request waits for it now
+            cancel.cancel(request)
+            await cancel.issued()
+            await ended(request)
+            await cancel.ended_cancelled(request)
+            assert not shared.done()  # left running: not cancelled
+
+            settle.set_exception(LookupError('alice@example.com'))
+            await asyncio.wait({shared}, timeout=STEP_TIMEOUT)  # waits without reading its exception
+            assert shared.done()
+        assert calls == []
         assert sum(storage.counts.values()) == 0
-        retry = await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
-    assert status(retry) == 'new'
-    assert calls == ['alice']
+        alive = weakref.ref(shared)
+        returned.clear()
+        del shared, settle, request
+        gc.collect()
+        assert alive() is None
+    finally:
+        loop.set_exception_handler(None)
+    assert handed_to_the_loop(errors) == []
+    assert idemptx_records(caplog) == []
+    assert 'alice@example.com' not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['result', 'exception', 'cancelled'])
+@pytest.mark.parametrize('kind', ['future', 'task'])
+async def test_shared_work_that_key_scope_returns_gives_its_outcome_to_the_request_waiting_for_it(
+    caplog, kind, outcome
+):
+    """
+    A request that waits for a Future or a Task that key_scope returned gets its result, or fails with a 500 when it
+    raises or other code cancels it, which is not the request's cancellation; an exception is retrieved either way.
+    """
+    loop = asyncio.get_running_loop()
+    errors: list[dict] = []
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
+    shared, settle = shared_work(kind)
+    returned = [shared]
+
+    def shared_scope(request: Request):
+        return returned[0]
+
+    storage = HookedBackend(InMemoryBackend())
+    calls: list[str] = []
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=shared_scope)
+    try:
+        async with client_for(app) as client:
+            request = asyncio.create_task(send_as(client, 'alice'))
+            await asyncio.wait_for(shared.watched.wait(), STEP_TIMEOUT)  # the request waits for it now
+            if outcome == 'result':
+                settle.set_result('user-v1:alice')
+            elif outcome == 'exception':
+                settle.set_exception(LookupError('alice@example.com'))
+            else:
+                shared.cancel()
+            await asyncio.wait({request}, timeout=STEP_TIMEOUT)
+            failure = request.exception()  # the request's own outcome: the app has no exception handler
+            response = None if failure else request.result()
+        alive = weakref.ref(shared)
+        returned.clear()
+        del shared, settle, request
+        gc.collect()
+        assert alive() is None
+    finally:
+        loop.set_exception_handler(None)
+    assert handed_to_the_loop(errors) == []
+    assert 'alice@example.com' not in caplog.text
+    if outcome == 'result':
+        assert status(response) == 'new'
+        assert calls == ['alice']
+        return
+    assert type(failure) is RuntimeError  # answered with a 500
+    assert str(failure) == decorator_module._KEY_SCOPE_FAILED
+    assert calls == []
+    assert sum(storage.counts.values()) == 0
+    raised = 'LookupError' if outcome == 'exception' else 'CancelledError'
+    [record] = idemptx_records(caplog)
+    assert f'.shared_scope failed for POST /pay: raised ({raised}).' in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_future_of_another_event_loop_fails_the_request_without_being_waited_for(caplog):
+    # It could only fail, or never end: it is refused at once, as a result of the wrong type, and left as it is.
+    other = asyncio.new_event_loop()
+    try:
+        foreign = other.create_future()
+        storage = HookedBackend(InMemoryBackend())
+        calls: list[str] = []
+        app = build_sync_app(storage, counting_endpoint(calls), key_scope=lambda request: foreign)
+        async with client_for(app) as client:
+            with pytest.raises(RuntimeError, match='key_scope did not return a valid scope'):  # answered with a 500
+                await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+        assert calls == []
+        assert sum(storage.counts.values()) == 0
+        assert not foreign.done()
+        [record] = idemptx_records(caplog)
+        assert '.<lambda> failed for POST /pay: wrong type (Future).' in record.getMessage()
+    finally:
+        other.close()
+
+
+class UnwatchableFuture(asyncio.Future):
+    """A Future whose add_done_callback, which asyncio.wait calls, raises: what the application overrides may fail."""
+
+    def add_done_callback(self, fn, *, context=None) -> None:
+        raise LookupError('alice@example.com')
+
+
+@pytest.mark.asyncio
+async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed_error(caplog):
+    # Its exception is not passed on to the client nor logged: the request fails as if the Future had raised it.
+    loop = asyncio.get_running_loop()
+    errors: list[dict] = []
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
+    shared = UnwatchableFuture(loop=loop)
+    returned = [shared]
+    storage = HookedBackend(InMemoryBackend())
+    calls: list[str] = []
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=lambda request: returned[0])
+    try:
+        async with client_for(app) as client:
+            with pytest.raises(RuntimeError, match='key_scope did not return a valid scope'):  # answered with a 500
+                await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+            assert not shared.done()  # left running: not cancelled
+            shared.set_exception(LookupError('alice@example.com'))
+            await asyncio.sleep(0)  # its done callbacks run: idemptx's own retrieves its exception
+        alive = weakref.ref(shared)
+        returned.clear()
+        del shared
+        gc.collect()
+        assert alive() is None
+    finally:
+        loop.set_exception_handler(None)
+    assert handed_to_the_loop(errors) == []
+    assert calls == []
+    assert sum(storage.counts.values()) == 0
+    [record] = idemptx_records(caplog)
+    assert '.<lambda> failed for POST /pay: raised (LookupError).' in record.getMessage()
+    assert 'alice@example.com' not in caplog.text
 
 
 @pytest.mark.asyncio
