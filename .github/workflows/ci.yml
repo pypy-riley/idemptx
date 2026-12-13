@@ -198,8 +198,8 @@ jobs:
 
           for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis'):
               print(name, md.version(name))
-          # Without lupa, fakeredis rejects Lua scripts: the fakeredis backends then run the WATCH/MULTI fallback and
-          # the real-Redis ones the Lua scripts, so the whole suite covers both.
+          # Without lupa, fakeredis rejects Lua scripts: the fakeredis backends then run the lock's WATCH/MULTI
+          # fallback, and @coalesce within each event loop only, and the real-Redis ones the Lua scripts.
           assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
           "
       - name: Test with coverage

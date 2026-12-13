@@ -8,11 +8,13 @@ fakeredis without lupa. Each step asserts what Redis answers and holds.
 import asyncio
 import contextlib
 import logging
+import re
 import time
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -52,6 +54,7 @@ from tests.coalescing_redis_helpers import (
 from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
 from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
+    DOCUMENTED_ACL_RULES,
     STEP_TIMEOUT,
     redis_acl_user,
     redis_server_url,
@@ -952,6 +955,15 @@ async def test_the_documented_acl_permissions_allow_every_operation(request: Any
             close_client(admin)
         assert [reply.kind for reply in await scenario(side, digest())] == EXPECTED_SCENARIO
         assert side.adapter.lua is True
+
+
+README_COALESCE_ACL = re.compile(r'also\s+needs\s+`([^`]*)`')
+
+
+def test_readme_lists_the_permissions_that_coalescing_needs_besides_those_of_the_backend() -> None:
+    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
+    (found,) = README_COALESCE_ACL.findall(readme)
+    assert set(found.split()) == set(COALESCE_ACL_RULES) - set(DOCUMENTED_ACL_RULES['lua'])
 
 
 # For each command that the scripts need: the state to start from, and the operation that needs it, which a user

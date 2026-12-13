@@ -89,7 +89,8 @@ jobs:
 
           for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis'):
               print(name, md.version(name))
-          # As in ci.yml: without lupa, the fakeredis backends test the WATCH/MULTI fallback.
+          # As in ci.yml: without lupa, the fakeredis backends test the lock's WATCH/MULTI fallback, and @coalesce
+          # on a server that runs no scripts.
           assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
           "
       - name: Test

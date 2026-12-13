@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:48ac668ec86ed2c3390401be3d54d00f6cec565e09e4d4277ddd0d2aae020c36 -->
+<!-- source: README.md sha256:88d76a5b0521a775d7375ff5e494345c96ae08c3ebaeefc2a62be3837fed600d -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -27,7 +27,7 @@
 - ⚡️ 同步與非同步後端，自動偵測
 - 🧠 請求簽章驗證（HTTP 方法 + 路徑 + 排序後的查詢參數 + 主體，預設再加上 `Authorization` 與 `Cookie` 標頭）
 - 👥 可選的 `key_scope`，讓不同使用者或租戶的鍵彼此分開
-- 🤝 可選的 `@coalesce`，讓沒有 `Idempotency-Key`、並行且相同的 `GET` 請求共用端點的同一次執行
+- 🤝 可選的 `@coalesce`，讓沒有 `Idempotency-Key`、並行且相同的 `GET` 請求共用端點的同一次執行，在每個工作行程之內，或透過能執行 Lua 腳本的 Redis 跨工作行程與 pod
 - ⏳ 可設定的 `wait_timeout` 行為
 - 🔁 從快取精確重播回應（主體位元組、狀態碼與標頭），適用於 dict、list、Pydantic 模型、`response_model` 路由，以及任何非串流的 `Response`
 - 🚫 預設不快取 5xx 回應，因此發生暫時性錯誤後，重試仍可能成功
@@ -312,9 +312,9 @@ logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
 - **它不是冪等性**。不會快取任何東西：在回應分發出去之後才到達的請求，會再次執行端點。它無法防止寫入（例如付款）發生兩次；這種情況請使用 `@idempotent`。
 - **它是盡力而為**。當回應無法共用、端點拋出例外、請求的 `wait_timeout` 用完，或已經有 `max_in_flight` 個鍵正在合併（coalesce）時，請求會自己執行端點。`@coalesce` 絕不會以它自己的錯誤回應。
-- **請求在每個事件迴圈之內合併**，通常也就是在每個工作行程之內：到達另一個工作行程的請求，會在那裡執行端點。
+- **請求在每個事件迴圈之內合併**，通常也就是在每個工作行程之內：到達另一個工作行程的請求，會在那裡執行端點。使用 Redis 的 `storage_backend`、而且它的伺服器能執行 Lua 腳本時，請求也會跨工作行程與 pod 合併：請參閱[跨工作行程與 pod](#跨工作行程與-pod)。
 
-要了解它節省了多少，請把 `idemptx.coalescing` logger 設為 `DEBUG`：每一組鍵相同的請求（沒有其他請求加入的請求自成一組）在關閉時，它會記錄一行，包含 HTTP 方法、路由的路徑範本、有多少請求等待過、有多少請求拿到了共用的回應，以及這組請求的端點開始執行了幾次（執行端點的請求被取消時，會超過一次），但不包含請求本身的任何內容。在可以被合併的請求中，拿到共用回應的請求所佔的比例，就是它節省的部分；也請留意 p95 與 p99 延遲。
+要了解它節省了多少，請把 `idemptx.coalescing` logger 設為 `DEBUG`：每一組鍵相同的請求（沒有其他請求加入的請求自成一組）在關閉時，它會記錄一行，包含 HTTP 方法、路由的路徑範本、有多少請求等待過、有多少請求拿到了共用的回應，以及這組請求的端點開始執行了幾次（執行端點的請求被取消時，會超過一次），但不包含請求本身的任何內容。使用 Redis 的 `storage_backend` 時，它還會記錄這組請求嘗試在 Redis 中認領執行的次數，不論認領是否真的送到了 Redis：這不是送出的命令數。在可以被合併的請求中，拿到共用回應的請求所佔的比例，就是它節省的部分；也請留意 p95 與 p99 延遲。
 
 ### 範例
 
@@ -391,8 +391,8 @@ async def rates(request: Request) -> Response:
 ### 等待、截止時間與取消
 
 - **`wait_timeout`**（預設 `None`，不設限）是每個請求等待另一個請求的回應的時間，從它加入鍵相同的那些請求時起算。每個請求都有自己的截止時間。截止時間已過的請求會自己執行端點，它的回應不會交給其他任何請求。等待逾時本身不會產生任何錯誤，例如 `503`：請求會得到它自己那次執行所回傳的結果。截止時間只限制等待：它絕不會停止正在執行的端點。分發回應時會再檢查一次截止時間，因此截止時間剛好在那之前過去的請求，會自己執行端點，而不是拿到那個回應。
-- **執行端點的請求可能被取消**，由伺服器或由 anyio 取消範圍取消（逾時中介軟體，或放棄 `call_next` 的 `BaseHTTPMiddleware`）。這時 `async def` 端點會和沒有裝飾器時一樣被中斷，並由下一個等待中的請求以它自己的相依項目執行端點。端點開始之後，這種情況最多發生三次，因此一組請求的端點最多執行四次；在那之後，每個仍在等待的請求都會自己執行端點。在端點開始之前就被取消的請求，會把它的位置轉交出去，不計入次數。
-- **一般 `def` 端點**無法在其工作執行緒中被中斷：在執行緒開始之後被取消的請求，會等待端點回傳，把回應分發給等待它的請求（在 5 秒內；超過之後，它們會自己執行端點），然後才結束。在等待工作執行緒期間、端點開始之前截止時間就已過去的請求，不會啟動端點：它會把這次執行轉交出去，並自己執行端點。
+- **執行端點的請求可能被取消**，由伺服器或由 anyio 取消範圍取消（逾時中介軟體，或放棄 `call_next` 的 `BaseHTTPMiddleware`）。這時 `async def` 端點會和沒有裝飾器時一樣被中斷，並由下一個等待中的請求以它自己的相依項目執行端點。端點開始之後，這種情況最多發生三次，因此一組請求的端點最多執行四次；在那之後，每個仍在等待的請求都會自己執行端點；使用 Redis `storage_backend` 時，這次執行會被釋放，讓有請求在等待它的行程重新認領它。在端點開始之前就被取消的請求，會把它的位置轉交出去，不計入次數。
+- **一般 `def` 端點**無法在其工作執行緒中被中斷：在執行緒開始之後被取消的請求，會等待端點回傳，把回應分發給等待它的請求（在 5 秒內；超過之後，它們會自己執行端點），然後才結束。使用 Redis `storage_backend` 時，回應只會交給它所在工作行程中的請求：請參閱「Redis 故障或很慢時」。在等待工作執行緒期間、端點開始之前截止時間就已過去的請求，不會啟動端點：它會把這次執行轉交出去，並自己執行端點。
 - **`max_in_flight`**（預設 `1024`，每個端點、每個事件迴圈各自計算）是同時可以合併的不同鍵的數量，仍在分發其回應的一組請求也計算在內。到了這個數量，帶有其他鍵的請求就會自己執行端點；鍵已經在合併中的請求則一律等待。它不限制等待同一個鍵的請求數量。
 
 ### 搭配 `@idempotent`
@@ -420,12 +420,17 @@ async def orders(request: Request) -> list[Order]:
 
 | 情況 | 請求得到什麼 |
 |---|---|
-| 任何時候 | 絕不會是請求到達之前就已分發出去的回應 |
+| 在同一個事件迴圈之內 | 絕不會是請求到達之前就已分發出去的回應 |
+| 跨行程，Redis 正常運作時 | 同上，除非 Redis 的資料倒退回過去的狀態（見下文） |
+| 跨行程，Redis 故障時 | 在每個工作行程之內同上；跨工作行程時，和沒有 Redis 時相同 |
+| 在不執行 Lua 腳本的 Redis 上 | 在每個工作行程之內同上；跨工作行程時，和沒有 Redis 時相同 |
 | 相同的讀取正在執行時發生寫入 | 那次讀取的回應，而那次讀取可能發生在寫入之前 |
 
 一組請求會在它那次執行的回應分發出去時關閉：從那時起到達的請求會開始一次新的執行。因此，回應最多只落後一次端點執行。在相同的請求執行期間到達的請求，會拿到那個請求的回應，即使在這之間發生了寫入：這正是合併的意義。若要讀取用戶端剛寫入的內容，請送出不會被合併的請求，例如讓 `key_func` 對它回傳 `None`。
 
-請求以事件迴圈為單位合併。有多個工作行程時，每個工作行程會為到達它的每一組並行請求各執行一次端點。
+沒有 Redis 的 `storage_backend`，或它的伺服器不執行 Lua 腳本時，請求以事件迴圈為單位合併。有多個工作行程時，每個工作行程會為到達它的每一組並行請求各執行一次端點。
+
+使用能執行 Lua 腳本的 Redis 時，分散在多個行程中的一組請求，會在其中任何一個請求拿到回應之前，在 Redis 中以單一腳本關閉：從那時起到達的請求，不論在哪個行程，都會開始一次新的執行。這次執行要等到關閉之後、分發完回應，才把回應發布到 Redis，保留 2 秒，而且只在有其他行程的請求於它關閉之前加入時才發布：只有這些請求會拿到它。如果關閉這次執行失敗，或總共花費超過 100 ms（包含它的每一次往返，Redis 遺失了腳本時還要再多兩次），回應仍會照常分發，但不會發布任何東西：其他行程中等待這次執行的請求，以及在 Redis 得知它已關閉之前於 Redis 中加入它的請求，都會改為進行一次新的執行。這只在 Redis 保有它的資料時成立：如果 Redis 的狀態倒退回過去，原因可能是它的時鐘被往回調、同時又遺失了一組請求的執行計數器，或是它從較舊的快照還原，或是容錯移轉遺失了它已確認的寫入，那麼已經分發過的一次執行可能在 Redis 中再次開始，而加入它的請求會拿到那個回應。請不要讓 Redis 伺服器的時鐘往回跳（讓 NTP 以漸進方式調整，即 slew），也不要把合併所用的 Redis 從舊的快照還原。Redis 故障期間，每個工作行程只合併它自己的請求，兩個工作行程可能各自為同一組請求執行端點。
 
 ### 合併的限制
 
@@ -434,7 +439,65 @@ async def orders(request: Request) -> list[Order]:
 - **串流回應與檔案回應**絕不會被共用。
 - **`Range` 請求與條件式請求**絕不會被合併。
 - **請求主體**。64 KiB 只決定請求是否可以被合併；它不限制記憶體用量。沒有 `Content-Length` 的請求（例如透過 HTTP/2 送出的請求），它的主體會在大小得知之前，就由 `request.body()` 完整讀入記憶體。請在請求進入的地方，也就是你信任的代理上，限制請求主體的大小。
-- **多個工作行程**。每個工作行程只合併它自己的請求：有 N 個工作行程時，一波相同的請求可能讓端點執行 N 次。
+- **多個工作行程**。沒有 Redis 的 `storage_backend` 時，每個工作行程只合併它自己的請求：有 N 個工作行程時，一波相同的請求可能讓端點執行 N 次。
+
+### 跨工作行程與 pod
+
+```python
+import redis.asyncio as aioredis
+from idemptx import coalesce
+from idemptx.backend import AsyncRedisBackend
+
+redis_backend = AsyncRedisBackend(aioredis.Redis(host='localhost', port=6379, socket_timeout=1))
+
+
+@app.get('/reports/{report_id}')
+@coalesce(storage_backend=redis_backend, namespace='reports/eu-west/prod/v3', ignore_headers=('traceparent',))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+以 `RedisBackend` 或 `AsyncRedisBackend` 作為 `storage_backend` 時，使用同一個 Redis 資料庫、後端的同一個 `prefix`、同一個 `namespace` 與同一個路由的工作行程與 pod 之間，請求也會被合併。執行端點的請求會先在 Redis 中關閉這次執行，讓其他請求不再加入，接著分發它的回應，再把回應發布到 Redis；而在這次執行關閉之前有請求加入的每個行程，會先依自己的設定檢查這個回應，就像檢查自己的回應一樣，再分發給這些請求。無法共用的回應或例外，會以一個訊號的形式送到其他行程，讓它們自己執行端點。使用 `storage_backend` 時必須提供 `namespace`，而且只有在使用 `storage_backend` 時才能提供。`InMemoryBackend` 只在每個事件迴圈之內合併，和沒有 `storage_backend` 時相同。
+
+**Lua 腳本**。在 Redis 中的每個步驟都是一個 Lua 腳本，Redis 執行它時，中間不會穿插其他指令：跨行程合併沒有其他存取 Redis 的方式。回應說它不認得 `EVALSHA` 或 `SCRIPT` 的伺服器（這些指令被重新命名或停用的伺服器）不執行任何腳本：此時會為這個後端物件記錄一次警告，而從那時起，只要這個後端物件還在使用，它就只在每個工作行程之內合併請求，和沒有 Redis 時相同；新的後端物件，例如新啟動的行程所建立的那一個，會再試一次。被 ACL 拒絕的權限（`NOPERM`）或任何其他錯誤，都和其他故障一樣處理（見下文），絕不會被當成不執行腳本的伺服器。`@idempotent` 的鎖會自行判斷同一個後端是否執行腳本，兩者的判斷互不影響。
+
+**`namespace` 要放什麼**。idemptx 以路由宣告時的路徑（`/{x:int}` 與 `/{x:str}` 是兩個路由）、端點的模組與限定名稱（qualified name），以及路由的回應模型（泛型模型，例如使用 Pydantic 2 時的 `Page[Item]`，以它的模型及每個型別參數的模組與名稱來區分）與設定來區分路由。它看不到其餘讓兩個回應不同的因素：邏輯上的應用程式、它的資料來源、部署所在的區域與環境、回應格式的版本。請把這些放進 `namespace`（UTF-8 編碼最多 1,024 位元組；它會先經過雜湊才放進 Redis 的鍵），並在滾動部署的新舊行程不能共用回應時變更它。用同一個工廠建立、路由相同的兩個應用程式，如果讀取不同的資料，就各自需要一個命名空間（namespace）：
+
+```python
+def create_app(region: str) -> FastAPI:
+    app = FastAPI()
+
+    @app.get('/products')
+    @coalesce(storage_backend=redis_backend, namespace=f'catalog/{region}/prod/v3')
+    async def products(request: Request) -> list[Product]:
+        return await list_products(region)
+
+    return app
+```
+
+idemptx 只用它確知在每個行程中都相同的部分來編碼回應模型：類別以它的模組與限定名稱，但前提是該模組以這個名稱持有的正是同一個類別（見下文）；`None`、`Any`、`Union` 與 `Literal`；`list[Item]` 或 `Item | None` 這類泛型別名（generic alias），以及 Pydantic 2 的泛型模型，以它們的組成部分；還有中繼資料（metadata）都能編碼的 `Annotated`：`None`、布林值、整數與字串，以及由它們組成的串列、元組、集合與字典；值屬於上述類型的 `annotated_types` 限制條件 `Gt`、`Ge`、`Lt`、`Le`、`Interval`、`MultipleOf`、`MinLen`、`MaxLen` 與 `Len`；以及參數都是這類值、且限制條件只在 `gt`、`ge`、`lt`、`le`、`multiple_of`、`min_length` 與 `max_length` 之中的 pydantic `Field`（在 Pydantic 2 中，其他限制條件，例如 `pattern` 或 `strict`，不會被編碼，浮點數、函式或 `AliasPath` 也不會）。如果 idemptx 無法以這種方式編碼某個路由的回應模型或設定，這個路由只會在每個事件迴圈之內合併，並記錄一次警告：例如回應模型是在函式中定義的類別、型別別名（`TypeAliasType`，或 `type Items = ...`）、型別變數、以名稱參照的型別（forward reference）或 Pydantic 1 的泛型模型，或是在 `Annotated` 中帶有其他中繼資料（例如序列化器或驗證器）的路由。
+
+類別是依它的模組持有什麼來找到的，而不是依它是怎麼建立的。定義在模組最上層的類別能被找到；由 pydantic 的 `create_model` 建立、且模組以建立時給的名稱持有它的類別也能被找到：`Page = create_model('Page', ...)`，或 `Page = make()`，其中函式 `make` 回傳 `create_model('Page', ...)`（在 Pydantic 1 中，請傳入 `__module__=__name__`，否則它的類別會把 `pydantic.main` 當作自己的模組）。以另一個名稱持有的類別，例如 `Rows = create_model('Page', ...)` 或 `Rows = make()`，則無法找到；由 `class` 陳述式在函式本體中定義的類別（它的限定名稱含有 `<locals>`）也無法找到，即使函式已回傳它、且模組以它的名稱持有它：它的路由只會在每個事件迴圈之內合併。idemptx 會在每個請求時、以及在 Redis 中每次認領之前再檢查一次：從模組改以這個名稱持有另一個類別、或不再持有任何類別的那一刻起，這個路由的請求只會在每個事件迴圈之內合併，而且絕不會加入正在等待另一個行程之執行的一組請求。它無法檢查的是，同一個名稱在每個行程中是否代表同一個類別：參與一次執行的每個行程，從認領到分發最後一個回應為止，都必須以這個名稱持有同一個類別。若要在其他行程仍執行舊類別時更換某個名稱背後的類別（例如在滾動部署中），請一併更改 `namespace`（見上文）。
+
+|  | `@idempotent` | 使用 Redis 的 `@coalesce` |
+|---|---|---|
+| 用途 | 每個鍵執行一次，並對它的重試重播 | 並行且相同的請求共用一次執行 |
+| Redis 故障時 | 請求得到 `500` | 在每個工作行程之內合併，不會出錯 |
+| Redis 很慢時 | 請求會等待它 | 每個操作最多等 100 ms，之後視為故障 |
+| Redis 存放的內容 | 回應（`key_ttl`）與一把鎖 | 一個認領（3 秒，會續期）、一個計數器、回應（2 秒） |
+| 保證 | Redis 正常運作時，同一個鍵不會執行第二次 | 盡力而為（請參閱「新鮮度與適用範圍」） |
+
+**Redis 故障或很慢時**。合併採用 fail-open：Redis 的錯誤，或花費超過 100 ms 的操作，絕不會讓請求失敗，請求會改為在它的工作行程之內合併。每個操作各有自己的 100 ms，涵蓋它所有的往返：認領、輪詢、在分發回應之前關閉執行的步驟，以及分發之後在背景進行的回應發布或執行的釋放。這裡有三件事要分開來看。100 ms 是請求等待這個操作的時間，超過之後請求就放棄它。請求放棄它之後，或這個操作所屬的工作停止之後，idemptx 不會再為它送出新的指令，例如在 `NOSCRIPT` 回覆之後的 `SCRIPT LOAD` 與第二次 `EVALSHA`。idemptx 一旦得知請求已被取消，從那一刻起就不會再為它開始任何 Redis 指令，只會釋放它所認領的執行，或發布它已送出關閉步驟之執行的回應；對於同一組中沒有其他請求能接手的執行，它也會停止續期其認領：它仍會在這 100 ms 之內等待它已送出之指令的回覆，並套用這個回覆，讓它的認領所開始的執行交給同一組請求中的另一個請求，或被釋放。取消若在 idemptx 自己等待的期間到達（等待 Redis、等待一般 `def` 端點的工作執行緒，或等待關閉或交出執行），idemptx 會在請求繼續之前得知這個取消：從那時起，無論取消是否已傳達給請求，都不會再開始任何認領、輪詢或關閉步驟，也不會開始在 `NOSCRIPT` 回覆之後的 `SCRIPT LOAD` 與第二次 `EVALSHA`。執行的認領則另外在它自己的 task 中續期，這個 task 要等 idemptx 得知取消時才會停止，而不是在請求被取消的那一刻就停止：它在這段期間開始的續期，或續期所需的 `SCRIPT LOAD`，仍可能送到 Redis 並續期認領；之後請求會照原本的方式釋放或關閉這次執行，而有請求在等待這次執行的行程會重新認領它，或取得它的回應。`async def` 端點在請求自己的 task 中執行：取消會進入端點的程式碼，idemptx 要等取消從端點拋出之後才會得知；在那之前，端點仍在執行（例如 `finally` 區塊中的清理工作），它的認領也照常續期。有兩種情況維持現狀：端點取消自己的 task 之後正常回傳，此時它的執行仍可能被關閉並發布；以及端點攔下取消、改為拋出其他例外（例如 `HTTPException`），此時 idemptx 只看得到這個例外，並把它當成端點的任何例外處理（若 anyio 取消範圍的取消仍待處理，會在關閉執行之前被取走）。被取消的請求正在執行的一般 `def` 端點會繼續執行到結束，它的回應仍會交給它所在工作行程中同一組的請求，但不會交給其他行程：它的執行既不會被關閉，也不會被發布，它的認領不再續期，並在端點回傳之後被釋放（如果到那時還沒過期）。有請求在等待它的行程，會在它過期或被釋放時（以先發生者為準）重新認領它：因此，在被取消的請求仍在執行端點時，另一個工作行程就可能同時執行這個端點。已經交給 redis-py 的指令則屬於用戶端：它經由用戶端連線池中的一條連線送出，可能依用戶端的 `retry` 設定再送一次，也可能在請求放棄它之後才送到 Redis，而腳本已考慮到這種情況（遲到的認領會開始一次新的執行，絕不會重新開啟已關閉的執行；執行已結束的擁有者所做的寫入不會改變任何東西）。失敗或耗時過久的認領或輪詢會開啟斷路器（circuit breaker），斷路器會在 5 秒內不讓新的認領與輪詢送到 Redis（開啟時記錄一則警告，再次關閉時記錄一則 info 訊息），之後再放行一個操作去探測 Redis。一次執行為了續期、關閉、發布或釋放它的認領而送出的操作，絕不會開啟斷路器，而且在斷路器開啟期間仍會送到 Redis，讓等待這次執行的行程不再等待。執行端點期間終止的行程，會停止續期它的認領（認領每秒續期一次）：最後一次送到 Redis 的續期（可能是行程終止時仍在途中的那一次）的 3 秒後，認領會過期，接著由某個有請求在等待的行程認領這次執行，並執行端點。一組請求最多嘗試在 Redis 中認領執行 3 次；在那之後，它會在自己的工作行程之內執行端點。
+
+**用戶端**。請為同步 `RedisBackend` 的用戶端設定 `socket_timeout`：對一個不再回應的 Redis 所做的呼叫，會一直佔用每個事件迴圈 40 個工作執行緒中的一個，直到逾時為止；把裝飾器套用到沒有設定它的用戶端時，會記錄一則警告。後端可以是 `@idempotent` 所用的那一個，此時合併會共用它的連線池；兩者的鍵彼此分開（`prefix` 之後接 `coalesce:`）。使用 `BlockingConnectionPool` 時，合併的輪詢與 `@idempotent` 的鎖續期會等待同一批連線：請讓合併使用建立在它自己的用戶端上的後端。
+
+**什麼時候划算**。沒有其他請求加入的請求，需要兩次 Redis 往返（一次認領，以及關閉執行的步驟，請求要等它完成才拿到回應），端點執行期間每秒再多一次；有其他行程加入的執行還要多一次，也就是發布它的回應：它自己行程中的請求不等待這一次，但其他行程的請求會等待，它們在發布之後的第一次輪詢拿到回應；Redis 每需要重新載入一個腳本（在重新啟動或 `SCRIPT FLUSH` 之後），還要再多兩次。等待另一個行程中的執行的請求，在前半秒每 10 ms 輪詢一次，之後到 5 秒為止每 50 ms 一次，再之後每 100 ms 一次。執行時間 50 到 100 ms 以上的端點是開始量測的起點，而不是門檻：請比較使用與不使用時的延遲，以及 `DEBUG` 日誌中拿到共用回應的請求比例。
+
+**一個慢的 pod 會拖慢其他 pod**。加入另一個 pod 中的執行的請求，會等待那個 pod。請為端點所呼叫的東西設定它自己的截止時間，因為永遠不返回的端點會讓它的認領一直有效、讓其他行程一直等待；也請設定 `wait_timeout`。
+
+**Redis**。合併需要 Redis 7 或 8，而且是能執行 Lua 腳本的 Redis：認領腳本在寫入之前會讀取 `TIME`，而 Redis 從 7 版起以腳本的效果來複寫它。「Redis 相容性」列出了它需要的權限。對每一組請求，Redis 會存放幾個短期的鍵：這次執行的認領（最多 3 秒，執行期間會續期）、執行的計數器（最後一次寫入後保留 5 秒），以及在有其他行程加入的執行關閉之後，一個之後會被回應取代的標記（最多 3 秒），然後是回應，大小比它的主體與標頭多約三分之一，保留 2 秒。請依你的路由中可能同時進行的最大回應規劃記憶體，並像 `@idempotent` 一樣，在發生逐出時發出警示。
+
+如果在邊緣（edge）合併更適合你，代理與 CDN 也提供這種功能，例如 nginx 的 `proxy_cache_lock`。
 
 ---
 
@@ -461,15 +524,15 @@ async_backend = AsyncRedisBackend(async_client)
 
 idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協定、重試、逾時或連線池。以下說明這些設定對 idemptx 的意義。
 
-- **為什麼是 4.5.5**：idemptx 在正常運作時就會取消執行中的 Redis 指令，例如請求結束時仍在等待回覆的鎖續期。在更早的 redis-py 版本中，取消非同步指令可能讓同一條連線上後續的指令讀到它的回覆，使某個請求拿到另一個請求的快取回應（4.2.0 到 4.4.3 以及 4.5.0 到 4.5.3，[CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) 與 [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)），或讓連線無法再使用（4.4.4 與 4.5.4，發生在下文所述的 `WATCH`/`MULTI` 備援方案上）。
-- **Lua 腳本**：鎖的操作以 Lua 腳本執行（`EVALSHA`，以及在伺服器回應 `NOSCRIPT` 時使用 `SCRIPT LOAD`，例如在 `SCRIPT FLUSH` 或重新啟動之後）。只有完全不認得這些指令的伺服器才會改用備援方案：記錄一次警告，並改為執行等效的 `WATCH`/`MULTI`/`EXEC` 交易。拒絕這些指令的 ACL（`NOPERM`）不會被繞過：該操作會拋出例外。下方的「ACL 權限」列出 Redis 使用者需要的權限。
+- **為什麼是 4.5.5**：idemptx 在正常運作時就會取消執行中的 Redis 指令，例如請求結束時仍在等待回覆的鎖續期。在更早的 redis-py 版本中，取消非同步指令可能讓同一條連線上後續的指令讀到它的回覆，使某個請求拿到另一個請求的快取回應（4.2.0 到 4.4.3 以及 4.5.0 到 4.5.3，[CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) 與 [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)），或讓連線無法再使用（4.4.4 與 4.5.4，發生在下文所述、鎖的 `WATCH`/`MULTI` 備援方案上）。
+- **Lua 腳本**：鎖的操作以 Lua 腳本執行（`EVALSHA`，以及在伺服器回應 `NOSCRIPT` 時使用 `SCRIPT LOAD`，例如在 `SCRIPT FLUSH` 或重新啟動之後）。只有完全不認得這些指令的伺服器才會改用備援方案，而且只限於鎖：記錄一次警告，並改為執行等效的 `WATCH`/`MULTI`/`EXEC` 交易。拒絕這些指令的 ACL（`NOPERM`）不會被繞過：該操作會拋出例外。下方的「ACL 權限」列出 Redis 使用者需要的權限。`@coalesce` 沒有備援方案：請參閱下方它的項目。
 - **ACL 權限**：idemptx 只使用以其 `prefix`（預設為 `idempotency:`）開頭的鍵。它會執行 `GET`、`SET`、`DEL`、`PEXPIRE` 與 `EXISTS`，其中部分在它的 Lua 腳本內執行（Redis 也會依使用者的權限檢查腳本所執行的指令），並以 `EVALSHA` 與 `SCRIPT LOAD` 執行這些腳本。給 idemptx 使用的 Redis 使用者需要以下權限，不需要其他權限（請換成你自己的密碼，並在鍵模式中使用你的 `prefix`）：
 
   ```text
   ACL SETUSER idemptx on >password ~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load
   ```
 
-  在不支援 Lua 腳本的伺服器上，備援方案會執行 `WATCH`、`MULTI`、`EXEC` 與 `UNWATCH`，而不是腳本，因此需要以 `+watch +multi +exec +unwatch` 取代 `+evalsha +script|load`。這些是 idemptx 本身的指令。redis-py 建立連線不需要其他權限（`AUTH` 與 `HELLO` 不需要任何權限）。redis-py 5 以後的版本還會送出 `CLIENT SETINFO`，被拒絕時會忽略；此時 Redis 會把這次拒絕記錄在 `ACL LOG` 中，加上 `+client|setinfo` 即可避免。以 0 以外的資料庫、`client_name` 或 `health_check_interval` 建立的用戶端，還分別需要 `+select`、`+client|setname` 或 `+ping`。你的應用程式以同一個用戶端所做的其他任何操作，都需要各自的權限。
+  在不支援 Lua 腳本的伺服器上，鎖的備援方案會執行 `WATCH`、`MULTI`、`EXEC` 與 `UNWATCH`，而不是腳本，因此需要以 `+watch +multi +exec +unwatch` 取代 `+evalsha +script|load`。這些是 idemptx 本身的指令。redis-py 建立連線不需要其他權限（`AUTH` 與 `HELLO` 不需要任何權限）。redis-py 5 以後的版本還會送出 `CLIENT SETINFO`，被拒絕時會忽略；此時 Redis 會把這次拒絕記錄在 `ACL LOG` 中，加上 `+client|setinfo` 即可避免。以 0 以外的資料庫、`client_name` 或 `health_check_interval` 建立的用戶端，還分別需要 `+select`、`+client|setname` 或 `+ping`。你的應用程式以同一個用戶端所做的其他任何操作，都需要各自的權限。
 
   缺少權限不一定會以錯誤回應的形式出現。沒有 `EVALSHA`（或在伺服器沒有載入任何腳本時，例如重新啟動之後，沒有 `SCRIPT LOAD`）時，請求會取得鎖，但既無法續期也無法釋放它：請求會在端點執行之前以 `500` 失敗，以同一個鍵重試會得到 `409`，直到 `lock_ttl` 到期，之後又會得到 `500`。沒有 `DEL` 時，回應會照常儲存與重播，但每次儲存都會將一筆錯誤記錄到日誌（`Could not confirm storing the response ...`），而它的鎖會一直留到 `lock_ttl` 到期。
 - **不支援 `HELLO` 的伺服器與代理**：redis-py 8 預設使用 RESP3，每條連線一開始都會送出 `HELLO`。Redis 6 以前的版本，以及部分代理和與 Redis 相容的服務不支援它：這時 redis-py 8.2 會發出警告並退回使用 RESP2，但 8.0 與 8.1 會以 `unknown command 'HELLO'` 失敗，而 8.1 正是 pip 在 Python 3.10 上會安裝的版本（8.2 需要 Python 3.11）。面對這類伺服器，請以 `protocol=2` 建立用戶端：`redis.Redis(host='localhost', port=6379, protocol=2)`（redis-py 5 以上）。
@@ -531,7 +594,8 @@ idemptx 會原封不動地使用你傳入的用戶端：絕不會變更它的協
   - 端點已在執行的請求會保有它的鎖（續期仍然有效），但儲存它的回應會失敗。這屬於儲存失敗（請參閱上方「儲存失敗」）：用戶端仍會收到回應，錯誤會被記錄到日誌（`Could not confirm storing the response ...`），並套用 `on_cache_error`，因此在鎖過期、且 Redis 再次有空間之後才到達的重試，會再次執行端點。
 
   因此，請在 idemptx 使用的 Redis 上使用 `maxmemory-policy noeviction`，最好是 idemptx 專用的 Redis：這個策略套用於整個伺服器，因此無法與依賴逐出的快取共用同一個伺服器。設定 `maxmemory` 時，請在[如何選擇 `key_ttl`](#如何選擇-key_ttl) 的估算值之上保留充裕的空間，並在 `used_memory`（見 `INFO memory`）達到它之前及早發出警示；`evicted_keys`（見 `INFO stats`）必須維持為 0。Redis 預設使用 `noeviction`，但設定為快取用途的伺服器可能不是，而 Amazon ElastiCache 的預設參數群組使用 `volatile-lru`（[Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)）：請檢查 `CONFIG GET maxmemory-policy`，或你所用服務的設定。
-- **未經測試、不支援**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis 剖析器以及用戶端快取。特別是在 Redis Cluster 上，`WATCH`/`MULTI` 備援方案無法運作，而且鎖的腳本需要一個請求的快取項目與鎖位於同一個雜湊槽（slot）：為此，鍵會把冪等鍵放在 `{...}` 雜湊標籤（hash tag）中，而包含 `{` 或 `}` 的 `prefix` 會破壞這一點。`prefix` 中請勿使用大括號。
+- **使用 Redis `storage_backend` 的 `@coalesce`** 同樣執行 Lua 腳本，而且只執行 Lua 腳本：沒有交易，在不支援 Lua 腳本的伺服器上也沒有備援方案，此時它只在每個工作行程之內合併（記錄一次警告；請參閱「跨工作行程與 pod」）。它只使用後端 `prefix` 之下的鍵，執行 `EVALSHA`、`SCRIPT LOAD`（在伺服器回應 `NOSCRIPT` 時），並在它的腳本中執行 `GET`、`SET`、`DEL`、`PEXPIRE`、`EXISTS`、`TYPE`、`STRLEN`、`PTTL` 與 `TIME`：供它使用的 Redis 使用者，除了上述權限之外，還需要 `+type +strlen +pttl +time`。它不需要 `INCR`，也不需要 `WATCH`、`MULTI` 或 `EXEC`。被拒絕的指令會讓操作失敗，而合併會像處理任何 Redis 故障一樣處理它，絕不會當成不執行腳本的伺服器：例如缺少 `SCRIPT LOAD` 時，合併可以正常運作，直到伺服器遺失它的腳本（重新啟動、`SCRIPT FLUSH`），之後每個需要重新載入腳本的操作都會失敗。
+- **未經測試、不支援**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis 剖析器以及用戶端快取，對 `@coalesce` 和對 `@idempotent` 都一樣。特別是在 Redis Cluster 上，鎖的 `WATCH`/`MULTI` 備援方案無法運作，而且鎖的腳本需要一個請求的快取項目與鎖位於同一個雜湊槽（slot）：為此，鍵會把冪等鍵放在 `{...}` 雜湊標籤（hash tag）中，而包含 `{` 或 `}` 的 `prefix` 會破壞這一點。`prefix` 中請勿使用大括號。
 
 ---
 

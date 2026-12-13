@@ -25,7 +25,7 @@ Supports Redis as backend for deduplication, distributed locking, and response c
   by default)
 - 👥 Optional `key_scope` that keeps the keys of different users or tenants apart
 - 🤝 Optional `@coalesce` that lets concurrent identical `GET` requests without an `Idempotency-Key` share one run
-  of the endpoint
+  of the endpoint, within each worker or, through a Redis that runs Lua scripts, across workers and pods
 - ⏳ Configurable `wait_timeout` behavior
 - 🔁 Exact response replay from cache (body bytes, status code and headers) for dicts, lists, Pydantic models,
   `response_model` routes and any non-streaming `Response`
@@ -541,14 +541,16 @@ service, when many clients ask for the same thing at the same time. It is opt-in
   `max_in_flight` keys are coalesced already, the request runs the endpoint itself. `@coalesce` never answers with an
   error of its own.
 - **Requests are coalesced within each event loop**, that is within each worker process, usually: a request that arrives
-  at another worker runs the endpoint there.
+  at another worker runs the endpoint there. With a Redis `storage_backend` whose server runs Lua scripts, they are also
+  coalesced across workers and pods: see [Across workers and pods](#across-workers-and-pods).
 
 To see how much it saves, set the `idemptx.coalescing` logger to `DEBUG`: it logs one line for each group of requests
 with the same key (a request that no other joined is a group of its own), once the group closes, with the method, the
 route's path template, how many requests waited, how many got the shared response and how many times the endpoint
 started for the group (more than once if the request running it was cancelled), but nothing of the requests themselves.
-The share of requests that got the shared response, among those that could be coalesced, is what it saved; watch the p95
-and p99 latency as well.
+With a Redis `storage_backend`, it also says how many times the group tried to claim its run in Redis, whether the claim
+reached Redis or not: that is not the number of commands sent. The share of requests that got the shared response, among
+those that could be coalesced, is what it saved; watch the p95 and p99 latency as well.
 
 ### Example
 
@@ -678,11 +680,14 @@ async def rates(request: Request) -> Response:
   middleware, or `BaseHTTPMiddleware` giving up on `call_next`). An `async def` endpoint is then interrupted as without
   the decorator, and the next waiting request runs it, with its own dependencies. This happens at most three times once
   the endpoint has started, so the endpoint runs at most four times for one group of requests; after that, each request
-  still waiting runs it itself. A request cancelled before the endpoint started hands its place on without counting.
+  still waiting runs it itself, and, with a Redis `storage_backend`, the run is released, so that the processes whose
+  requests waited for it claim it again. A request cancelled before the endpoint started hands its place on without
+  counting.
 - **A plain `def` endpoint** cannot be interrupted in its worker thread: a request cancelled once the thread has started
   waits for the endpoint to return, hands its response out to the requests waiting for it (within 5 seconds; past that,
-  they run the endpoint themselves), and only then ends. A request whose deadline passes while it waits for a worker
-  thread, before the endpoint started, does not start it: it hands the run on and runs the endpoint itself.
+  they run the endpoint themselves), and only then ends. With a Redis `storage_backend`, the response goes to the
+  requests of its worker only: see *When Redis fails or is slow*. A request whose deadline passes while it waits for a
+  worker thread, before the endpoint started, does not start it: it hands the run on and runs the endpoint itself.
 - **`max_in_flight`** (default `1024`, per endpoint and event loop) is how many different keys may be coalesced at once,
   a group of requests that is still handing its response out included. A request with another key then runs the endpoint
   by itself; requests with a key that is coalesced already always wait. It does not limit how many requests wait for one
@@ -722,18 +727,34 @@ async def orders(request: Request) -> list[Order]:
 
 ### Freshness and scope
 
-| Case                                 | What a request gets                                              |
-|--------------------------------------|------------------------------------------------------------------|
-| Always                               | Never a response that was handed out before the request arrived  |
-| A write while an identical read runs | The response of that read, which may have read before the write  |
+| Case                                 | What a request gets                                                     |
+|--------------------------------------|-------------------------------------------------------------------------|
+| Within one event loop                | Never a response that was handed out before the request arrived         |
+| Across processes, while Redis works  | The same, unless Redis's data goes back in time (see below)             |
+| Across processes, when Redis fails   | The same within each worker; across workers, as without Redis           |
+| On a Redis that runs no Lua scripts  | The same within each worker; across workers, as without Redis           |
+| A write while an identical read runs | The response of that read, which may have read before the write         |
 
 A group of requests closes when the response of its run is handed out: a request that arrives from then on starts a new
 run. So a response is at most one run of the endpoint old. A request that arrives while an identical one runs gets that
 one's response, even if a write happened in between: this is what coalescing means. To read what a client has just
 written, send a request that is not coalesced, e.g. have `key_func` return `None` for it.
 
-Requests are coalesced per event loop. With several workers, each worker runs the endpoint once for each group of
-concurrent requests that reaches it.
+Without a Redis `storage_backend`, or with one whose server runs no Lua scripts, requests are coalesced per event loop.
+With several workers, each worker runs the endpoint once for each group of concurrent requests that reaches it.
+
+With one that runs them, a group of requests in several processes closes in Redis, in one script, before any of them
+gets the response: a request that arrives from then on, in any process, starts a new run. The run publishes its response
+in Redis only once it closed, after handing it out, for 2 seconds, and only if requests of other processes joined it
+before it closed: only those get it. If closing the run fails, or takes longer than 100 ms in all (every round trip of
+it included, two more when Redis has lost the script), the response is handed out all the same and nothing is published:
+the requests of other processes that waited for the run, and a request that joins it in Redis before Redis knows that it
+closed, go on to a new run. This holds as long as Redis keeps its data: if its state goes back in time, because its
+clock was set back while it lost the counter of a group's runs, it was restored from an older snapshot, or a failover
+lost writes it had acknowledged, a run that was handed out already can be started again in Redis, and a request that
+joins it gets that response. Keep the clock of the Redis server from stepping back (have NTP slew it), and do not
+restore the Redis that coalescing uses from an old snapshot. While Redis fails, each worker coalesces its own requests
+only, and two workers may each run the endpoint for the same group of requests.
 
 ### Limitations of coalescing
 
@@ -751,8 +772,165 @@ concurrent requests that reaches it.
 - **Request bodies.** 64 KiB only decides whether a request may be coalesced; it does not limit memory. The body of a
   request without a `Content-Length` (over HTTP/2, for one) is read whole into memory by `request.body()` before its
   size is known. Limit the size of request bodies where requests enter, at a proxy you trust.
-- **Several workers.** Each worker coalesces its own requests only: with N workers, the endpoint may run N times for one
-  burst of identical requests.
+- **Several workers.** Without a Redis `storage_backend`, each worker coalesces its own requests only: with N workers,
+  the endpoint may run N times for one burst of identical requests.
+
+### Across workers and pods
+
+```python
+import redis.asyncio as aioredis
+from idemptx import coalesce
+from idemptx.backend import AsyncRedisBackend
+
+redis_backend = AsyncRedisBackend(aioredis.Redis(host='localhost', port=6379, socket_timeout=1))
+
+
+@app.get('/reports/{report_id}')
+@coalesce(storage_backend=redis_backend, namespace='reports/eu-west/prod/v3', ignore_headers=('traceparent',))
+async def report(request: Request, report_id: int) -> dict[str, int]:
+    return await build_report(report_id)
+```
+
+With a `RedisBackend` or an `AsyncRedisBackend` as `storage_backend`, requests are also coalesced across the workers and
+pods that use the same Redis database, the same `prefix` of the backend, the same `namespace` and the same route. The
+request that runs the endpoint closes the run in Redis, so that no other request joins it, hands its response out, then
+publishes it in Redis, and each process whose requests joined the run before it closed hands it out to them, after
+checking it against its own settings, as it checks a response of its own. A response that cannot be shared, or an
+exception, reaches the other processes as a sign to run the endpoint themselves. `namespace` is required with
+`storage_backend`, and allowed only with it. An `InMemoryBackend` coalesces within each event loop only, as without
+`storage_backend`.
+
+**Lua scripts.** Each step in Redis is a Lua script, which Redis runs with no other command in between: coalescing
+across processes has no other way to Redis. A server that answers that it does not know `EVALSHA` or `SCRIPT` (one
+where they are renamed or disabled) runs none: a warning is logged once for the backend object, which from then on
+coalesces its requests within each worker only, as without Redis, for as long as it is used; a new backend object, such
+as the one of a process that starts, tries again. A permission that the ACL refuses (`NOPERM`), or any other error, is a
+failure like any other (see below), never taken for a server without scripts. The lock of `@idempotent` finds out on
+its own whether the same backend runs scripts, and neither finding changes the other.
+
+**What to put in `namespace`.** idemptx tells routes apart by their path as declared (`/{x:int}` and `/{x:str}` are two
+routes), the module and qualified name of the endpoint, and the route's response model (a generic one, such as
+`Page[Item]` with Pydantic 2, by its model and the module and name of each argument) and settings. It cannot see the
+rest of what makes two responses differ: the logical app, its data source, the region and environment of the deployment,
+the version of the response format. Put those in `namespace` (at most 1,024 bytes in UTF-8; it goes into the Redis keys
+hashed), and change it when old and new processes of a rolling deploy must not share responses. Two apps that one
+factory builds with the same routes need a namespace each if they read different data:
+
+```python
+def create_app(region: str) -> FastAPI:
+    app = FastAPI()
+
+    @app.get('/products')
+    @coalesce(storage_backend=redis_backend, namespace=f'catalog/{region}/prod/v3')
+    async def products(request: Request) -> list[Product]:
+        return await list_products(region)
+
+    return app
+```
+
+idemptx encodes a response model only from what it knows to be the same in every process: a class, by its module and
+qualified name, as long as that module holds that same class under that name (see below); `None`, `Any`, `Union` and
+`Literal`; generic aliases such as `list[Item]` or `Item | None`, and generic models of Pydantic 2, by their parts; and
+`Annotated` whose metadata it can encode: `None`, bools, ints and strings, and lists, tuples, sets and dicts of them;
+the constraints `Gt`, `Ge`, `Lt`, `Le`, `Interval`, `MultipleOf`, `MinLen`, `MaxLen` and `Len` of `annotated_types`
+with such values; and pydantic's `Field` whose arguments are such values, and whose constraints are among `gt`, `ge`,
+`lt`, `le`, `multiple_of`, `min_length` and `max_length` (with Pydantic 2, other constraints, such as `pattern` or
+`strict`, are not encoded, nor is a float, a function or an `AliasPath`). A route whose response model or settings it
+cannot encode that way is coalesced within each event loop only, and a warning is logged once: say, one whose response
+model is a class defined in a function, a type alias (`TypeAliasType`, or `type Items = ...`), a type variable, a
+reference by name or a generic model of Pydantic 1, or holds other metadata in `Annotated`, such as a serializer or a
+validator.
+
+A class is found by what its module holds, not by how it was made. One defined at the top level of a module is found,
+and so is one that pydantic's `create_model` made, if the module holds it under the name it was made with:
+`Page = create_model('Page', ...)`, or `Page = make()` where the function `make` returns `create_model('Page', ...)`
+(with Pydantic 1, pass `__module__=__name__`: its classes name `pydantic.main` as their module otherwise). One held
+under another name, such as `Rows = create_model('Page', ...)` or `Rows = make()`, is not, nor is a class that a `class`
+statement defines in the body of a function (its qualified name holds `<locals>`), even once the function returned it
+and the module holds it under its name: its route is coalesced within each event loop only. idemptx checks this again
+for each request and before each claim in Redis: from the moment the module holds another class under that name, or
+none, the route's requests are coalesced within each event loop only, and never join a group that waits for a run of
+another process. What it cannot check is that a name stands for the same class in every process: each process that takes
+part in a run, from its claim to the last response handed out, must hold the same class under that name. To change the
+class behind a name while other processes still run the old one, as in a rolling deploy, change `namespace` with it (see
+above).
+
+|               | `@idempotent`                             | `@coalesce` with Redis                                |
+|---------------|-------------------------------------------|-------------------------------------------------------|
+| Purpose       | One run per key, replayed to its retries  | One run shared by concurrent identical requests       |
+| Redis fails   | The request gets a `500`                  | Coalesced within each worker, no error                |
+| Redis is slow | The request waits for it                  | Up to 100 ms an operation, then as a failure          |
+| Redis holds   | The response (`key_ttl`) and a lock       | A claim (3 s, renewed), a counter, the response (2 s) |
+| Promise       | No second run for a key while Redis works | Best effort (see *Freshness and scope*)               |
+
+**When Redis fails or is slow.** Coalescing fails open: a Redis error, or an operation that takes longer than 100 ms,
+never makes a request fail, and the request is coalesced within its worker instead. Each operation has its own 100 ms,
+for all its round trips: a claim, a poll, the step that closes a run before its response is handed out, and, in the
+background once it was, the publish of that response or the release of the run. Three things are apart here. The 100 ms
+is how long the request waits for the operation, which it then gives up on. Once it gave up on it, or once the work the
+operation belongs to stopped, idemptx sends no new command for it, such as the `SCRIPT LOAD` and the second `EVALSHA`
+that follow a `NOSCRIPT` reply. Once idemptx sees that a request was cancelled, it starts no Redis command for it from
+then on, but the release of a run it claimed, or the publish of the response of a run whose closing step it had sent
+already, and it stops renewing the claim of a run that no other request of its group can take on: it still waits, within
+the 100 ms, for the reply to a command it sent, and applies it, so that a run its claim started goes to another request
+of its group, or is released. A cancellation that arrives while idemptx waits itself, for Redis, for the worker thread
+of a plain `def` endpoint, or to close a run or hand it on, is seen before the request goes on: from then on, no claim,
+poll or closing step starts, nor the `SCRIPT LOAD` and the second `EVALSHA` that follow a `NOSCRIPT` reply, whether the
+cancellation has reached the request yet or not. The claim of a run is renewed apart, in a task of its own, which stops
+once idemptx sees the cancellation, not the moment the request is cancelled: a renewal, or the `SCRIPT LOAD` that one
+needs, that this task starts in between can still reach Redis, and renew the claim, which the request then releases, or
+closes, as it would have; the processes whose requests wait for the run claim it again, or get its response. An
+`async def` endpoint runs in the request's own task: a cancellation goes into the endpoint's code, and idemptx sees it
+only once it comes out of the endpoint; until then, the endpoint still runs, a clean-up in a `finally` block say, and
+its claim is renewed as usual. Two cases are left as they are: an endpoint that cancels its own task and then returns
+normally, whose run may still be closed and published, and an endpoint that catches the cancellation and raises another
+exception, such as an `HTTPException`, which is all idemptx sees, and which it handles as any exception of the endpoint
+(a cancellation of an anyio cancel scope that is still pending is taken before the run is closed). A plain `def`
+endpoint that a cancelled request was running goes on to its end, and its response still goes to the requests of its
+group in its worker, but not to other processes: its run is neither closed nor published, its claim is no longer
+renewed, and it is released once the endpoint returned, if it has not expired by then. The processes whose requests
+waited for it claim it again once it expired or was released, whichever comes first: another worker may then run the
+endpoint while the cancelled request is still running it. A command already handed to redis-py is the client's: it goes
+out on a connection of the client's pool, may be sent again as the client's `retry` settings say, and may reach Redis
+after the request gave up on it, which the scripts allow for (a claim that comes late starts a new run, never one that
+closed, and a write of an owner whose run ended changes nothing). A claim or a poll that fails or takes too long opens a
+circuit breaker, which keeps new claims and polls from Redis for 5 seconds (a warning is logged as it opens, and an info
+message as it closes again), and lets one through to probe Redis after that. What a run sends to renew, close, publish
+or release its claim never opens it, and still goes to Redis while it is open, so that the processes that wait for the
+run stop waiting. A process that dies while it runs the endpoint stops renewing its claim, which it renews every second:
+3 seconds after the last renewal that reaches Redis, which may be one still on its way as the process died, the claim
+expires, and a process whose requests waited claims the run, and runs the endpoint. A group of requests tries to claim a
+run in Redis 3 times at most; after that, it runs the endpoint within its worker.
+
+**The client.** Give the client of a sync `RedisBackend` a `socket_timeout`: a call to a Redis that stops answering
+keeps one of 40 worker threads per event loop until it times out, and a warning is logged when the decorator is applied
+to a client without one. The backend may be the one of `@idempotent`, whose connection pool coalescing then shares; the
+keys of the two stay apart (`coalesce:` after the `prefix`). With a `BlockingConnectionPool`, the polls of coalescing
+and the lock refreshes of `@idempotent` then wait for the same connections: give coalescing a backend on a client of its
+own.
+
+**When it pays off.** A request that nobody else joins costs two Redis round trips (a claim, and the step that closes
+the run, which it waits for before it gets its response), and one more each second while its endpoint runs; a run that
+other processes joined costs one more, the publish of its response, which the requests of its own process do not wait
+for, but those of the other processes do: they get it at their first poll after it; two more for each script that Redis
+has to load again, after a restart or a `SCRIPT FLUSH`. A request that waits for a run in another process polls every 10
+ms for half a second, then every 50 ms up to 5 seconds, then every 100 ms. An endpoint that takes 50 to 100 ms or more
+is where to start measuring, not a threshold: compare the latency with and without, and the share of requests that got
+the shared response in the `DEBUG` log.
+
+**One slow pod slows down the others.** Requests that join a run in another pod wait for that pod. Give the endpoint
+deadlines of its own for what it calls, since one that never returns keeps its claim alive and the other processes
+waiting, and set `wait_timeout`.
+
+**Redis.** Coalescing needs Redis 7 or 8, and one that runs Lua scripts: the claim script reads `TIME` before it writes,
+which Redis replicates as the script's effects since Redis 7. *Redis Compatibility* lists the permissions it needs. For
+each group of requests, Redis holds a few short keys: the claim of the run (up to 3 seconds, renewed while it runs), a
+counter of runs (5 seconds after its last write), and, once a run that other processes joined has closed, a mark that
+its response replaces (up to 3 seconds), then the response, about a third larger than its body and headers, for 2
+seconds. Plan memory for the largest responses of your routes in flight at once, and alert on eviction as for
+`@idempotent`.
+
+If coalescing at the edge suits you better, proxies and CDNs offer it too, such as `proxy_cache_lock` in nginx.
 
 ---
 
@@ -785,12 +963,12 @@ follows is what those settings mean for it.
   on the same connection read its reply, so that a request gets another request's cached response (4.2.0 to 4.4.3
   and 4.5.0 to 4.5.3, [CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) and
   [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)), or leave the connection unusable (4.4.4 and
-  4.5.4, on the `WATCH`/`MULTI` fallback described below).
+  4.5.4, on the `WATCH`/`MULTI` fallback of the lock described below).
 - **Lua scripting**: lock operations run as Lua scripts (`EVALSHA`, and `SCRIPT LOAD` when the server
   answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). Only a server that does not know these commands at
-  all gets the fallback: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC` transactions run instead. An
-  ACL that denies them (`NOPERM`) is not worked around: the operation raises. *ACL permissions* below lists what a
-  Redis user needs.
+  all gets the fallback, for the lock only: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC`
+  transactions run instead. An ACL that denies them (`NOPERM`) is not worked around: the operation raises. *ACL
+  permissions* below lists what a Redis user needs. `@coalesce` has no fallback: see its item below.
 - **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
   `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
   runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for
@@ -800,8 +978,8 @@ follows is what those settings mean for it.
   ACL SETUSER idemptx on >password ~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load
   ```
 
-  On a server without Lua scripting, the fallback runs `WATCH`, `MULTI`, `EXEC` and `UNWATCH` instead of the
-  scripts, so it needs `+watch +multi +exec +unwatch` in place of `+evalsha +script|load`. These are the commands of
+  On a server without Lua scripting, the fallback of the lock runs `WATCH`, `MULTI`, `EXEC` and `UNWATCH` instead of
+  the scripts, so it needs `+watch +multi +exec +unwatch` in place of `+evalsha +script|load`. These are the commands of
   idemptx itself. To connect, redis-py needs no further permission (`AUTH` and `HELLO` need none). redis-py 5 and
   later also send `CLIENT SETINFO`, and ignore it if it is refused; Redis then records the refusal in `ACL LOG`,
   which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
@@ -927,10 +1105,19 @@ follows is what those settings mean for it.
   server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
   ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
   check `CONFIG GET maxmemory-policy`, or your service's settings.
-- **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and
-  client-side caching. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback does not work, and the lock
-  scripts need a request's cache entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag
-  for that, which a `prefix` containing `{` or `}` breaks. Keep braces out of `prefix`.
+- **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well, and nothing else: no transaction, and no
+  fallback on a server without Lua scripting, where it coalesces within each worker only (a warning is logged once; see
+  *Across workers and pods*). It uses only keys under the backend's `prefix`, and runs `EVALSHA`, `SCRIPT LOAD`
+  (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`, `DEL`, `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`,
+  `PTTL` and `TIME`: a Redis user for it also needs `+type +strlen +pttl +time`, besides those above. It needs no
+  `INCR`, nor `WATCH`, `MULTI` or `EXEC`. A refused command makes the operation fail, which coalescing handles as any
+  Redis failure, never as a server without scripts: without `SCRIPT LOAD`, say, coalescing works until the server loses
+  its scripts (a restart, a `SCRIPT FLUSH`), then fails at each operation whose script it has to load again.
+- **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and client-side
+  caching, for `@coalesce` as for `@idempotent`. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback of the
+  lock does not work, and the lock scripts need a request's cache entry and lock in the same slot: keys put the
+  idempotency key in a `{...}` hash tag for that, which a `prefix` containing `{` or `}` breaks. Keep braces out of
+  `prefix`.
 
 ---
 
