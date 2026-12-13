@@ -28,22 +28,25 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   request with a `RuntimeError` (a `500`) and logs one error with the HTTP method, the route's path template, what went
   wrong and the type's name, without the scope, the exception's message, its traceback or the request's actual path. The
   decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`, `**kwargs` and
-  those that a `functools.partial` binds aside: by position those before the request, or by keyword): `Depends(...)`, a
-  class, or a function with any other parameter, whatever its default or annotation, so that a FastAPI marker such as
-  `Header()`, `Depends(...)` or a pydantic `Field()`, which idemptx would not resolve, can never be among them. The call
-  is followed, from each object's actual type, through `functools.wraps`, a `partial`, a bound method or its `__call__`
-  method-wrapper and the `__call__` of an object, to a Python function, whose parameters are read from its code
-  (annotations are neither read nor evaluated) and whose code flags alone tell whether `key_scope` runs on the event
-  loop, or to an `operator.attrgetter`, `itemgetter` or `methodcaller`; no other code of the application runs meanwhile,
-  such as a `property`, a `__repr__` or a `__hash__`. What cannot be followed is refused, with a fixed message: a
-  builtin or another callable written in C, such as `len`, an `lru_cache` wrapper, or `operator.call` and `Context.run`,
-  which would pass the request on to code that cannot be checked; a `__call__` that a `property` or another descriptor
-  computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a class's `__call__` (write
-  `staticmethod(partial(...))`); and a call that leads back to itself, goes through more than 64 partials, methods,
-  objects and wrappers or binds more than 256 arguments. Give `key_scope` other values through a closure, or bind them
-  with `functools.partial`, e.g. `partial(scope, prefix='user-v1')` for `def scope(request, prefix)` or
-  `partial(scope, 'user-v1')` for `def scope(prefix, request)`; a `partial` must not bind a FastAPI marker either. See
-  [Isolating keys per user or tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
+  those that a `functools.partial` binds aside, as long as it leaves one position, for the request: by keyword, or by
+  position those before the request and, on Python 3.14 and later, those after a `functools.Placeholder` that holds its
+  place): `Depends(...)`, a class, or a function with any other parameter, whatever its default or annotation, so that a
+  FastAPI marker such as `Header()`, `Depends(...)` or a pydantic `Field()`, which idemptx would not resolve, can never
+  be among them. The call is followed, from each object's actual type, through `functools.wraps`, a `partial`, a bound
+  method or its `__call__` method-wrapper and the `__call__` of an object, to a Python function, whose parameters are
+  read from its code (annotations are neither read nor evaluated) and whose code flags alone tell whether `key_scope`
+  runs on the event loop, or to an `operator.attrgetter`, `itemgetter` or `methodcaller`; no other code of the
+  application runs meanwhile, such as a `property`, a `__repr__` or a `__hash__`. What cannot be followed is refused,
+  with a fixed message: a builtin or another callable written in C, such as `len`, an `lru_cache` wrapper, or
+  `operator.call` and `Context.run`, which would pass the request on to code that cannot be checked; a `__call__` that a
+  `property` or another descriptor computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a
+  class's `__call__` (write `staticmethod(partial(...))`); and a call that leads back to itself, takes more than 64
+  steps (each partial, method, object, wrapper and function on the way, the one it ends in included) or binds more than
+  256 arguments. Give `key_scope` other values through a closure, or bind them with `functools.partial`, e.g.
+  `partial(scope, prefix='user-v1')` for `def scope(request, prefix)`, `partial(scope, 'user-v1')` for
+  `def scope(prefix, request)` or, on Python 3.14 and later, `partial(scope, Placeholder, 'user-v1')` for
+  `def scope(request, prefix)`; a `partial` must not bind a FastAPI marker either. See [Isolating keys per user or
+  tenant (`key_scope`)](README.md#isolating-keys-per-user-or-tenant-key_scope).
 - `KeyScope`, the type of `key_scope`, exported from `idemptx`.
 
 Without `key_scope`, or with `key_scope=None`, storage keys and Redis key names are those of 0.3.0 and 0.3.1:

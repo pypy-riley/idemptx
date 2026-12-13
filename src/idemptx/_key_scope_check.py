@@ -8,8 +8,9 @@ parameter with Depends(...), Header(), a pydantic Field() or another FastAPI mar
 would keep the marker as its value, the same for every request, and so would a scope built from it. Rather than read
 annotations, which can say that in more ways than a check could follow (aliases, strings, names imported only for type
 checking), the resolver refuses every parameter but the one the Request goes to, whatever its default or annotation,
-unless a partial binds it: by position the parameters before the Request, or by keyword. idemptx then never leaves it
-to its default, and the value bound is checked instead.
+unless a partial binds it, leaving one position, for the Request: by keyword, or by position the parameters before the
+Request and, on Python 3.14 and later, those after a functools.Placeholder that holds the Request's place. idemptx then
+never leaves such a parameter to its default, and the value bound is checked instead.
 
 The rule: calling key_scope(request) is followed step by step, from the actual type of each object on the way (never
 its `__class__`), without running any code of the application (no property or other descriptor, no `__repr__`,
@@ -30,8 +31,9 @@ The call must end in a Python function, whose parameters are read from its code 
 methodcaller, which take one object and call nothing they hold. Anything else is refused: a builtin or another
 callable written in C, whose code cannot be read, may pass the Request on to code that the resolver cannot check
 (operator.call, Context.run); a step that leads back to one already on the way never reaches a function; and a call is
-followed for at most _MAX_STEPS steps, with at most _MAX_ARGUMENTS arguments bound. Whether key_scope runs a coroutine
-function is read from the code flags of the Python function it ends in, and from nothing else.
+followed for at most _MAX_STEPS steps in all, each partial, method, callable object, wrapper and function on the way
+counting as one, the function it ends in included, with at most _MAX_ARGUMENTS arguments bound. Whether key_scope runs
+a coroutine function is read from the code flags of the Python function it ends in, and from nothing else.
 
 On top of that, each function that functools.wraps names (`__wrapped__`) is followed the same way, and each Signature
 set as `__signature__` on the way is checked, from the names and kinds of its parameters alone, read through the
@@ -131,11 +133,12 @@ _NOT_A_CLASS = (
 )
 _ONE_PARAMETER = (
     'key_scope must take the Request as its only parameter (it may also take *args, **kwargs and parameters that a '
-    'functools.partial binds: by position those before the Request, or by keyword): idemptx calls it with the Request '
-    'alone and resolves none of its other parameters, so one with Depends(...), Header(...) or another FastAPI '
-    'parameter as its default or in Annotated[...] would stay the same for every request. Have a dependency put the '
-    'verified identity in request.state and read it there, and give key_scope any other value through a closure, or '
-    'bind it with functools.partial.'
+    'functools.partial binds, as long as it leaves one position, for the Request: by keyword, or by position those '
+    'before the Request and, on Python 3.14 and later, those after a functools.Placeholder that holds its place): '
+    'idemptx calls it with the Request alone and resolves none of its other parameters, so one with Depends(...), '
+    'Header(...) or another FastAPI parameter as its default or in Annotated[...] would stay the same for every '
+    'request. Have a dependency put the verified identity in request.state and read it there, and give key_scope any '
+    'other value through a closure, or bind it with functools.partial.'
 )
 _BINDS_A_MARKER = (
     'key_scope is not a FastAPI dependency: a partial or a method binds Depends(...), Header(...) or another FastAPI '
@@ -143,8 +146,9 @@ _BINDS_A_MARKER = (
     'verified identity in request.state, and read it there.'
 )
 _TOO_DEEP = (
-    f'key_scope cannot be checked: it goes through more than {_MAX_STEPS} partials, methods, callable objects or '
-    f'wrappers, or binds more than {_MAX_ARGUMENTS} arguments. Pass a plain function.'
+    f'key_scope cannot be checked: following its call takes more than {_MAX_STEPS} steps, each partial, method, '
+    'callable object, wrapper and function on the way counting as one, the function it ends in included, or binds '
+    f'more than {_MAX_ARGUMENTS} arguments. Pass a plain function.'
 )
 _CYCLE = (
     'key_scope cannot be checked: calling it leads back to a call already on the way, and never reaches a function. '

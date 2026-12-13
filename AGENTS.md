@@ -11,15 +11,16 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
 - `src/idemptx/decorator.py`: the `@idempotent` decorator (key scope, key and request signature, lock, cache,
   waiting).
 - `src/idemptx/_key_scope_check.py`: the check `@idempotent` runs on `key_scope` when it is applied: a function that
-  takes the Request as its only parameter (others only if a partial binds them: by position those before the Request,
-  or by keyword), with no FastAPI marker among the arguments that partials and methods bind. It follows the call, from
-  the actual type of each object, to the code that runs: it must end in a Python function, read from its code object,
-  or in an operator getter (`attrgetter`, `itemgetter`, `methodcaller`). What it cannot follow is refused with a fixed
-  `TypeError`: builtins and other callables written in C, descriptors such as a property, a `__signature__` that is a
-  callable, cycles, more than 64 steps.
-  The same resolution says whether `key_scope` runs on the event loop, from the code flags of the function the call
-  ends in: the decorator must not tell that itself (no `inspect.iscoroutinefunction` or unwrapping of partials on
-  `key_scope`). It runs no code of the application: no annotation, property, `__repr__`, `__hash__` or `__eq__`.
+  takes the Request as its only parameter (others only if a partial binds them and leaves one position, for the Request:
+  by keyword, or by position those before it and, on Python 3.14 and later, those after a `functools.Placeholder`), with
+  no FastAPI marker among the arguments that partials and methods bind. It follows the call, from the actual type of
+  each object, to the code that runs: it must end in a Python function, read from its code object, or in an operator
+  getter (`attrgetter`, `itemgetter`, `methodcaller`). What it cannot follow is refused with a fixed `TypeError`:
+  builtins and other callables written in C, descriptors such as a property, a `__signature__` that is a callable,
+  cycles, more than 64 steps (the function the call ends in included) or 256 bound arguments. The same resolution says
+  whether `key_scope` runs on the event loop, from the code flags of the function the call ends in: the decorator must
+  not tell that itself (no `inspect.iscoroutinefunction` or unwrapping of partials on `key_scope`). It runs no code of
+  the application: no annotation, property, `__repr__`, `__hash__` or `__eq__`.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync

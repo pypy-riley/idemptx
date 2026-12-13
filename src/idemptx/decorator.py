@@ -54,9 +54,11 @@ an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request
 identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``. It
 must take the Request as its only parameter (``*args`` and ``**kwargs`` aside), or `@idempotent` raises TypeError when
 it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure, or
-bind them with ``functools.partial``, by keyword, e.g. ``partial(scope, prefix='user-v1')`` for ``def scope(request,
-prefix)``, or by position those before the Request, e.g. ``partial(scope, 'user-v1')`` for ``def scope(prefix,
-request)``.
+bind them with ``functools.partial``, leaving one position, for the Request: by keyword, e.g. ``partial(scope,
+prefix='user-v1')`` for ``def scope(request, prefix)``, by position those before the Request, e.g. ``partial(scope,
+'user-v1')`` for ``def scope(prefix, request)``, and, on Python 3.14 and later, by position those after a
+``functools.Placeholder`` that holds the Request's place, e.g. ``partial(scope, Placeholder, 'user-v1')`` for ``def
+scope(request, prefix)``.
 
 A coroutine function, or a callable whose call ends in one (a ``partial`` or a bound method of one, an object whose
 ``__call__`` is one), runs on the event loop: idemptx reads that from the code of the function that the call ends in,
@@ -1467,25 +1469,26 @@ def idempotent(
 
     Raises:
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
-            that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object
-            that is not callable, or a callable that the request cannot be passed to by position, or that has
-            another parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds aside: by
-            position those before the request, or by keyword), whatever its default or annotation, so that a FastAPI
-            marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would not resolve,
-            cannot be among them. Annotations are neither read nor evaluated, and no other code of the application
-            runs, such as a ``property``, a ``__repr__`` or a ``__hash__``. The call is followed to the code that runs,
-            through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the ``__call__`` of
-            objects and ``staticmethod``, and must end in a Python function, whose parameters are read from its code,
-            or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
-            ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request
-            alone too, as read through the slots of ``inspect.Signature``. Also if what it cannot follow is on the way:
-            a ``__signature__`` that is something to call, such as a builtin, or a Signature of a subclass that
-            defines its parameters; a builtin or another callable written in C, such as ``len``, an ``lru_cache``
-            wrapper, ``operator.call`` or ``Context.run``; a ``__call__`` that a ``property`` or another descriptor
-            computes; a subclass of ``partial`` that overrides ``__call__``; a ``partial`` set as a class's
-            ``__call__`` (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, goes
-            through more than 64 steps or binds more than 256 arguments. Or if a ``partial`` or a method binds such a
-            marker, by position or by keyword.
+            that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object that
+            is not callable, or a callable that the request cannot be passed to by position, or that has another
+            parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds aside, as long as it leaves
+            one position, for the request: by keyword, or by position those before the request and, on Python 3.14 and
+            later, those after a ``functools.Placeholder`` that holds its place), whatever its default or annotation, so
+            that a FastAPI marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would
+            not resolve, cannot be among them. Annotations are neither read nor evaluated, and no other code of the
+            application runs, such as a ``property``, a ``__repr__`` or a ``__hash__``. The call is followed to the code
+            that runs, through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the
+            ``__call__`` of objects and ``staticmethod``, and must end in a Python function, whose parameters are read
+            from its code, or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
+            ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request alone
+            too, as read through the slots of ``inspect.Signature``. Also if what it cannot follow is on the way: a
+            ``__signature__`` that is something to call, such as a builtin, or a Signature of a subclass that defines
+            its parameters; a builtin or another callable written in C, such as ``len``, an ``lru_cache`` wrapper,
+            ``operator.call`` or ``Context.run``; a ``__call__`` that a ``property`` or another descriptor computes; a
+            subclass of ``partial`` that overrides ``__call__``; a ``partial`` set as a class's ``__call__``
+            (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, takes more than 64 steps
+            (each partial, method, object, wrapper and function on the way, the one it ends in included) or binds more
+            than 256 arguments. Or if a ``partial`` or a method binds such a marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 

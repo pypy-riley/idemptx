@@ -1958,7 +1958,7 @@ NOT_A_FUNCTION = 'got an object of type'
 NOT_A_CLASS = 'not a class'
 ONE_PARAMETER = 'key_scope must take the Request as its only parameter'
 BINDS_A_MARKER = 'key_scope is not a FastAPI dependency'
-TOO_DEEP = 'goes through more than 64'
+TOO_DEEP = 'takes more than 64 steps'
 PARTIAL_AS_CALL = 'sets a functools.partial as its __call__'
 PARTIAL_SUBCLASS = 'subclass of functools.partial that overrides __call__'
 CANNOT_FOLLOW = 'whose code idemptx cannot read'
@@ -2762,6 +2762,34 @@ def test_crafted_key_scope_is_refused_with_a_fixed_message_without_running_its_c
     assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     assert READS == Counter()
+
+
+def wrapped_in(layers: int) -> Callable[..., str]:
+    """user_scope under `layers` layers of functools.wraps: each is one step to follow, and so is user_scope."""
+    scope: Callable[..., str] = user_scope
+    for _ in range(layers):
+        scope = forwarding(scope)
+    return scope
+
+
+@pytest.mark.parametrize(
+    ('make_value', 'accepted'),
+    [
+        pytest.param(lambda: wrapped_in(63), True, id='64-steps'),
+        pytest.param(lambda: wrapped_in(64), False, id='65-steps'),
+        pytest.param(lambda: partial(taking_anything, *range(256)), True, id='256-arguments'),
+        pytest.param(lambda: partial(taking_anything, *range(257)), False, id='257-arguments'),
+    ],
+)
+def test_call_is_followed_for_64_steps_with_256_arguments_bound_at_most(make_value, accepted):
+    """The limits that the documentation gives: 64 steps, the function that the call ends in included, 256 arguments."""
+    value = make_value()
+    if accepted:
+        assert idempotent(InMemoryBackend(), key_scope=value) is not None
+        return
+    with pytest.raises(TypeError) as raised:
+        idempotent(InMemoryBackend(), key_scope=value)
+    assert str(raised.value) == key_scope_check._TOO_DEEP
 
 
 @pytest.mark.filterwarnings('ignore:non-string key in the __dict__ of class:RuntimeWarning')
