@@ -363,6 +363,27 @@ disabled, it protects no release tags.
 
 PyPI never accepts the same version twice, so a version that was published cannot be re-released: bump it instead.
 
+### Fix releases from a maintenance branch
+
+When a fix must reach the users of a release line without what `main` has gained since that line's last release,
+release it from a maintenance branch instead of `main`:
+
+1. Branch `release/X.Y.x` from the newest tag of that line, e.g. `git switch -c release/0.3.x v0.3.1`, and put only
+   the fix and the release on it: a commit with the fix, its tests, its documentation and its changelog entry under
+   `## [Unreleased]`, then a commit that prepares the release as in step 1 of [Steps](#steps). No pull request runs
+   CI on it, so run the checks of that line locally, its CI test matrix included (see
+   [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)).
+2. Tag the release commit on that branch and push the tag, checking it first as in step 2 of [Steps](#steps)
+   (`git tag v0.3.2`, `git push origin v0.3.2`). `release.yml` runs as for a release from `main`: it runs the CI
+   workflow of the tagged commit, then the rest of step 3, and needs the approval of step 4.
+3. Then bring the fix to `main` in a pull request: the fix, adapted to `main` where needed, and in `CHANGELOG.md` the
+   release's section as it was released, between `## [Unreleased]` and the previous release, with the links at the
+   bottom updated (`[Unreleased]` compares the new tag with `HEAD`). Don't list the fix under `[Unreleased]` as well.
+   Update the version in `.github/ISSUE_TEMPLATE/bug_report.yml` there: GitHub reads issue forms from `main`.
+4. For a vulnerability, follow [SECURITY.md](SECURITY.md#what-to-expect): prepare and test the fix in private, push
+   nothing that shows it before the release (a pushed tag publishes its commits, the changelog included), and publish
+   the advisory once the fixed version is released.
+
 ### One-time setup
 
 **PyPI**: on the `idemptx` project, go to **Manage → Publishing** and add a GitHub Trusted Publisher:

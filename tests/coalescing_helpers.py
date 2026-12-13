@@ -138,7 +138,8 @@ def build(
 def adding_header_lines(app: Any, lines: Callable[[str], list[Any]]) -> Any:
     """
     `app` behind a pure ASGI middleware that adds `lines(name)` to the header lines of the request called `name`, as they
-    are: names in any case, or lines that are not pairs of bytes. httpx, as ASGI servers do, gives lowercase names only.
+    are: names in any case, or lines that are not pairs of bytes. The ASGI transport in httpx lowercases request header
+    names.
     """
 
     async def middleware(scope: Any, receive: Any, send: Any) -> None:
