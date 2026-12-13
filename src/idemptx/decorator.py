@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal, NoReturn, ParamSpec, TypeAlias, cast
 
 import anyio
 import anyio.to_thread
-from anyio.lowlevel import RunVar, checkpoint_if_cancelled
+from anyio.lowlevel import RunVar, checkpoint, checkpoint_if_cancelled
 from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -755,12 +755,14 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
 
     A coroutine function runs on the event loop. A plain function runs in a worker thread, under a limiter of its own
     (see _run_key_scope_in_thread). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
-    awaited once (see _await_once). A native Task.cancel() propagates as usual. A cancel scope's cancellation that
-    shielded work held back, such as a worker thread that key_scope or what it returned waited for, is taken once the
-    call and the awaitable have returned, before anything else is done with what they gave, and raised instead of it,
-    outside any except clause and without key_scope's exception, which may hold user data; nothing is logged then. What
-    key_scope returned and the request does not use is disposed of (see _dispose). Either way, nothing has been read or
-    locked yet: there is nothing to store or give back.
+    awaited once (see _await_once). Once the call and the awaitable have returned, and before anything else is done with
+    what they gave, a cancel scope's cancellation that shielded work held back, such as a worker thread that key_scope
+    or what it returned waited for, is taken; then the request yields to the event loop once: a native Task.cancel() is
+    delivered only at an await that suspends, and key_scope may have run to its end without one since the server asked
+    for it (key_scope may even ask for it itself), as may the backend calls that come next. Either cancellation is
+    raised instead of what key_scope gave, without key_scope's exception, which may hold user data; nothing is logged
+    then. What key_scope returned and the request does not use is disposed of (see _dispose). Either way, nothing has
+    been read or locked yet: there is nothing to store or give back.
 
     An HTTPException that key_scope raises is passed on: the application raised it to answer the request with it. If
     key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
@@ -772,10 +774,15 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
     fails the same way.
     """
     result, error = await _call_key_scope(key_scope, is_async, request)
-    cancellation = await _take_pending_cancellation()
+    cancellation = await _take_pending_cancellation()  # a cancel scope's, which it delivers here once it is cancelled
     if cancellation is not None:
         _dispose(result)
         raise cancellation
+    try:
+        await checkpoint()  # yields, even when nothing cancelled the request: a Task.cancel() is delivered there
+    except asyncio.CancelledError:
+        _dispose(result)
+        raise
     if error is not None:
         if issubclass(type(error), StarletteHTTPException):
             raise error

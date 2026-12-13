@@ -233,6 +233,53 @@ async def test_cancellation_while_key_scope_runs_ends_the_request_before_the_bac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['empty-cache', 'cached-response', 'scope-raises'])
+async def test_server_cancellation_that_key_scope_never_awaited_ends_the_request_before_the_backend_is_called(
+    caplog, backend, case
+):
+    """
+    The server's Task.cancel() only asks for a cancellation, which reaches the request at its next await that
+    suspends. key_scope may run to its end without one, as this one does, which cancels its own request and then
+    returns or raises at once, and so may the backend calls that come next: the request yields before it uses what
+    key_scope gave, and ends with the cancellation there, before it reads the cache or takes the lock.
+    """
+    caplog.set_level(logging.DEBUG, logger='idemptx')
+    storage = HookedBackend(backend)
+    calls: list[str] = []
+    cancelling = False
+
+    async def scope(request: Request) -> str:
+        if cancelling:
+            asyncio.current_task().cancel()
+            if case == 'scope-raises':
+                raise LookupError('alice@example.com')
+        return scope_of_user(request)
+
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=scope)
+    async with client_for(app) as client:
+        if case == 'cached-response':
+            assert status(await send_as(client, 'alice')) == 'new'
+            storage.counts.clear()
+            calls.clear()
+            caplog.clear()  # what the backend logged on its first call, a fallback from Lua say
+        cancelling = True
+        task = asyncio.create_task(send_as(client, 'alice'))
+        await asyncio.wait({task}, timeout=STEP_TIMEOUT)
+
+        assert task.cancelled()
+        assert sum(storage.counts.values()) == 0
+        assert calls == []
+        assert running_heartbeats() == []
+        assert idemptx_records(caplog) == []
+        cancelling = False
+        retry = await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+
+    assert status(retry) == ('hit' if case == 'cached-response' else 'new')
+    assert retry.json() == {'call': 1}
+    assert calls == ([] if case == 'cached-response' else ['alice'])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('then', ['raises', 'http-exception', 'invalid', 'class-raises'])
 @pytest.mark.parametrize('kind', ['def', 'async-thread', 'def-coroutine', 'def-waiting-coroutine'])
 @pytest.mark.parametrize('source', CANCEL_SOURCES)
