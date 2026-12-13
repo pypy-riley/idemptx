@@ -98,7 +98,8 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
   that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs. The tokens come from
   `_BackendLimiter`, first come, first served, not from anyio's `CapacityLimiter`, which in anyio 3 can lose a token
-  handed to a call cancelled at that moment, or let another call take it. Run work that makes backend calls and that
+  handed to a call cancelled at that moment, or let another call take it. A plain-function `key_scope` runs the same
+  way, with a `_BackendLimiter` of its own (`_run_key_scope_in_thread`). Run work that makes backend calls and that
   the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
   waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.

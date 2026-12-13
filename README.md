@@ -335,6 +335,7 @@ follows:
 | No `Idempotency-Key`                                        | `key_scope` is not called. With `required=True`, a `400`; with `required=False`, the endpoint runs, with no lock and no caching.                                                                                   |
 | `key_scope` raises an `HTTPException`                       | That exception's response, e.g. a `401` with its `WWW-Authenticate` header, and nothing in idemptx's log. The request does not read the cache, take the lock or run the endpoint.                                  |
 | `key_scope` raises anything else, or returns no valid scope | A `500` (a `RuntimeError`, whether `install_exception_handlers` is used or not), and an error in the log. The request does not read the cache, take the lock or run the endpoint.                                  |
+| Cancelled while `key_scope` runs                            | The cancellation goes through, and nothing in idemptx's log. The request does not read the cache, take the lock or run the endpoint.                                                                               |
 | Same scope and key as a stored response                     | The stored response is replayed (`X-Idempotency-Status: hit`), or a `422` if the request's signature differs from the stored one's. While the first request runs: a `409`, or a wait with `wait_timeout`.          |
 | Another scope, same key                                     | A new request (`new`): it does not wait for, conflict with or replay the other scope's request.                                                                                                                    |
 
@@ -375,9 +376,10 @@ What to keep in mind:
   applications.
 - **`async def`, unless it blocks.** An `async def` function runs on the event loop. A plain `def` function runs in a
   worker thread, at most 40 at a time per event loop, apart from the threadpool that runs plain `def` endpoints and
-  dependencies. A function that only reads `request.state` or `request.user` is best written as `async def`. If the
-  function returns an awaitable, idemptx awaits it once. It runs for each request with a key, replays included, so keep
-  it fast and free of side effects.
+  dependencies. It cannot be interrupted: it keeps its thread until it returns, even once its request is cancelled, and
+  a request that an anyio cancel scope cancels ends only then. A function that only reads `request.state` or
+  `request.user` is best written as `async def`. If the function returns an awaitable, idemptx awaits it once. It runs
+  for each request with a key, replays included, so keep it fast and free of side effects.
 - **Privacy.** idemptx only hashes the scope into the key: it neither logs nor stores it. When the function fails
   (raises anything but an `HTTPException`, which reaches the client as it is and is not logged, or returns no valid
   scope), idemptx logs one error with the function's name, the route's own path template, what went wrong and the

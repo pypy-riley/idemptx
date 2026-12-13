@@ -15,8 +15,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   such as the ID of the authenticated user or tenant. Requests with different scopes never share a lock or a stored
   response, whatever their signatures. It is called once for each request with an `Idempotency-Key`, before the cache
   is read or the lock taken; a coroutine function runs on the event loop, a plain function in a worker thread of its
-  own limiter (at most 40 per event loop), not in the threadpool of endpoints. An `HTTPException` it raises is passed
-  on; any other exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, fails the request
+  own limiter (at most 40 per event loop), not in the threadpool of endpoints. A plain function keeps its thread until
+  it returns, even once its request is cancelled; a request cancelled while `key_scope` runs ends with that
+  cancellation, before the cache is read or the lock taken. An `HTTPException` it raises is passed on; any other
+  exception, or a result that is not a non-blank `str` that can be encoded as UTF-8, fails the request
   with a `RuntimeError` (a `500`) and logs one error without the scope, the exception's message or the request's path.
   The decorator raises `TypeError` when `key_scope` does not take the request as its only parameter (`*args`,
   `**kwargs` and those that a `functools.partial` binds by keyword aside): `Depends(...)`, a class, or a function with

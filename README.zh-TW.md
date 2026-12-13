@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:ec8ecf75d967720703f0657fa41df840fb9534d11da190736129da3ea72a2b62 -->
+<!-- source: README.md sha256:b8bfdd66ffed6746b4c3b02e3667409aea0fa7a3e9ca584d0284e3f0bcb6f76f -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -240,6 +240,7 @@ async def create_order(request: Request):
 | 沒有 `Idempotency-Key` | 不會呼叫 `key_scope`。`required=True` 時回應 `400`；`required=False` 時執行端點，不加鎖也不快取。 |
 | `key_scope` 拋出 `HTTPException` | 該例外的回應，例如帶有 `WWW-Authenticate` 標頭的 `401`，idemptx 的日誌中不會有任何記錄。請求不會讀取快取、取得鎖或執行端點。 |
 | `key_scope` 拋出其他例外，或沒有回傳有效的範圍 | `500`（`RuntimeError`，無論是否使用 `install_exception_handlers`），並在日誌中記錄一個錯誤。請求不會讀取快取、取得鎖或執行端點。 |
+| `key_scope` 執行期間被取消 | 取消照常生效，idemptx 的日誌中不會有任何記錄。請求不會讀取快取、取得鎖或執行端點。 |
 | 範圍與鍵都和已儲存的回應相同 | 重播已儲存的回應（`X-Idempotency-Status: hit`）；若請求的簽章與已儲存的請求不同，則為 `422`。第一個請求執行期間：`409`，或在設定 `wait_timeout` 時等待。 |
 | 範圍不同、鍵相同 | 新的請求（`new`）：它不會等待另一個範圍的請求，不會與之衝突，也不會重播它。 |
 
@@ -256,7 +257,7 @@ async def create_order(request: Request):
 - **不要動到主體**。不要在函式中以 `request.stream()` 或 `request.form()` 讀取請求：idemptx 會無法再次讀取主體來計算請求簽章。
 - **一個 `Request` 參數**。和任何使用 `@idempotent` 的端點一樣，端點需要一個標註為 `Request` 的參數；函式收到的就是那個請求。
 - **掛載的應用程式**。以 `app.mount(...)` 掛載的子應用程式，不會執行它所掛載的應用程式的相依項目（`FastAPI(dependencies=[...])`）：請在子應用程式或它的路由上宣告設定 `request.state` 的相依項目，否則它每個帶有鍵的請求都會得到 `500`。中介軟體則涵蓋掛載的應用程式。
-- **除非會阻塞，否則使用 `async def`**。`async def` 函式在事件迴圈上執行。一般的 `def` 函式在工作執行緒中執行，每個事件迴圈同時最多 40 個，與執行一般 `def` 端點及相依項目的執行緒池分開。只讀取 `request.state` 或 `request.user` 的函式，最好寫成 `async def`。如果函式回傳可等待物件（awaitable），idemptx 會等待它一次。每個帶有鍵的請求都會執行它，重播也包括在內，所以請讓它保持快速且沒有副作用。
+- **除非會阻塞，否則使用 `async def`**。`async def` 函式在事件迴圈上執行。一般的 `def` 函式在工作執行緒中執行，每個事件迴圈同時最多 40 個，與執行一般 `def` 端點及相依項目的執行緒池分開。它無法被中斷：即使請求已被取消，它仍會占用其執行緒直到回傳；被 anyio 取消範圍取消的請求，也要到那時才會結束。只讀取 `request.state` 或 `request.user` 的函式，最好寫成 `async def`。如果函式回傳可等待物件（awaitable），idemptx 會等待它一次。每個帶有鍵的請求都會執行它，重播也包括在內，所以請讓它保持快速且沒有副作用。
 - **隱私**。idemptx 只把範圍雜湊進鍵中：它不會把範圍寫入日誌，也不會儲存它。函式失敗時（拋出 `HTTPException` 以外的例外，或沒有回傳有效的範圍；`HTTPException` 會原樣送達用戶端，也不會記錄到日誌），idemptx 會在日誌中記錄一個錯誤，包含函式的名稱、路由本身的路徑範本、出了什麼問題，以及例外或回傳值的型別，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含範圍、例外的訊息或它的 traceback。路徑範本是路由在它自己的應用程式中的範本：對於以 `app.mount('/tenants/{tenant}', ...)` 掛載的應用程式，掛載所比對到的那段路徑（例如租戶的名稱）不會記錄到日誌。
 
 **搭配 `key_scope` 的 `signature_headers`**：在同一個範圍內，簽章檢查仍然適用，所以除非你有理由更改，請保留預設值 `('authorization', 'cookie')`。使用預設值時，以更新後的存取權杖送出的重試會得到 `422`，和沒有 `key_scope` 時一樣。如果範圍是已驗證身分的使用者，你可以把 `authorization` 拿掉，即 `signature_headers=('cookie',)`，讓這樣的重試改為拿到已儲存的回應，但前提是回應可以交給該使用者的每一個權杖與工作階段：重試收到的回應與儲存時完全相同，包括主體與 `Set-Cookie` 標頭，因此權限較少的工作階段，或另一台裝置上的工作階段，會收到第一個工作階段拿到的內容。只有在相同的條件下才把 `cookie` 拿掉，並保留你的回應所依賴的其他任何標頭。

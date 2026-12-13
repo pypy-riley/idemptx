@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:ec8ecf75d967720703f0657fa41df840fb9534d11da190736129da3ea72a2b62 -->
+<!-- source: README.md sha256:b8bfdd66ffed6746b4c3b02e3667409aea0fa7a3e9ca584d0284e3f0bcb6f76f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -240,6 +240,7 @@ async def create_order(request: Request):
 | `Idempotency-Key` 없음 | `key_scope`는 호출되지 않습니다. `required=True`이면 `400`, `required=False`이면 락도 캐시도 없이 엔드포인트가 실행됩니다. |
 | `key_scope`가 `HTTPException`을 발생시킴 | 그 예외의 응답입니다(예: `WWW-Authenticate` 헤더가 있는 `401`). idemptx의 로그에는 아무것도 기록되지 않습니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
 | `key_scope`가 그 밖의 예외를 발생시키거나, 유효한 스코프를 반환하지 않음 | `500`(`install_exception_handlers` 사용 여부와 관계없이 `RuntimeError`)이 되고, 로그에 오류가 기록됩니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
+| `key_scope` 실행 중에 취소됨 | 취소가 그대로 진행됩니다. idemptx의 로그에는 아무것도 기록되지 않습니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
 | 저장된 응답과 스코프와 키가 같음 | 저장된 응답이 재생되거나(`X-Idempotency-Status: hit`), 요청의 시그니처가 저장된 요청과 다르면 `422`입니다. 첫 번째 요청이 실행되는 동안에는 `409`, 또는 `wait_timeout`에 따른 대기입니다. |
 | 스코프가 다르고 키가 같음 | 새 요청(`new`)입니다. 다른 스코프의 요청을 기다리지 않고, 그 요청과 충돌하지 않으며, 그 요청을 재생하지도 않습니다. |
 
@@ -256,7 +257,7 @@ async def create_order(request: Request):
 - **본문은 건드리지 마십시오.** 함수 안에서 `request.stream()`이나 `request.form()`으로 요청을 읽지 마십시오. idemptx가 요청 시그니처를 위해 본문을 다시 읽을 수 없게 됩니다.
 - **`Request` 매개변수.** `@idempotent`를 사용하는 모든 엔드포인트와 마찬가지로, 엔드포인트에는 `Request`로 주석이 달린 매개변수가 필요합니다. 함수가 받는 것은 그 요청입니다.
 - **마운트된 애플리케이션.** `app.mount(...)`로 마운트된 하위 애플리케이션은 자신이 마운트된 애플리케이션의 의존성(`FastAPI(dependencies=[...])`)을 실행하지 않습니다. `request.state`를 설정하는 의존성은 하위 애플리케이션이나 그 라우트에 선언하십시오. 그렇지 않으면 하위 애플리케이션의 키가 있는 요청은 모두 `500`을 받습니다. 미들웨어는 마운트된 애플리케이션에도 적용됩니다.
-- **블로킹하지 않는다면 `async def`.** `async def` 함수는 이벤트 루프에서 실행됩니다. 일반 `def` 함수는 워커 스레드에서 실행되며, 이벤트 루프당 동시에 최대 40개이고, 일반 `def` 엔드포인트와 의존성을 실행하는 스레드 풀과는 별개입니다. `request.state`나 `request.user`만 읽는 함수는 `async def`로 작성하는 것이 가장 좋습니다. 함수가 awaitable을 반환하면 idemptx는 그것을 한 번 await합니다. 이 함수는 재생을 포함해 키가 있는 요청마다 실행되므로, 빠르고 부수 효과가 없게 유지하십시오.
+- **블로킹하지 않는다면 `async def`.** `async def` 함수는 이벤트 루프에서 실행됩니다. 일반 `def` 함수는 워커 스레드에서 실행되며, 이벤트 루프당 동시에 최대 40개이고, 일반 `def` 엔드포인트와 의존성을 실행하는 스레드 풀과는 별개입니다. 이 함수는 중단할 수 없습니다. 요청이 취소되더라도 반환될 때까지 스레드를 계속 점유하며, anyio 취소 스코프가 취소한 요청도 그때가 되어서야 끝납니다. `request.state`나 `request.user`만 읽는 함수는 `async def`로 작성하는 것이 가장 좋습니다. 함수가 awaitable을 반환하면 idemptx는 그것을 한 번 await합니다. 이 함수는 재생을 포함해 키가 있는 요청마다 실행되므로, 빠르고 부수 효과가 없게 유지하십시오.
 - **개인 정보.** idemptx는 스코프를 해시해 키에 넣을 뿐이며, 로그에 남기지도 저장하지도 않습니다. 함수가 실패하면(`HTTPException` 이외의 것을 발생시키거나 유효한 스코프를 반환하지 않으면. `HTTPException`은 그대로 클라이언트에 전달되며 로그에 기록되지 않습니다) idemptx는 함수 이름, 라우트 자체의 경로 템플릿, 무엇이 잘못되었는지, 예외 또는 반환된 값의 타입을 담은 오류를 하나 로그에 기록합니다(예: `key_scope user_scope failed for POST /payments: raised (LookupError)`). 스코프, 예외 메시지, 그 traceback은 기록하지 않습니다. 경로 템플릿은 라우트가 속한 애플리케이션 안에서의 템플릿입니다. `app.mount('/tenants/{tenant}', ...)`로 마운트한 애플리케이션에서는 마운트에 일치한 경로 부분(테넌트 이름 등)이 로그에 기록되지 않습니다.
 
 **`key_scope`와 함께 쓰는 `signature_headers`.** 스코프 안에서는 시그니처 검사가 여전히 적용되므로, 바꿀 이유가 없다면 기본값 `('authorization', 'cookie')`를 유지하십시오. 기본값에서는 갱신된 액세스 토큰으로 보낸 재시도가 `key_scope`가 없을 때와 마찬가지로 `422`를 받습니다. 스코프가 인증된 사용자라면 `authorization`을 빼서 `signature_headers=('cookie',)`로 하여 그런 재시도가 대신 저장된 응답을 받게 할 수 있지만, 응답을 그 사용자의 모든 토큰과 세션에 보내도 되는 경우에만 그렇게 하십시오. 재시도는 저장된 그대로의 응답을 본문과 `Set-Cookie` 헤더까지 포함해 받으므로, 권한이 더 적은 세션이나 다른 기기의 세션이 첫 번째 세션이 받은 것을 받게 됩니다. `cookie`도 같은 조건에서만 빼고, 응답이 의존하는 다른 헤더는 유지하십시오.

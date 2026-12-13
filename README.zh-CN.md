@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:ec8ecf75d967720703f0657fa41df840fb9534d11da190736129da3ea72a2b62 -->
+<!-- source: README.md sha256:b8bfdd66ffed6746b4c3b02e3667409aea0fa7a3e9ca584d0284e3f0bcb6f76f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -240,6 +240,7 @@ async def create_order(request: Request):
 | 没有 `Idempotency-Key` | 不调用 `key_scope`。`required=True` 时返回 `400`；`required=False` 时执行端点，不加锁也不缓存。 |
 | `key_scope` 抛出 `HTTPException` | 该异常的响应，例如带有 `WWW-Authenticate` 响应头的 `401`，idemptx 的日志中不会有任何记录。请求不会读取缓存、获取锁或执行端点。 |
 | `key_scope` 抛出其他异常，或者没有返回有效的范围 | `500`（`RuntimeError`，无论是否使用 `install_exception_handlers`），并在日志中记录一个错误。请求不会读取缓存、获取锁或执行端点。 |
+| `key_scope` 运行期间被取消 | 取消照常生效，idemptx 的日志中不会有任何记录。请求不会读取缓存、获取锁或执行端点。 |
 | 范围和键都与已存储的响应相同 | 重放已存储的响应（`X-Idempotency-Status: hit`）；如果请求的签名与已存储的请求不同，则为 `422`。第一个请求执行期间：`409`，或者在设置了 `wait_timeout` 时等待。 |
 | 范围不同、键相同 | 新请求（`new`）：它不会等待另一个范围的请求，不会与之冲突，也不会重放它。 |
 
@@ -256,7 +257,7 @@ async def create_order(request: Request):
 - **不要动请求体**。不要在函数中用 `request.stream()` 或 `request.form()` 读取请求：idemptx 将无法再次读取请求体来计算请求签名。
 - **一个 `Request` 参数**。和任何使用 `@idempotent` 的端点一样，端点需要一个标注为 `Request` 的参数；函数收到的就是那个请求。
 - **挂载的应用**。用 `app.mount(...)` 挂载的子应用不会运行它所挂载到的应用的依赖项（`FastAPI(dependencies=[...])`）：请在子应用或它的路由上声明设置 `request.state` 的依赖项，否则它每个带有键的请求都会得到 `500`。中间件则会覆盖挂载的应用。
-- **除非会阻塞，否则使用 `async def`**。`async def` 函数在事件循环上运行。普通的 `def` 函数在工作线程中运行，每个事件循环同时最多 40 个，与运行普通 `def` 端点和依赖项的线程池相互独立。只读取 `request.state` 或 `request.user` 的函数最好写成 `async def`。如果函数返回可等待对象（awaitable），idemptx 会等待它一次。每个带有键的请求都会运行它，重放也包括在内，所以请让它保持快速并且没有副作用。
+- **除非会阻塞，否则使用 `async def`**。`async def` 函数在事件循环上运行。普通的 `def` 函数在工作线程中运行，每个事件循环同时最多 40 个，与运行普通 `def` 端点和依赖项的线程池相互独立。它无法被中断：即使请求已被取消，它仍会占用其线程直到返回；被 anyio 取消作用域取消的请求，也要到那时才会结束。只读取 `request.state` 或 `request.user` 的函数最好写成 `async def`。如果函数返回可等待对象（awaitable），idemptx 会等待它一次。每个带有键的请求都会运行它，重放也包括在内，所以请让它保持快速并且没有副作用。
 - **隐私**。idemptx 只把范围哈希进键中：它既不会把范围写入日志，也不会存储它。函数失败时（抛出 `HTTPException` 以外的异常，或者没有返回有效的范围；`HTTPException` 会原样到达客户端，也不会记录到日志），idemptx 会在日志中记录一个错误，包含函数的名称、路由自身的路径模板、出了什么问题，以及异常或返回值的类型，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含范围、异常的消息或它的 traceback。路径模板是路由在它自己的应用中的模板：对于用 `app.mount('/tenants/{tenant}', ...)` 挂载的应用，挂载匹配到的那段路径（例如租户的名称）不会记录到日志。
 
 **配合 `key_scope` 使用 `signature_headers`**：在同一个范围内，签名检查仍然适用，所以除非你有理由更改，请保留默认值 `('authorization', 'cookie')`。使用默认值时，用更新后的访问令牌发送的重试会得到 `422`，和没有 `key_scope` 时一样。如果范围是已认证的用户，你可以去掉 `authorization`，即 `signature_headers=('cookie',)`，让这样的重试改为拿到已存储的响应，但前提是响应可以交给该用户的每一个令牌和会话：重试收到的响应与存储时完全相同，包括响应体和 `Set-Cookie` 响应头，因此权限较少的会话，或者另一台设备上的会话，会收到第一个会话拿到的内容。只有在相同的条件下才去掉 `cookie`，并保留你的响应所依赖的其他任何请求头。

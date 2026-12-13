@@ -87,9 +87,10 @@ _CLEANUP_TIMEOUT = 5.0
 _BACKEND_THREAD_LIMIT = 40
 _backend_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_backend_limiter')
 # Worker threads available per event loop to plain-function key_scope calls, apart from both: neither busy endpoints
-# nor a slow backend can hold up resolving a scope, and a slow scope cannot hold up lock heartbeats.
+# nor a slow backend can hold up resolving a scope, and a slow scope cannot hold up lock heartbeats. Handed out like
+# those of the backend, by a limiter of its own: a call keeps its thread until it returns (see _run_key_scope_in_thread).
 _KEY_SCOPE_THREAD_LIMIT = 40
-_key_scope_thread_limiter: RunVar[anyio.CapacityLimiter] = RunVar('idemptx_key_scope_thread_limiter')
+_key_scope_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_key_scope_thread_limiter')
 # Tasks that nothing waits for any more, referenced here until they finish (see _keep_until_done): the event loop
 # itself only keeps weak references to tasks.
 _abandoned_tasks: set[asyncio.Future[Any]] = set()
@@ -154,7 +155,8 @@ def _backend_limiter() -> '_BackendLimiter':
 class _BackendLimiter:
     """
     The worker threads that sync backend calls may use on one event loop, as tokens handed out first come, first served
-    (see _BackendCall). A token that is given back goes straight to the call that has waited longest, so a call that
+    (see _BackendCall). Plain-function key_scope calls have another instance, with threads of their own (see
+    _key_scope_limiter). A token that is given back goes straight to the call that has waited longest, so a call that
     comes later cannot take it first, and a call that is cancelled just as it is handed one passes it on to the next.
     anyio 3's CapacityLimiter does neither: there, a call could take the token just handed to another, so that one
     call more than the limit ran, or a token was lost along with the cancelled call it was handed to, and the calls
@@ -203,11 +205,11 @@ class _BackendLimiter:
         return anyio.CapacityLimiterStatistics(self.borrowed_tokens, self.total_tokens, (), waiting)
 
 
-def _key_scope_limiter() -> anyio.CapacityLimiter:
+def _key_scope_limiter() -> _BackendLimiter:
     try:
         return _key_scope_thread_limiter.get()
     except LookupError:
-        limiter = anyio.CapacityLimiter(_KEY_SCOPE_THREAD_LIMIT)
+        limiter = _BackendLimiter(_KEY_SCOPE_THREAD_LIMIT)
         _key_scope_thread_limiter.set(limiter)
         return limiter
 
@@ -264,7 +266,8 @@ class _BackendCall:
     _run_in_backend_thread): entering takes a token of the backend limiter (see _BackendLimiter), and leaving gives it
     back, or, if the call is still running in its thread, has the thread give it back once the call has returned. A
     call that is dropped before its thread starts it never starts: run_sync stopped waiting for it, or the work that
-    made it was stopped (see _Detached.stop).
+    made it was stopped (see _Detached.stop). A plain-function key_scope call is made the same way, with the key_scope
+    limiter (see _run_key_scope_in_thread).
     """
 
     def __init__(self, func: Callable[[], Any], limiter: _BackendLimiter) -> None:
@@ -307,6 +310,32 @@ class _BackendCall:
             if release:
                 with contextlib.suppress(RuntimeError):  # the event loop is closed: there is no limiter left to free
                     self.loop.call_soon_threadsafe(self.limiter.release)
+
+
+async def _run_key_scope_in_thread(func: Callable[[], object]) -> object:
+    """
+    Runs `func`, a call of a plain-function key_scope, in a worker thread, holding a token of the key_scope limiter
+    (see _key_scope_limiter) until it returns, as _run_in_backend_thread does for backend calls, and returns its result
+    or raises its exception.
+
+    A native Task.cancel() stops the wait at once, although the thread still runs `func`, which keeps its token. A
+    cancel scope's cancellation does not interrupt the call (run_sync waits for it shielded): it is taken once the call
+    has returned, and raised whatever the call returned or raised, so that the request stops before it computes its
+    signature, reads the cache or takes the lock. It is raised without the call's exception, which may hold user data.
+    """
+    call = _BackendCall(func, _key_scope_limiter())
+    error: Exception | None = None
+    try:
+        # run_sync only enters its limiter, with `async with`, around the call.
+        result = await anyio.to_thread.run_sync(call.run, limiter=cast(anyio.CapacityLimiter, call))
+    except Exception as exc:
+        error = exc
+    cancellation = await _take_pending_cancellation()
+    if cancellation is not None:
+        raise cancellation
+    if error is not None:
+        raise error
+    return result
 
 
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
@@ -585,9 +614,11 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
     Calls key_scope(request) once and returns the scope, as a plain str, if it is valid.
 
     A coroutine function runs on the event loop. A plain function runs in a worker thread, under a limiter of its own
-    (see _KEY_SCOPE_THREAD_LIMIT). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
+    (see _run_key_scope_in_thread). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
     awaited once. Cancellation propagates as usual, and so does an HTTPException: the application raised it to answer
-    the request with it.
+    the request with it. A cancellation that comes while a plain function runs goes through once it has returned,
+    instead of what it returned or raised. Either way, nothing has been read or locked yet: there is nothing to store or
+    give back.
 
     If key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
     logged and RuntimeError is raised with a fixed message, outside the except clause and without the original
@@ -599,7 +630,7 @@ async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, req
         if is_async:
             result: object = key_scope(request)
         else:
-            result = await anyio.to_thread.run_sync(partial(key_scope, request), limiter=_key_scope_limiter())
+            result = await _run_key_scope_in_thread(partial(key_scope, request))
         if inspect.isawaitable(result):
             result = await result
     except StarletteHTTPException:
