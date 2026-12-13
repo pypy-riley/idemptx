@@ -15,6 +15,7 @@ import json
 import logging
 import operator
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -1889,6 +1890,42 @@ class BorrowsADict:
         return user_scope(request)
 
 
+def request_parameter() -> inspect.Parameter:
+    return inspect.Parameter('request', inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+
+def option_parameter() -> inspect.Parameter:
+    return inspect.Parameter('option', inspect.Parameter.POSITIONAL_OR_KEYWORD)
+
+
+def scope_claiming(claim: object) -> Callable[[Request], str]:
+    """A function that takes the Request alone, and whose __signature__ is set to claim, whatever it is."""
+
+    def scope(request: Request) -> str:
+        return user_scope(request)
+
+    scope.__signature__ = claim  # type: ignore[attr-defined]
+    return scope
+
+
+def scope_returning_a_signature() -> inspect.Signature:
+    READS['__signature__'] += 1
+    return inspect.signature(user_scope)
+
+
+class SignatureOfItsOwn(inspect.Signature):
+    """A subclass of Signature that leaves its parameters to inspect.Signature: read through its slots, as one."""
+
+
+class SignatureClaimingOthers(inspect.Signature):
+    """A subclass of Signature whose parameters, a property, are not what its slots hold."""
+
+    @property
+    def parameters(self) -> Any:
+        READS['parameters'] += 1
+        return types.MappingProxyType({})
+
+
 class WithoutSignature:
     """A callable object whose __signature__ cannot be read: idemptx reads that of its __call__, which runs."""
 
@@ -2242,6 +2279,10 @@ def test_signatures_with_another_named_parameter_or_without_a_positional_one_are
         pytest.param(staticmethod(user_scope), id='staticmethod-object'),
         pytest.param(TakesTheRequest(), id='callable-object'),
         pytest.param(WithoutSignature(), id='callable-object-with-unreadable-signature'),
+        pytest.param(scope_claiming(None), id='function-claiming-no-signature'),
+        pytest.param(
+            scope_claiming(SignatureOfItsOwn([request_parameter()])), id='function-claiming-a-signature-subclass'
+        ),
         pytest.param(WrappedCannotBeRead(), id='callable-object-whose-wrapped-cannot-be-read'),
         pytest.param(SlotsLeftEmpty(), id='callable-object-with-slots-left-empty'),
         pytest.param(BorrowsASlot(), id='callable-object-borrowing-a-slot'),
@@ -2663,6 +2704,23 @@ class CallObserved:
             claiming_a_name_of_another_type, key_scope_check._ONE_PARAMETER, id='claiming-a-name-of-another-type'
         ),
         pytest.param(claiming_replaced_parameters, key_scope_check._ONE_PARAMETER, id='claiming-replaced-parameters'),
+        pytest.param(lambda: scope_claiming(len), key_scope_check._CALLABLE_CLAIM, id='claiming-a-builtin'),
+        pytest.param(lambda: scope_claiming(str.upper), key_scope_check._CALLABLE_CLAIM, id='claiming-a-method-of-str'),
+        pytest.param(
+            lambda: scope_claiming(scope_returning_a_signature),
+            key_scope_check._CALLABLE_CLAIM,
+            id='claiming-a-function-that-returns-a-signature',
+        ),
+        pytest.param(
+            lambda: scope_claiming(SignatureOfItsOwn([request_parameter(), option_parameter()])),
+            key_scope_check._ONE_PARAMETER,
+            id='claiming-a-signature-subclass-with-another-parameter',
+        ),
+        pytest.param(
+            lambda: scope_claiming(SignatureClaimingOthers([request_parameter()])),
+            key_scope_check._ONE_PARAMETER,
+            id='claiming-a-signature-subclass-that-defines-its-parameters',
+        ),
         pytest.param(
             claiming_a_parameter_that_is_not_one,
             key_scope_check._ONE_PARAMETER,
@@ -2723,6 +2781,48 @@ def test_keys_of_another_type_in_a_namespace_are_never_hashed_or_compared():
 
     assert idempotent(InMemoryBackend(), key_scope=with_odd_keys) is not None
     assert READS == Counter()
+
+
+# Run in a process of its own: an audit hook cannot be removed once added.
+READ_CLAIMS_WITHOUT_GC = """
+import inspect, json, sys
+from idemptx import idempotent
+from idemptx._key_scope_check import _ONE_PARAMETER
+from idemptx.backend import InMemoryBackend
+
+def scope(request):
+    return 'user'
+
+def taking_anything(*args):
+    return 'user'
+
+taking_anything.__signature__ = inspect.signature(scope)
+outcome = {'claim-without-the-hook': idempotent(InMemoryBackend(), key_scope=taking_anything) is not None}
+
+def deny(event, args):
+    if event == 'gc.get_referents':
+        raise RuntimeError('gc.get_referents is denied')
+
+sys.addaudithook(deny)
+outcome['no-claim'] = idempotent(InMemoryBackend(), key_scope=scope) is not None
+try:
+    idempotent(InMemoryBackend(), key_scope=taking_anything)
+except TypeError as refused:
+    outcome['claim'] = [str(refused) == _ONE_PARAMETER, refused.__cause__ is None, refused.__context__ is None]
+print(json.dumps(outcome))
+"""
+
+
+def test_claimed_signature_is_refused_when_its_parameters_cannot_be_read():
+    """
+    idemptx reads the parameters that a claimed Signature holds through gc.get_referents (see _proxied_dict), which an
+    audit hook can deny: the claim is then refused with the fixed TypeError, and key_scope without a claim, which does
+    not need it, is accepted.
+    """
+    done = subprocess.run([sys.executable, '-c', READ_CLAIMS_WITHOUT_GC], capture_output=True, text=True, timeout=60)
+
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {'claim-without-the-hook': True, 'no-claim': True, 'claim': [True, True, True]}
 
 
 PLACEHOLDER = getattr(functools, 'Placeholder', None)

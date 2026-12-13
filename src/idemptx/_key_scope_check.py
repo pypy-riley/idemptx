@@ -34,8 +34,11 @@ followed for at most _MAX_STEPS steps, with at most _MAX_ARGUMENTS arguments bou
 function is read from the code flags of the Python function it ends in, and from nothing else.
 
 On top of that, each function that functools.wraps names (`__wrapped__`) is followed the same way, and each Signature
-set as `__signature__` on the way is checked, from the names and kinds of its parameters alone: a claim can refuse what
-the code takes, never accept it, nor end a call.
+set as `__signature__` on the way is checked, from the names and kinds of its parameters alone, read through the
+slots of inspect.Signature: a claim can refuse what the code takes, never accept it, nor end a call. A subclass of
+inspect.Signature that defines its parameters, or how its attributes are looked up, may claim other parameters than its
+slots hold, and is refused, and so is a `__signature__` that is something to call, a builtin say, which inspect would
+call for the signature it stands for. Anything else set there, a str say, is no claim.
 
 Each end and each claim must be callable with one positional argument, with no other named parameter but those bound on
 the way (*args and **kwargs are fine); what is bound is checked with stand-ins for its values, whose repr is never
@@ -105,6 +108,8 @@ _NAMED = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEY
 _MISSING = object()
 # functools.Placeholder (Python 3.14+): a position that a partial leaves for the next positional argument.
 _PLACEHOLDER = getattr(functools, 'Placeholder', _MISSING)
+# What a subclass of inspect.Signature may define to claim other parameters than the slots of inspect.Signature hold.
+_SIGNATURE_OVERRIDES = ('parameters', '_parameters', '__getattribute__')
 
 
 class _Bound:
@@ -153,6 +158,11 @@ _PARTIAL_AS_CALL = (
     'key_scope cannot be checked: a class on the way sets a functools.partial as its __call__, which Python 3.14 and '
     'later call with the instance first, and earlier versions without it. Write staticmethod(partial(...)) to call it '
     'without the instance, or define __call__ as a method.'
+)
+_CALLABLE_CLAIM = (
+    'key_scope cannot be checked: a __signature__ on the way is not an inspect.Signature but something to call, such '
+    'as a builtin, which inspect would call for the signature it stands for, and idemptx runs no code of the '
+    'application. Set an inspect.Signature as __signature__, or none.'
 )
 _CANNOT_FOLLOW = (
     'key_scope cannot be checked: calling it runs a builtin or another callable written in C (operator.attrgetter, '
@@ -388,9 +398,10 @@ class _CodeBehind:
         """Checks the Signature that call.target's `__signature__` claims, and notes what functools.wraps names."""
         target, args, kwargs = call
         claim = _static_attribute(target, '__signature__')
-        claim_cls = type(claim)
-        if claim_cls is inspect.Signature:
+        if issubclass(type(claim), inspect.Signature):
             self.signatures.append(_fit(_claimed_shape(claim), args, kwargs))
+        elif callable(claim):  # what it stands for is known only by calling it
+            raise _Refused(_CALLABLE_CLAIM)
         wrapped = _static_attribute(target, '__wrapped__')
         if wrapped is not _MISSING and callable(wrapped):
             # What a wrapper calls is not visible: functools.wraps says what it stands for, called as it is.
@@ -491,8 +502,15 @@ def _claimed_shape(claim: object) -> inspect.Signature | None:
     """
     The shape of a Signature that `__signature__` claims: the names and kinds of its parameters, and whether they have a
     default, read through the slots of inspect's own classes, as a new Signature without annotations or the values of
-    defaults. None if it is not made of inspect's Parameters with plain str names, or has more than _MAX_ARGUMENTS.
+    defaults. None if it is not made of inspect's Parameters with plain str names, or has more than _MAX_ARGUMENTS, or
+    if it is of a subclass of inspect.Signature that defines its parameters, or how its attributes are looked up: what
+    it claims may then not be what its slots hold.
     """
+    for base in _mro(type(claim)):
+        if base is inspect.Signature:
+            break
+        if any(_entry(_class_dict(base), name) is not _MISSING for name in _SIGNATURE_OVERRIDES):
+            return None
     try:
         parameters = _proxied_dict(_SIGNATURE_PARAMETERS.__get__(claim))
         if parameters is None or len(parameters) > _MAX_ARGUMENTS:

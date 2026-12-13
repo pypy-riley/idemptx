@@ -1478,12 +1478,14 @@ def idempotent(
             objects and ``staticmethod``, and must end in a Python function, whose parameters are read from its code,
             or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
             ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request
-            alone too. Also if what it cannot follow is on the way: a builtin or another callable written in C, such
-            as ``len``, an ``lru_cache`` wrapper, ``operator.call`` or ``Context.run``; a ``__call__`` that a
-            ``property`` or another descriptor computes; a subclass of ``partial`` that overrides ``__call__``; a
-            ``partial`` set as a class's ``__call__`` (``staticmethod(partial(...))`` is followed); or a call that
-            leads back to itself, goes through more than 64 steps or binds more than 256 arguments. Or if a
-            ``partial`` or a method binds such a marker, by position or by keyword.
+            alone too, as read through the slots of ``inspect.Signature``. Also if what it cannot follow is on the way:
+            a ``__signature__`` that is something to call, such as a builtin, or a Signature of a subclass that
+            defines its parameters; a builtin or another callable written in C, such as ``len``, an ``lru_cache``
+            wrapper, ``operator.call`` or ``Context.run``; a ``__call__`` that a ``property`` or another descriptor
+            computes; a subclass of ``partial`` that overrides ``__call__``; a ``partial`` set as a class's
+            ``__call__`` (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, goes
+            through more than 64 steps or binds more than 256 arguments. Or if a ``partial`` or a method binds such a
+            marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
 
