@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:5e4debba6082d9b5e2dd802f4b2a965d42be51085bf15c03d2839937fff5612a -->
+<!-- source: README.md sha256:e89c0df1a302a43d7efbdd9ade7a75f3b3a8d599c927e2cfd2c798eb78e07814 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -24,6 +24,7 @@
 - 🔒 Redis 기반 락으로 중복 실행 방지
 - ⚡️ 동기 및 비동기 백엔드 지원, 자동 감지
 - 🧠 요청 시그니처 검증(메서드 + 경로 + 정렬된 쿼리 + 본문, 기본적으로 `Authorization` 및 `Cookie` 헤더 포함)
+- 👥 서로 다른 사용자나 테넌트의 키를 분리하는 선택적 `key_scope`
 - ⏳ 설정 가능한 `wait_timeout` 동작
 - 🔁 캐시에서 응답을 정확히 재생(본문 바이트, 상태 코드, 헤더). dict, list, Pydantic 모델, `response_model` 라우트, 스트리밍이 아닌 모든 `Response`에 적용
 - 🚫 기본적으로 5xx 응답은 캐시하지 않으므로, 일시적인 오류 후 재시도가 성공할 수 있음
@@ -80,10 +81,12 @@ async def create_order(request: Request):
 | 상황 | 예외 | 상태 | 추가 헤더 |
 |---|---|---|---|
 | `Idempotency-Key` 헤더 누락(그리고 `required=True`) | `MissingKeyException` | `400` | |
-| 다른 요청에 키를 재사용 | `ConflictRequestException` | `422` | |
+| 시그니처가 다른 요청에 키를 재사용(그리고 `validate_signature=True`) | `ConflictRequestException` | `422` | |
 | 다른 요청이 아직 키를 처리 중 | `RequestInProgressException` | `409` | `Retry-After: 1` |
 
 본문은 FastAPI의 일반적인 오류 형식을 따릅니다(예: `{"detail": "Missing Idempotency-Key"}`). 모든 예외는 `status_code`, `detail`, `headers`도 제공하므로, 이를 이용해 응답을 직접 구성할 수 있습니다.
+
+`key_scope`가 발생시킨 `HTTPException`은 그대로 클라이언트에 전달됩니다. 그 밖의 예외를 발생시키거나, 유효한 스코프(공백이 아니고 UTF-8로 인코딩할 수 있는 문자열)가 아닌 값을 반환하면, 요청은 `RuntimeError`로 실패하며, 핸들러 설치 여부와 관계없이 `500`이 됩니다. [`key_scope`로 사용자 또는 테넌트별로 키 분리하기](#key_scope로-사용자-또는-테넌트별로-키-분리하기)를 참고하십시오.
 
 요청은 그 키에 저장된 응답과 비교됩니다. 따라서 그 키를 가진 첫 번째 요청이 아직 실행 중일 때 보낸 다른 요청은 `422`가 아니라 `409`를 받습니다(`wait_timeout`을 설정한 경우에는 대기합니다). `422`를 받는 것은 첫 번째 응답이 저장된 뒤입니다. 그 응답이 캐시되지 않는 경우(`cache_status_codes` 참고), 그 요청은 대신 새 요청으로 실행됩니다.
 
@@ -106,19 +109,21 @@ async def create_order(request: Request):
     cache_status_codes=range(200, 500),
     lock_ttl=30,
     on_cache_error='hold_lock',
+    key_scope=user_scope,
 )
 ```
 
-이 예제는 모든 옵션을 `idempotent()`의 매개변수 순서대로 나열합니다.
+이 예제는 모든 옵션을 `idempotent()`의 매개변수 순서대로 나열합니다. 마지막 옵션인 `key_scope`는 이름으로만 전달할 수 있습니다. `user_scope`는 [`key_scope`로 사용자 또는 테넌트별로 키 분리하기](#key_scope로-사용자-또는-테넌트별로-키-분리하기)에 있는 것과 같은 함수를 나타냅니다.
 
 - `key_ttl`(기본값 `3600`, 즉 1시간): 완료된 응답이 재생을 위해 캐시에 남아 있는 시간(초)입니다. 0보다 커야 합니다. [`key_ttl` 선택하기](#key_ttl-선택하기)를 참고하십시오.
 - `wait_timeout`(기본값 `0`): 다른 요청이 같은 키의 락을 보유하고 있을 때, 최대 이 시간(초)만큼 기다립니다(0.1초마다 확인). 그 요청의 캐시된 응답이 나타나는 즉시 재생하며, 그 요청이 응답을 캐시하지 않고 키를 해제하면(실패했거나 그 응답이 캐시되지 않는 경우) 이 요청이 키를 넘겨받아 엔드포인트를 실행합니다. `0`은 즉시 `RequestInProgressException`(409)으로 응답하며, 다른 요청이 여전히 락을 보유한 상태에서 대기가 끝난 경우에도 마찬가지입니다.
-- `validate_signature`(기본값 `True`): 요청의 해시를 그 키에 저장된 해시와 비교하고, 서로 다르면 `ConflictRequestException`(422)을 발생시킵니다. 해시는 메서드, 경로, 이름순으로 정렬된 쿼리 매개변수, 원시 본문 바이트, `signature_headers`에 나열된 헤더를 포함합니다. `False`이면 해시를 계산하지 않으며, 키를 재사용하는 모든 요청은 누가 보냈든 캐시된 응답을 받습니다.
-- `signature_headers`(기본값 `('authorization', 'cookie')`): 시그니처에 포함되는 요청 헤더입니다(대소문자 구분 없음). 기본값에서는 키를 재사용한 다른 사용자가 첫 번째 사용자의 응답 대신 422를 받습니다. 이 목록을 줄이기 전에 아래 ‘제한 사항’의 ‘사용자 간 격리’를 읽고, 클라이언트가 인증에 사용하는 다른 헤더가 있다면 추가하십시오. 단일 문자열이 아니라 이름의 시퀀스여야 합니다.
+- `validate_signature`(기본값 `True`): 요청의 해시를 그 키에 저장된 해시와 비교하고, 서로 다르면 `ConflictRequestException`(422)을 발생시킵니다. 해시는 메서드, 경로, 이름순으로 정렬된 쿼리 매개변수, 원시 본문 바이트, `signature_headers`에 나열된 헤더를 포함합니다. `False`이면 해시를 계산하지 않으며, 키를 재사용하는 모든 요청은 누가 보냈든 캐시된 응답을 받습니다(`key_scope`를 사용하면 스코프가 같은 모든 요청).
+- `signature_headers`(기본값 `('authorization', 'cookie')`): 시그니처에 포함되는 요청 헤더입니다(대소문자 구분 없음). 기본값에서는 다른 자격 증명(다른 사용자의 토큰이나 세션 쿠키)으로 키를 재사용한 요청이 첫 번째 응답 대신 422를 받습니다. 단, `key_scope`가 두 요청에 서로 다른 스코프를 주면 두 번째 요청은 새 요청으로 실행됩니다. 같은 자격 증명을 보내는 사용자들, 예를 들어 팀이 공유하는 API 키를 쓰는 사용자들은 시그니처도 같습니다. 이 목록을 줄이기 전에 아래 ‘제한 사항’의 ‘사용자 간 격리’를 읽고, 클라이언트가 인증에 사용하는 다른 헤더가 있다면 추가하십시오. 단일 문자열이 아니라 이름의 시퀀스여야 합니다.
 - `cache_status_codes`(기본값 `range(100, 500)`, 즉 5xx를 제외한 전부): 응답이 캐시되고 재생되는 상태 코드입니다. 다른 상태의 응답도 반환되지만 캐시되지 않으므로, 같은 키로 재시도하면 엔드포인트가 다시 실행됩니다. 예를 들어 `range(200, 300)`은 성공 응답만 캐시하고, `range(100, 600)`은 모든 응답을 캐시합니다.
 - `lock_ttl`(기본값 `30`): 엔드포인트가 실행되는 동안 요청이 키에 대해 보유하는 락의 수명(초, 0보다 큼)입니다. 락은 요청이 작업하는 동안 `lock_ttl / 3`초마다 갱신되므로, 엔드포인트는 `lock_ttl`보다 오래 실행될 수 있습니다. `lock_ttl`은 비정상 종료되거나 멈춘 프로세스가 키를 막아 두는 시간의 상한일 뿐입니다. 그 시간이 지나면 같은 키로 재시도할 때 엔드포인트가 다시 실행됩니다.
 - `on_cache_error`(기본값 `'hold_lock'`): 엔드포인트가 캐시할 응답을 반환했지만 그 저장이 확인되지 않았을 때(백엔드가 예외를 발생시켰거나 그 사이에 요청이 취소된 경우, 아래 ‘스토리지 장애’ 참고) 락을 어떻게 처리할지 정합니다. `'hold_lock'`은 `lock_ttl`이 만료될 때까지 락을 유지하려고 시도하므로, 그 기간의 재시도는 엔드포인트를 다시 실행하는 대신 `RequestInProgressException`(409)을 받습니다. `'release_lock'`은 즉시 락을 해제하려고 시도합니다(fail-open: 응답이 실제로 저장된 경우가 아니면 재시도가 엔드포인트를 다시 실행합니다). 둘 다 이 요청이 아직 보유하고 있는 락에만 작용합니다.
 - `required`(기본값 `True`): `False`이면 `Idempotency-Key` 헤더가 없는 요청은 `MissingKeyException`(400)을 발생시키는 대신, 락도 캐시도 없이 평소대로 엔드포인트를 실행합니다.
+- `key_scope`(기본값 `None`, 키워드 전용): 요청을 받아 그 스코프를 반환하는 함수입니다. 스코프는 공백이 아니고 UTF-8로 인코딩할 수 있는 문자열로, 예를 들어 인증된 사용자나 테넌트의 ID입니다. 스코프가 다른 요청은 락이나 캐시된 응답을 절대 공유하지 않습니다. `Idempotency-Key`가 있는 요청마다 한 번 호출됩니다. `None`이면 키는 이 옵션을 쓰지 않을 때와 같습니다. [`key_scope`로 사용자 또는 테넌트별로 키 분리하기](#key_scope로-사용자-또는-테넌트별로-키-분리하기)를 참고하십시오.
 
 ### `key_ttl` 선택하기
 
@@ -156,9 +161,117 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 > ⚠️ 0.3.0의 동작 변경: 0.2.x는 기본적으로 응답을 300초 동안 보관했으며, 첫 번째 릴리스 후보인 0.3.0rc1도 마찬가지였습니다. 새 기본값에서는 업그레이드 후 1시간 안에 Redis가 보관하는 캐시된 응답이 최대 12배가 됩니다. 그만큼의 공간이 있는지 확인하거나, `key_ttl=300`을 전달해 이전 기본값을 유지하십시오.
 
+### `key_scope`로 사용자 또는 테넌트별로 키 분리하기
+
+`key_scope`가 없으면 요청은 메서드, 경로, `Idempotency-Key` 아래에 저장되므로, 같은 키를 보낸 두 사용자의 요청은 하나의 락과 하나의 캐시된 응답을 공유합니다. 두 번째 사용자가 첫 번째 사용자의 응답을 받지 못하도록 막는 것은 시그니처 검사뿐입니다(‘제한 사항’의 ‘사용자 간 격리’ 참고). `key_scope`를 사용하면 각 요청은 그 스코프(scope) 아래에도 저장됩니다. 스코프는 인증된 사용자나 테넌트의 ID처럼, 여러분의 함수가 요청에 대해 반환하는 문자열입니다. 스코프가 다른 요청은 시그니처와 관계없이 락이나 캐시된 응답을 절대 공유하지 않습니다. 각 사용자나 테넌트는 자신의 키마다 엔드포인트를 한 번 실행하고, 자신의 응답을 받습니다.
+
+이 함수는 `Request`만 받고 다른 것은 받지 않습니다. idemptx는 `Idempotency-Key`가 있는 요청마다, 미들웨어와 엔드포인트의 의존성이 실행된 후, 캐시를 읽거나 락을 획득하기 전에 이 함수를 한 번 호출합니다. FastAPI는 이 함수의 매개변수를 해석하지 않으므로, 함수는 자신의 의존성을 선언할 수 없습니다. 함수는 인증이 이미 검증한 신원(identity)을 `request.state`나 `request.user`에서 읽습니다. FastAPI는 의존성이 반환한 값을 엔드포인트에만 전달하므로, 의존성은 신원을 `request.state`에도 넣어야 합니다. 인증 의존성을 그대로 두려면, 그 일을 하는 의존성으로 감싸십시오.
+
+```python
+from dataclasses import dataclass
+
+from fastapi import Depends, Request
+from idemptx import idempotent
+
+
+@dataclass(frozen=True)
+class User:
+    id: str  # stable, unique and never reused, e.g. the user's primary key
+
+
+def get_current_user(request: Request) -> User:
+    ...  # your authentication: verify the token or session, or raise HTTPException(status_code=401)
+
+
+def payment_user(request: Request, user: User = Depends(get_current_user)) -> User:
+    # Share the user that get_current_user verified with user_scope.
+    request.state.payment_user = user
+    return user
+
+
+async def user_scope(request: Request) -> str:
+    user = getattr(request.state, 'payment_user', None)
+    if not isinstance(user, User):
+        raise LookupError('payment_user did not run for this request')
+    if not isinstance(user.id, str) or not user.id.strip():
+        raise ValueError('the user has no valid ID')
+    return f'user-v1:{user.id}'
+
+
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60, key_scope=user_scope)
+async def create_payment(request: Request, user: User = Depends(payment_user)):
+    return {'status': 'paid', 'user': user.id}
+```
+
+`get_current_user`가 직접 `request.state`를 설정할 수도 있지만, 그러면 `app.dependency_overrides[get_current_user]`로 그것을 대체하는 테스트에서는 그 단계가 빠지고, 테스트의 키가 있는 요청은 `500`을 받게 됩니다. `payment_user`처럼 감싸는 의존성은 그런 오버라이드에서도 계속 작동합니다. 엔드포인트가 `Security(get_current_user, scopes=[...])`로 사용자를 요구한다면(이는 OAuth2 스코프로, `key_scope`와는 관계가 없습니다), 감싸는 의존성도 같은 스코프로 `Security`를 사용하게 하고, 그 스코프 없이 `get_current_user`에 대한 의존성을 따로 추가하지 마십시오. 그러면 FastAPI가 요청마다 인증을 두 번 하게 됩니다.
+
+이 함수는 `Request` 하나만 매개변수로 받아야 합니다(`*args`와 `**kwargs`는 받아도 됩니다). 그렇지 않으면 `@idempotent`는 적용될 때 `TypeError`를 발생시킵니다. 다른 매개변수는 `functools.partial`로 바인딩되지 않는 한, 기본값이나 주석이 무엇이든 거부됩니다. FastAPI는 그 매개변수를 해석하지 않으므로, 거기에 있는 `Depends(...)`, `Header()`, Pydantic의 `Field()`는 모든 요청에서 같은 값으로 남고, 스코프도 같아집니다. `functools.wraps`로 감싼 함수, 바인딩된 메서드(bound method)와 그 `__call__`, 객체의 `__call__`도 마찬가지입니다. idemptx는 호출을 따라가 실제로 실행되는 함수를 찾고 그 코드에서 매개변수를 읽으며, 주석은 읽지도 평가하지도 않고, `property`나 `__repr__` 같은 여러분이 작성한 다른 코드도 실행하지 않습니다. 따라갈 수 없는 것은 거부됩니다. C로 작성된 함수나 그 밖의 호출 가능 객체(`len`, `lru_cache`의 래퍼, 그리고 idemptx가 확인할 수 없는 코드에 `Request`를 넘겨 버리는 `operator.call`과 `Context.run` 등. 단, `Request`만 받는 `operator.attrgetter`, `itemgetter`, `methodcaller`는 제외합니다), `property`가 계산하는 `__call__`, `__call__`을 재정의한 `partial`의 하위 클래스, 클래스의 `__call__`로 설정한 `partial`(대신 `staticmethod(partial(...))`로 작성하십시오), 그리고 자기 자신으로 되돌아오는 호출, 64단계가 넘는 호출(도중의 partial, 메서드, 객체, 래퍼와 마지막에 도달하는 함수를 각각 한 단계로 셉니다), 256개가 넘는 인수를 바인딩하는 호출이 그렇습니다. 이런 것을 통해 함수를 호출하려면 직접 작성한 함수 안에서 호출하십시오. 접두사 같은 다른 값을 함수에 주려면 기본값이 있는 매개변수로 만들지 마십시오. `def user_scope(request, prefix='user-v1')` 같은 함수는 거부됩니다. 대신 클로저(closure) 안에서 함수를 정의하거나(예를 들어 `def make_scope(prefix)` 안에서 정의해 반환합니다), `functools.partial`로 값을 바인딩하십시오. 다른 매개변수를 바인딩한 뒤에는 `Request`를 위한 위치 하나만 남아야 합니다. 키워드로 바인딩하는 예는 `def scope(request, prefix)`에 대한 `partial(scope, prefix='user-v1')`이고, 위치로 바인딩하는 예는 `def scope(prefix, request)`에 대한 `partial(scope, 'user-v1')`입니다(`Request`보다 앞에 있는 매개변수는 위치로만 바인딩할 수 있습니다). Python 3.14 이상에서는 `Request`의 자리를 차지하는 `functools.Placeholder` 뒤를 위치로 바인딩할 수도 있습니다. 예를 들어 `def scope(request, prefix)`에 대한 `partial(scope, Placeholder, 'user-v1')`입니다. `partial`은 `Request`를 제외한 모든 매개변수를 바인딩해야 하며, 어느 것에도 `Depends(...)`, `Header()` 같은 FastAPI가 해석하는 값을 바인딩해서는 안 됩니다.
+
+Starlette의 `AuthenticationMiddleware`를 사용하면 함수는 `request.user`를 읽을 수 있습니다. 사용자가 인증되었고 ID가 있는지 확인하십시오. 익명 요청의 사용자는 `UnauthenticatedUser`이고 그 `display_name`은 `''`이므로, `f'user-v1:{request.user.display_name}'`는 모든 익명 요청에 같은 스코프 `'user-v1:'`를 줍니다.
+
+```python
+from fastapi import HTTPException
+from starlette.authentication import SimpleUser
+
+
+def require_user(request: Request) -> None:
+    if not request.user.is_authenticated:
+        raise HTTPException(status_code=401)
+
+
+async def user_scope(request: Request) -> str:
+    user = request.user
+    if not user.is_authenticated or not isinstance(user, SimpleUser) or not user.username.strip():
+        raise LookupError('no authenticated user')
+    return f'user-v1:{user.username}'  # the user's ID, as your AuthenticationBackend sets it
+
+
+@app.post('/orders', dependencies=[Depends(require_user)])
+@idempotent(storage_backend=redis_backend, key_scope=user_scope)
+async def create_order(request: Request):
+    return {'status': 'created'}
+```
+
+기본 시그니처 검사(`validate_signature=True`)를 쓰고 `install_exception_handlers(app)`를 호출했을 때, 요청은 다음과 같이 처리됩니다.
+
+| 요청 | 결과 |
+|---|---|
+| `Idempotency-Key` 없음 | `key_scope`는 호출되지 않습니다. `required=True`이면 `400`, `required=False`이면 락도 캐시도 없이 엔드포인트가 실행됩니다. |
+| `key_scope`가 `HTTPException`을 발생시킴 | 그 예외의 응답입니다(예: `WWW-Authenticate` 헤더가 있는 `401`). idemptx의 로그에는 아무것도 기록되지 않습니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
+| `key_scope`가 그 밖의 예외를 발생시키거나, 유효한 스코프를 반환하지 않음 | `500`(`install_exception_handlers` 사용 여부와 관계없이 `RuntimeError`)이 되고, 로그에 오류가 기록됩니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
+| `key_scope` 실행 중에 취소됨 | 취소가 그대로 진행됩니다. idemptx의 로그에는 아무것도 기록되지 않습니다. 요청은 캐시를 읽지 않고, 락을 획득하지 않으며, 엔드포인트도 실행하지 않습니다. |
+| 저장된 응답과 스코프와 키가 같음 | 저장된 응답이 재생되거나(`X-Idempotency-Status: hit`), 요청의 시그니처가 저장된 요청과 다르면 `422`입니다. 첫 번째 요청이 실행되는 동안에는 `409`, 또는 `wait_timeout`에 따른 대기입니다. |
+| 스코프가 다르고 키가 같음 | 새 요청(`new`)입니다. 다른 스코프의 요청을 기다리지 않고, 그 요청과 충돌하지 않으며, 그 요청을 재생하지도 않습니다. |
+
+유효한 스코프란 비어 있지도, 공백 문자로만 이루어지지도 않으며, UTF-8로 인코딩할 수 있는 문자열입니다. 예를 들어 짝이 없는 서로게이트(lone surrogate)가 들어 있는 문자열은 유효하지 않습니다. `install_exception_handlers`를 쓰지 않으면 `400`, `409`, `422`는 모두 `500`이 됩니다([오류 응답](#-오류-응답) 참고). `validate_signature=False`이면 저장된 응답과 스코프와 키가 같은 요청은 시그니처와 관계없이 그 응답을 받습니다.
+
+유의할 점:
+
+- **재생할 때는 엔드포인트가 실행되지 않으므로**, 엔드포인트 본문에 있는 검사도 실행되지 않습니다. 각 요청의 인증과 인가는 재생 때도 실행되는 의존성이나 미들웨어에서 하십시오. 그렇지 않으면 그 후 권한이 줄어든 요청, 예를 들어 더 이상 결제할 수 없는 토큰과 `signature_headers=()`를 가진 요청도 자신의 스코프에 저장된 응답을 계속 받습니다.
+- **인증되고 안정적인 신원을 사용하십시오.** 스코프는 요청이 누구의 응답을 받을 수 있는지를 결정합니다. 스코프는 인증이 검증한 것에서 도출하고, 클라이언트가 마음대로 설정할 수 있는 헤더나 매개변수에서는 절대 도출하지 마십시오(테넌트 헤더는 사용자가 그 테넌트에 속한다는 것을 애플리케이션이 확인한 후라면 사용해도 됩니다). 토큰, 이메일 주소, 표시 이름은 바뀌거나 재사용될 수 있으므로 사용하지 마십시오. 다른 사람에게 절대 할당되지 않는 안정적인 ID를 사용하십시오.
+- **공유하기보다 실패하게 하십시오.** 요청에 신원이 없으면 예외를 발생시키십시오. `None`이나 빈 ID를 문자열에 넣지 말고(`f'user-v1:{None}'`는 유효한 스코프이며, 그런 요청 모두에서 같습니다), `'anonymous'` 같은 공유 값으로 폴백하지도 마십시오.
+- **모든 시도에 같은 스코프를 주십시오.** 재시도는 첫 시도와 같은 스코프를 받아야 하며, 그렇지 않으면 엔드포인트를 다시 실행합니다. 토큰, 세션 ID, 시각처럼 시도 사이에 바뀌는 것에서 스코프를 도출하지 마십시오.
+- **스코프가 무엇을 식별하는지 버전과 함께 나타내십시오.** `user-v1:<id>`나 `tenant-v1:<id>`처럼 신원의 종류와 버전으로 시작하면, 종류가 다른 ID나 교체한 ID 체계의 ID가 같은 스코프가 되는 일이 없습니다. 스코프가 여러 값을 조합한다면, 각 값을 검증한 다음 `json.dumps(['user-v1', tenant_id, user_id])`처럼 모호하지 않게 조합하십시오.
+- **`ContextVar`가 아니라 `request.state`를 사용하십시오.** 일반 `def` 의존성은 워커 스레드에서 실행되며, 그 안에서 설정한 `ContextVar`는 의존성이 반환될 때 사라집니다. 신원은 `request.state`로 전달하십시오.
+- **본문은 건드리지 마십시오.** 함수 안에서 `request.stream()`이나 `request.form()`으로 요청을 읽지 마십시오. idemptx가 요청 시그니처를 위해 본문을 다시 읽을 수 없게 됩니다.
+- **`Request` 매개변수.** `@idempotent`를 사용하는 모든 엔드포인트와 마찬가지로, 엔드포인트에는 `Request`로 주석이 달린 매개변수가 필요합니다. 함수가 받는 것은 그 요청입니다.
+- **마운트된 애플리케이션.** `app.mount(...)`로 마운트된 하위 애플리케이션은 자신이 마운트된 애플리케이션의 의존성(`FastAPI(dependencies=[...])`)을 실행하지 않습니다. `request.state`를 설정하는 의존성은 하위 애플리케이션이나 그 라우트에 선언하십시오. 그렇지 않으면 하위 애플리케이션의 키가 있는 요청은 모두 `500`을 받습니다. 미들웨어는 마운트된 애플리케이션에도 적용됩니다.
+- **블로킹하지 않는다면 `async def`.** `async def` 함수는 이벤트 루프에서 실행되며, 그런 함수의 `partial`이나 바인딩된 메서드, 그리고 `__call__`이 그런 함수인 객체도 마찬가지입니다. idemptx는 이를 호출이 마지막에 도달하는 함수의 코드에서 판단합니다. 일반 `def` 함수는 워커 스레드에서 실행되며, 이벤트 루프당 동시에 최대 40개이고, 일반 `def` 엔드포인트와 의존성을 실행하는 스레드 풀과는 별개입니다. 이 함수는 중단할 수 없습니다. 요청이 취소되더라도 반환될 때까지 스레드를 계속 점유하며, anyio 취소 스코프가 취소한 요청도 그때가 되어서야 끝납니다. `request.state`나 `request.user`만 읽는 함수는 `async def`로 작성하는 것이 가장 좋습니다. 함수가 awaitable을 반환하면 idemptx는 그것을 한 번 await합니다. 함수가 반환한 `Task`나 `Future`는 계속 애플리케이션의 것입니다. 요청이 취소되더라도 idemptx는 그것을 취소하지 않습니다. 함수가 반환한 코루틴이 요청이 취소될 때 아직 시작되지 않았다면 닫힙니다. 이 함수는 재생을 포함해 키가 있는 요청마다 실행되므로, 빠르고 부수 효과가 없게 유지하십시오.
+- **개인 정보.** idemptx는 스코프를 해시해 키에 넣을 뿐이며, 로그에 남기지도 저장하지도 않습니다. 함수가 실패하면(`HTTPException` 이외의 것을 발생시키거나 유효한 스코프를 반환하지 않으면. `HTTPException`은 그대로 클라이언트에 전달되며 로그에 기록되지 않습니다) idemptx는 함수 이름, HTTP 메서드, 라우트 자체의 경로 템플릿, 무엇이 잘못되었는지, 예외 또는 반환된 값의 타입을 담은 오류를 하나 로그에 기록합니다(예: `key_scope user_scope failed for POST /payments: raised (LookupError)`). 스코프, 요청의 실제 경로, 예외 메시지, 그 traceback은 기록하지 않습니다. 경로 템플릿은 라우트가 속한 애플리케이션 안에서의 템플릿입니다. `app.mount('/tenants/{tenant}', ...)`로 마운트한 애플리케이션에서는 마운트에 일치한 경로 부분(테넌트 이름 등)이 로그에 기록되지 않습니다.
+
+**`key_scope`와 함께 쓰는 `signature_headers`.** 스코프 안에서는 시그니처 검사가 여전히 적용되므로, 바꿀 이유가 없다면 기본값 `('authorization', 'cookie')`를 유지하십시오. 기본값에서는 갱신된 액세스 토큰으로 보낸 재시도가 `key_scope`가 없을 때와 마찬가지로 `422`를 받습니다. 스코프가 인증된 사용자라면 `authorization`을 빼서 `signature_headers=('cookie',)`로 하여 그런 재시도가 대신 저장된 응답을 받게 할 수 있지만, 응답을 그 사용자의 모든 토큰과 세션에 보내도 되는 경우에만 그렇게 하십시오. 재시도는 저장된 그대로의 응답을 본문과 `Set-Cookie` 헤더까지 포함해 받으므로, 권한이 더 적은 세션이나 다른 기기의 세션이 첫 번째 세션이 받은 것을 받게 됩니다. `cookie`도 같은 조건에서만 빼고, 응답이 의존하는 다른 헤더는 유지하십시오.
+
+**`key_scope` 켜기, 바꾸기, 끄기.** `key_scope`를 설정하지 않고 idemptx를 업그레이드하면 어떤 키도 바뀌지 않습니다. 업그레이드한 프로세스와 하지 않은 프로세스가 락과 저장된 응답을 공유하므로, 하나씩 업그레이드할 수 있습니다. 엔드포인트에 `key_scope`를 설정하거나, 그 반환값을 바꾸거나, 제거하면 그 엔드포인트 요청의 키가 바뀝니다. 변경 전에 보낸 시도와 변경 후의 그 재시도는 더 이상 락이나 저장된 응답을 공유하지 않으므로, 재시도는 첫 시도가 아직 실행 중이더라도 엔드포인트를 다시 실행합니다. idemptx는 한 요청을 두 키로 찾지 않습니다(이중 읽기 없음). 두 키를 원자적으로 확인할 수 없고, 스코프 없이 저장된 응답에는 그것이 누구의 것이었는지 기록되어 있지 않기 때문입니다. `lock_ttl`이나 `key_ttl`이 지나기를 기다려도 변경이 안전해지지는 않습니다. 요청은 실행되는 동안 락을 계속 보유하고, 클라이언트는 `key_ttl`보다 늦게 재시도할 수 있기 때문입니다. 따라서:
+
+- 엔드포인트를 처리하는 모든 프로세스를 함께 바꾸거나, 한 작업의 모든 시도가 같은 설정의 프로세스에 도달하도록 요청을 라우팅하십시오. 설정이 다른 프로세스는 서로의 락을 보지 못합니다.
+- 엔드포인트의 요청이 처리 중이지 않을 때 변경하거나, 클라이언트가 재시도할 수 있는 동안에는 변경 전에 시작된 작업의 요청을 이전 설정의 프로세스로 계속 보내십시오.
+- [락의 알려진 제한 사항](#락의-알려진-제한-사항)에서 설명한 대로, 두 번 일어나서는 안 되는 일은 그것을 기록하는 시스템에서도 막아, 엔드포인트를 다시 실행한 재시도가 그 부수 효과를 반복할 수 없게 하십시오. 작업의 고유 ID를 같은 데이터베이스 트랜잭션 안에서 기록하거나, 멱등성 키를 지원하는 결제 대행사에 작업의 ID를 전달합니다. `Idempotency-Key`를 그대로 전달해도 되는 것은 결제 대행사가 스코프와 같은 신원으로 키를 구분하는 경우(예를 들어 테넌트마다 결제 대행사 계정이 따로 있는 경우)뿐입니다. 여러 테넌트가 공유하는 계정을 거치면, 같은 키를 보낸 두 테넌트가 한 작업의 결과를 받게 됩니다. 그렇지 않다면 테넌트 사이에서도 작업 사이에서도 다르고 시도마다 같은 ID를 전달하십시오. 예를 들어 `json.dumps([tenant_id, idempotency_key])`나, 클라이언트가 시도할 때마다 보내는 주문 ID입니다.
+- 변경 전에 시작된 작업은 하위 시스템에 전달하던 ID를 계속 씁니다. 결제 대행사에 전달하는 값이 설정에 따라 바뀐다면, `key_scope`를 켤 때도 다시 끌 때도 그런 작업의 재시도에는 이전 ID를 계속 전달하십시오.
+
 ### 락과 동시성
 
-- 요청은 엔드포인트를 실행하기 전에 자신의 키(메서드, 경로, `Idempotency-Key`)에 대한 락을 획득하고, 획득한 뒤 캐시를 한 번 더 확인합니다. 따라서 그 사이에 저장된 응답이 있으면 대신 그 응답을 재생합니다.
+- 요청은 엔드포인트를 실행하기 전에 자신의 키(메서드, 경로, `Idempotency-Key`, 그리고 `key_scope`를 사용하면 그 스코프)에 대한 락을 획득하고, 획득한 뒤 캐시를 한 번 더 확인합니다. 따라서 그 사이에 저장된 응답이 있으면 대신 그 응답을 재생합니다.
 - 락은 그것을 획득한 요청의 소유입니다. 락이 만료된 요청은 키를 넘겨받은 요청의 락을 해제하거나 갱신할 수 없으며, 그 요청이 저장하는 응답을 절대 덮어쓰지 않습니다.
 - 엔드포인트가 시작되기 전에 락이 이미 만료된 것으로 확인되면, 엔드포인트는 실행되지 않습니다. 요청은 저장된 응답을 재생하거나, `wait_timeout`이 지나기 전까지는 키를 다시 획득하며, 그렇지 않으면 `RequestInProgressException`(409)으로 응답합니다. 일반 `def` 엔드포인트는 워커 스레드를 기다렸을 수 있으므로, 워커 스레드를 얻을 때 이를 다시 확인합니다.
 - 엔드포인트가 반환된 뒤 응답이 저장되기 전에 요청이 취소되면, 스토리지 오류와 마찬가지로 `on_cache_error`가 적용됩니다. 실행 중에 취소된 `async def` 엔드포인트는 중단되고 락이 해제되므로, 재시도하면 다시 실행됩니다. 일반 `def` 엔드포인트는 워커 스레드 안에서 중단할 수 없습니다. 요청은 엔드포인트가 반환될 때까지 락을 보유하고, 제한 시간 안에 그 응답을 저장하려고 시도한 뒤(아래 ‘스토리지 장애’ 참고), 그 뒤에야 취소를 진행시킵니다. 재시도는 그 응답이 저장된 경우에만 그것을 재생하며, 저장되었는지 확인할 수 없으면 `on_cache_error`가 적용됩니다.
@@ -178,7 +291,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 ### 로깅
 
-idemptx는 `Lost idempotency lock ...`이나 저장하지 못한 응답처럼 주의가 필요한 일을 `idemptx` 로거와 그 하위 로거(`idemptx.decorator`, ...)의 경고와 오류로 알립니다. 애플리케이션이 로깅을 설정하지 않으면, Python은 이를 최후 수단 핸들러(last-resort handler)로 출력합니다. 메시지만 출력되고 시각, 레벨, 로거 이름은 없습니다. uvicorn의 기본 로깅 설정은 uvicorn 자신의 로거에만 적용됩니다. 애플리케이션이 시작될 때 실행하는 최소한의 설정은 다음과 같습니다.
+idemptx는 `Lost idempotency lock ...`, 저장하지 못한 응답, 실패한 `key_scope`처럼 주의가 필요한 일을 `idemptx` 로거와 그 하위 로거(`idemptx.decorator`, ...)의 경고와 오류로 알립니다. 애플리케이션이 로깅을 설정하지 않으면, Python은 이를 최후 수단 핸들러(last-resort handler)로 출력합니다. 메시지만 출력되고 시각, 레벨, 로거 이름은 없습니다. uvicorn의 기본 로깅 설정은 uvicorn 자신의 로거에만 적용됩니다. 애플리케이션이 시작될 때 실행하는 최소한의 설정은 다음과 같습니다.
 
 ```python
 import logging
@@ -319,20 +432,20 @@ async def create_something(request: Request):
 - **Request 매개변수**: 엔드포인트에는 `Request` 타입 어노테이션이 붙은 매개변수가 필요하며, 이름은 상관없습니다. `async def`와 일반 `def` 엔드포인트를 모두 지원합니다(일반 함수는 FastAPI에서처럼 스레드 풀에서 실행됩니다).
 - **반환값**: 반환한 `Response`는 그대로 캐시됩니다. 그 밖의 값(dict, list, Pydantic 모델)은 데코레이터가 FastAPI와 같은 방식으로 직렬화하며, 라우트의 `response_model`(및 그 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 옵션), `response_class`, `status_code`를 사용합니다. 엔드포인트(`response: Response`)나 그 의존성이 FastAPI의 임시 `Response`에 설정한 상태 코드, 헤더, 쿠키는 FastAPI와 똑같이 적용되며, 거기서 설정한 5xx는 캐시되지 않습니다. 엔드포인트가 그 응답을 선언하지 않아도 얻을 수 있도록, 데코레이터는 FastAPI가 검사하는 함수 시그니처에 숨겨진 키워드 전용 매개변수(`_idemptx_response`, 엔드포인트에 같은 이름의 매개변수가 이미 있으면 숫자 접미사가 붙음)를 추가합니다. 이 매개변수는 OpenAPI 스키마에 나타나지 않습니다. FastAPI와 마찬가지로, 엔드포인트가 직접 `Response`를 반환하면 그 임시 응답에 가한 변경은 무시됩니다. 데코레이트된 함수는 엔드포인트가 일반 `def`인 경우에도 항상 코루틴 함수이므로, 직접 호출하면 코루틴이 반환됩니다. 이를 await하면 `Response`를 얻으며, 함수를 자신의 라우트 밖에서 호출하면 엔드포인트가 반환한 값 중 `Response`가 아닌 값은 일반 JSON으로 렌더링됩니다. 예외는 `required=False`이고 요청에 `Idempotency-Key`가 없는 경우입니다. 이때 엔드포인트는 락도 캐시도 없이 실행되며(`required` 참고), await하면 엔드포인트 자신의 반환값(예: `dict`)을 그대로 얻습니다.
 - **재생되는 내용**: 정확히 같은 본문 바이트, 상태 코드, 헤더가 원래 순서대로 재생됩니다(여러 개의 `Set-Cookie`처럼 반복되는 헤더도 포함). `Content-Length`만은 저장되지 않으며, 본문으로부터 다시 계산되어 저장된 헤더 뒤에 붙습니다. `StreamingResponse`와 `FileResponse`는 절대 캐시되지 않습니다. 그대로 통과시키고 엔드포인트마다 한 번 경고를 로그에 기록하므로, 재시도하면 엔드포인트가 다시 실행됩니다. 발생한 예외(예: `HTTPException`)도 캐시되지 않습니다.
-- **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다. 캐시되지 않은 응답 뒤나 엔드포인트가 예외를 발생시킨 뒤의 재시도는 엔드포인트를 다시 실행하므로, 첫 번째 시도가 실패하기 전에 한 일, 예를 들어 확인이 유실된 결제를 반복합니다. 그런 변경을 하는 서비스가 멱등성 키를 지원하면 `Idempotency-Key`를 그 서비스에 넘기거나, 변경을 기록하는 곳에서 중복을 제거하십시오.
+- **상태 코드**: 기본적으로 5xx 응답은 캐시되지 않으므로, 재시도하면 다시 실행됩니다. 무엇을 캐시할지는 `cache_status_codes`로 고르십시오. 예를 들어 `cache_status_codes=range(200, 300)`, 또는 모두 캐시하려면 `range(100, 600)`을 씁니다. 캐시되지 않은 응답 뒤나 엔드포인트가 예외를 발생시킨 뒤의 재시도는 엔드포인트를 다시 실행하므로, 첫 번째 시도가 실패하기 전에 한 일, 예를 들어 확인이 유실된 결제를 반복합니다. 그런 변경을 하는 서비스가 멱등성 키를 지원하면 `Idempotency-Key`를 그 서비스에 넘기거나, 변경을 기록하는 곳에서 중복을 제거하십시오. `key_scope`를 쓸 때는 그 서비스가 스코프와 같은 신원으로 키를 구분하는 경우에만 키를 그대로 넘기십시오(‘`key_scope` 켜기, 바꾸기, 끄기’ 참고).
 - **요청 시그니처**: 메서드, 경로, 쿼리 매개변수(이름순 정렬), 원시 본문, `signature_headers`에 나열된 헤더(기본값: `('authorization', 'cookie')`)입니다. 그 밖의 헤더(`User-Agent`, 추적 ID 등)는 재시도 사이에 바뀔 수 있습니다. `validate_signature=False`이면 시그니처를 계산하지 않으며, 새 응답에는 `X-Idempotency-Signature`가 붙지 않습니다.
-- **사용자 간 격리**: 캐시 키는 메서드, 경로, `Idempotency-Key`로만 이루어지며 사용자는 포함하지 않습니다. 두 사용자가 같은 키를 보낼 때 한 사용자가 다른 사용자의 캐시된 응답(본문과 `Set-Cookie`를 포함해 그대로 재생됨)을 받지 않도록 막는 것은 시그니처 검사이며, 이는 자격 증명이 `signature_headers`에 들어 있을 때만 작동합니다:
+- **사용자 간 격리**: `key_scope`가 없으면 캐시 키는 메서드, 경로, `Idempotency-Key`로만 이루어지며 사용자는 포함하지 않습니다. 이 경우 두 사용자가 같은 키를 보낼 때 한 사용자가 다른 사용자의 캐시된 응답(본문과 `Set-Cookie`를 포함해 그대로 재생됨)을 받지 않도록 막는 것은 시그니처 검사이며, 이는 자격 증명이 `signature_headers`에 들어 있을 때만 작동합니다. `key_scope`를 사용하면 스코프가 다른 요청은 캐시된 응답을 절대 공유하지 않으며, 다음 내용은 스코프가 같은 요청에만 적용됩니다([`key_scope`로 사용자 또는 테넌트별로 키 분리하기](#key_scope로-사용자-또는-테넌트별로-키-분리하기) 참고):
   - `Cookie`가 기본값에 포함된 것은 쿠키 기반 세션도 `Authorization`과 같은 방식으로 격리하기 위해서입니다. 키를 재사용한 다른 사용자는 첫 번째 사용자의 응답 대신 `ConflictRequestException`(`install_exception_handlers`를 사용하면 422)을 받습니다.
-  - 그 대가로, `Cookie` 헤더가 바뀐 재시도(예를 들어 첫 번째 응답이 새 쿠키를 설정했거나 추적 쿠키가 바뀐 경우)도 `ConflictRequestException`(422)을 받습니다. `signature_headers=('authorization',)`처럼 목록을 줄일 수도 있지만, 그러면 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다(예: 클라이언트가 무작위 키를 생성하고 재사용하지 않음).
-  - `Authorization`에도 같은 대가가 있습니다. 클라이언트가 같은 요청의 두 시도 사이에 액세스 토큰을 갱신하면(OAuth와 JWT 클라이언트는 토큰이 만료되면 그렇게 합니다) 재시도는 다른 `Authorization` 헤더로 전송되고, 같은 사용자에게서 온 재시도인데도 `ConflictRequestException`(422)을 받습니다. 이를 피하려면 토큰이 유효한 동안 같은 요청의 모든 시도를 같은 토큰으로 보내십시오. 예를 들어 곧 만료될 토큰은 시도와 시도 사이가 아니라 첫 시도 전에 갱신합니다. `signature_headers`에서 `authorization`을 빼도 피할 수 있지만, 그러면 `Cookie`의 경우와 마찬가지로 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다.
-  - 클라이언트가 다른 헤더(API 키, 테넌트 헤더 등)로 인증한다면, 그 헤더를 `signature_headers`에 추가하십시오. 빈 목록이나 `validate_signature=False`는 격리를 전혀 제공하지 않습니다.
-  - 클라이언트는 작업마다 무작위이고 예측할 수 없는 키(예: UUID v4)를 생성해야 합니다. 예측할 수 있는 키(예: 주문 번호)는 다른 클라이언트도 같은 메서드와 경로로 사용할 수 있습니다. 기본값인 `wait_timeout=0`에서는 같은 키를 가진 두 요청 중 두 번째 요청이, 첫 번째 요청이 실행되는 동안 `409`를 받습니다. 첫 번째 요청의 응답이 저장된 뒤에는 그 응답이 만료될 때(`key_ttl`)까지, 두 요청의 시그니처가 다르고 `validate_signature`가 켜져 있으면(기본값) 두 번째 요청은 `422`를 받고, 그렇지 않으면 첫 번째 요청의 응답이 두 번째 요청에 재생됩니다. 어느 경우든 두 번째 요청은 실행되지 않습니다. 따라서 다른 클라이언트가 키를 먼저 사용하면 그 키를 쓰려던 요청은 실행되지 않고, 나중에 사용한 클라이언트는 시그니처가 일치하면 그 요청의 응답을 받을 수 있습니다. 이는 키가 사용자 간에 공유될 때와 같습니다.
-  - 시그니처에 의존하지 않는 완전한 격리를 위해서는 캐시 키의 범위를 사용자나 테넌트별로 나눠야 하며, 이는 별도 기능으로 계획되어 있습니다.
+  - 그 대가로, `Cookie` 헤더가 바뀐 재시도(예를 들어 첫 번째 응답이 새 쿠키를 설정했거나 추적 쿠키가 바뀐 경우)도 `ConflictRequestException`(422)을 받습니다. `signature_headers=('authorization',)`처럼 목록을 줄일 수도 있지만, 그러면 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다(예: 클라이언트가 무작위 키를 생성하고 재사용하지 않음). 또는 `key_scope`로 서로 다른 사용자가 항상 서로 다른 스코프를 갖도록 보장해야 합니다.
+  - `Authorization`에도 같은 대가가 있습니다. 클라이언트가 같은 요청의 두 시도 사이에 액세스 토큰을 갱신하면(OAuth와 JWT 클라이언트는 토큰이 만료되면 그렇게 합니다) 재시도는 다른 `Authorization` 헤더로 전송되고, 같은 사용자에게서 온 재시도인데도 `ConflictRequestException`(422)을 받습니다. 이를 피하려면 토큰이 유효한 동안 같은 요청의 모든 시도를 같은 토큰으로 보내십시오. 예를 들어 곧 만료될 토큰은 시도와 시도 사이가 아니라 첫 시도 전에 갱신합니다. `signature_headers`에서 `authorization`을 빼도 피할 수 있지만, 그러면 `Cookie`의 경우와 마찬가지로 `Idempotency-Key`가 사용자 간에 절대 공유되지 않도록 보장해야 합니다. `key_scope`를 인증된 사용자로 설정하면 서로 다른 사용자가 키를 공유하는 일은 없으며, 저장된 응답을 같은 사용자의 모든 토큰과 세션에 보내도 된다면 `authorization`을 뺄 수 있습니다. 재시도는 자신의 토큰이나 세션의 권한과 관계없이, 저장된 그대로의 응답을 `Set-Cookie`까지 포함해 받습니다(‘`key_scope`와 함께 쓰는 `signature_headers`’ 참고).
+  - 클라이언트가 다른 헤더(API 키, 테넌트 헤더 등)로 인증한다면, 그 헤더를 `signature_headers`에 추가하십시오. `key_scope`가 없으면 빈 목록이나 `validate_signature=False`는 격리를 전혀 제공하지 않습니다.
+  - 클라이언트는 작업마다 무작위이고 예측할 수 없는 키(예: UUID v4)를 생성해야 합니다. 예측할 수 있는 키(예: 주문 번호)는 다른 클라이언트도 같은 메서드와 경로로 사용할 수 있습니다. 기본값인 `wait_timeout=0`에서는 같은 키를 가진 두 요청 중 두 번째 요청이, 첫 번째 요청이 실행되는 동안 `409`를 받습니다. 첫 번째 요청의 응답이 저장된 뒤에는 그 응답이 만료될 때(`key_ttl`)까지, 두 요청의 시그니처가 다르고 `validate_signature`가 켜져 있으면(기본값) 두 번째 요청은 `422`를 받고, 그렇지 않으면 첫 번째 요청의 응답이 두 번째 요청에 재생됩니다. 어느 경우든 두 번째 요청은 실행되지 않습니다. 따라서 다른 클라이언트가 키를 먼저 사용하면 그 키를 쓰려던 요청은 실행되지 않고, 나중에 사용한 클라이언트는 시그니처가 일치하면 그 요청의 응답을 받을 수 있습니다. 이는 키가 사용자 간에 공유될 때와 같습니다. `key_scope`를 사용하면 이런 일은 스코프가 같은 클라이언트만 할 수 있습니다. 스코프가 다른 클라이언트가 그 키를 사용하면 그 클라이언트 자신의 요청이 실행됩니다.
+  - 시그니처에 의존하지 않는 격리가 필요하다면, `key_scope`를 사용자나 테넌트처럼 애플리케이션이 인증한 신원으로 설정하십시오. 그러면 `signature_headers`가 비어 있거나 `validate_signature=False`이더라도, 스코프가 다른 요청은 락이나 캐시된 응답을 절대 공유하지 않습니다.
 - **0.2.x에서 업그레이드**: 0.3.0은 0.2.x가 저장한 응답과 락을 읽지 않으므로, 두 버전이 같은 요청을 동시에 처리해서는 안 됩니다. [변경 내역의 업그레이드 절차](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)를 따르십시오.
 
 ### 락의 알려진 제한 사항
 
-락은 리스입니다. 락을 보유한 요청이 제때 갱신하지 않으면 `lock_ttl` 동안만 유지됩니다. idemptx는 요청의 리스가 유효한 동안에만 엔드포인트를 시작하지만, 리스가 엔드포인트의 부수 효과를 정확히 한 번만 일어나게 할 수는 없습니다. 절대 두 번 일어나서는 안 되는 일(카드 결제, 주문 발송)이라면, 그 부수 효과를 저장하는 시스템에서도 이를 강제하십시오. 예를 들어 같은 데이터베이스 트랜잭션 안에서 멱등성 키에 고유 제약 조건을 걸거나, 그 시스템이 검사하는 fencing token을 사용할 수 있습니다.
+락은 리스입니다. 락을 보유한 요청이 제때 갱신하지 않으면 `lock_ttl` 동안만 유지됩니다. idemptx는 요청의 리스가 유효한 동안에만 엔드포인트를 시작하지만, 리스가 엔드포인트의 부수 효과를 정확히 한 번만 일어나게 할 수는 없습니다. 절대 두 번 일어나서는 안 되는 일(카드 결제, 주문 발송)이라면, 그 부수 효과를 저장하는 시스템에서도 이를 강제하십시오. 예를 들어 같은 데이터베이스 트랜잭션 안에서 멱등성 키(`key_scope`를 쓸 때는 키와 스코프의 신원, 예를 들어 테넌트 ID의 조합)에 고유 제약 조건을 걸거나, 그 시스템이 검사하는 fencing token을 사용할 수 있습니다.
 
 - **락을 잃으면 두 번째 요청이 실행됩니다.** 엔드포인트가 실행되는 동안 락이 사라지면, 같은 키로 재시도할 때 엔드포인트가 동시에 다시 실행됩니다. 이런 일은 Redis가 락을 잃었을 때(영속성 없이 재시작, 락을 받지 못한 레플리카로의 페일오버, `maxmemory`에 따른 축출), 락의 남은 수명보다 오래 Redis에 연결할 수 없을 때, 다른 무언가가 락을 삭제했을 때, 또는 프로세스가 리스를 제때 갱신할 수 없을 만큼 오래 멈췄을 때(긴 일시 정지, 차단된 이벤트 루프, 멈춘 Redis 연결) 일어납니다. idemptx는 잃은 락을 로그에 기록하며(`Lost idempotency lock ...`), 락을 잃은 요청은 다른 요청이 락을 보유하고 있거나 응답을 저장한 경우 자신의 응답을 저장하지 않습니다. Redis가 락을 축출하지 않게 하려면 [Redis 호환성](#-redis-호환성)의 ‘메모리 한도와 축출’을 참고하십시오.
 - **엔드포인트 시작 전의 마지막 확인은 로컬에서 이루어집니다.** 요청은 엔드포인트를 시작하기 전에 백엔드에서 락을 확인합니다. 그 뒤 워커 스레드를 기다리는 일반 `def` 엔드포인트는 스레드를 얻을 때 다시 확인되지만, 요청이 스스로 아는 정보만을 근거로 합니다. 즉 마지막 갱신이 언제 성공했는지와, 갱신 중에 락이 사라진 것을 발견한 적이 있는지입니다. 그 사이에 Redis에서 삭제된 락은 그 시점에 감지되지 않습니다.

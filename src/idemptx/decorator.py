@@ -9,19 +9,22 @@ import math
 import numbers
 import threading
 import time
+import types
 import uuid
 from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable, Sequence
 from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, NoReturn, ParamSpec, cast, overload
+from typing import Annotated, Any, Literal, NoReturn, ParamSpec, TypeAlias, cast, overload
 
 import anyio
 import anyio.to_thread
-from anyio.lowlevel import RunVar, checkpoint_if_cancelled
+from anyio.lowlevel import RunVar, checkpoint, checkpoint_if_cancelled
 from fastapi import Request, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from ._key_scope_check import check_key_scope, key_scope_name
 from .backend.base import AsyncStorageBackend, StorageBackend
 from .exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
 from .responses import (
@@ -39,6 +42,42 @@ _P = ParamSpec('_P')
 
 OnCacheError = Literal['hold_lock', 'release_lock']
 _ON_CACHE_ERROR_CHOICES = ('hold_lock', 'release_lock')
+
+KeyScope: TypeAlias = Callable[[Request], str | Awaitable[str]]
+"""
+The type of `key_scope`: a function that takes the request and returns its scope, a string.
+
+`@idempotent(..., key_scope=...)` calls it with the request, once for each request that has an Idempotency-Key, before
+the request reads the cache or takes the lock, and adds the string it returns to the key the request is stored under,
+so that requests with different scopes never share a lock or a cached response. It is not called for a request without
+an Idempotency-Key. FastAPI does not resolve its parameters: it gets the Request and nothing else, so it reads an
+identity that a dependency or a middleware has already authenticated, from ``request.state`` or ``request.user``. It
+must take the Request as its only parameter (``*args`` and ``**kwargs`` aside), or `@idempotent` raises TypeError when
+it is applied, whatever the defaults or annotations of the other parameters: give it other values through a closure, or
+bind them with ``functools.partial``, leaving one position, for the Request: by keyword, e.g. ``partial(scope,
+prefix='user-v1')`` for ``def scope(request, prefix)``, by position those before the Request, e.g. ``partial(scope,
+'user-v1')`` for ``def scope(prefix, request)``, and, on Python 3.14 and later, by position those after a
+``functools.Placeholder`` that holds the Request's place, e.g. ``partial(scope, Placeholder, 'user-v1')`` for ``def
+scope(request, prefix)``.
+
+A coroutine function, or a callable whose call ends in one (a ``partial`` or a bound method of one, an object whose
+``__call__`` is one), runs on the event loop: idemptx reads that from the code of the function that the call ends in,
+when the decorator is applied. A plain function runs in a worker thread, at most 40 at a time per event loop, apart from
+the threadpool that Starlette runs plain-function endpoints and dependencies in; a function that only reads
+``request.state`` is best written as ``async def``. If the function returns an awaitable, it is awaited once. A Task or
+a Future it returns stays the application's: idemptx never cancels it, even when its request is cancelled, and retrieves
+an exception it raises, even once the request has stopped waiting for it, so that asyncio never hands it to the event
+loop's exception handler; a Future of another event loop fails the request. A coroutine it returns that has not started
+when its request is cancelled is closed.
+
+The scope must be a string that is not blank (empty or whitespace only) and that can be encoded as UTF-8: the same
+string for every attempt of a request, e.g. ``f'user-v1:{user.id}'`` for a user that a dependency verified and put in
+``request.state``. An HTTPException that the function, or the awaitable it returns, raises is passed on as it is (a
+401 or 403, say). If it raises anything else, or returns anything but such a string, the request fails with a
+RuntimeError (a 500), and so it does if waiting for a Future that it returns fails, which only methods that a subclass
+of Future overrides can make it do, whatever that raises. Either way it fails before its signature is computed, the
+backend is called or the endpoint runs.
+"""
 
 # Seconds between cache/lock polls while waiting for another request with the same key.
 _WAIT_POLL_INTERVAL = 0.1
@@ -58,6 +97,11 @@ _CLEANUP_TIMEOUT = 5.0
 # call keeps its thread until it returns, even once its request stopped waiting for it (see _run_in_backend_thread).
 _BACKEND_THREAD_LIMIT = 40
 _backend_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_backend_limiter')
+# Worker threads available per event loop to plain-function key_scope calls, apart from both: neither busy endpoints
+# nor a slow backend can hold up resolving a scope, and a slow scope cannot hold up lock heartbeats. Handed out like
+# those of the backend, by a limiter of its own: a call keeps its thread until it returns (see _run_key_scope_in_thread).
+_KEY_SCOPE_THREAD_LIMIT = 40
+_key_scope_thread_limiter: RunVar['_BackendLimiter'] = RunVar('idemptx_key_scope_thread_limiter')
 # Tasks that nothing waits for any more, referenced here until they finish (see _keep_until_done): the event loop
 # itself only keeps weak references to tasks.
 _abandoned_tasks: set[asyncio.Future[Any]] = set()
@@ -122,7 +166,8 @@ def _backend_limiter() -> '_BackendLimiter':
 class _BackendLimiter:
     """
     The worker threads that sync backend calls may use on one event loop, as tokens handed out first come, first served
-    (see _BackendCall). A token that is given back goes straight to the call that has waited longest, so a call that
+    (see _BackendCall). Plain-function key_scope calls have another instance, with threads of their own (see
+    _key_scope_limiter). A token that is given back goes straight to the call that has waited longest, so a call that
     comes later cannot take it first, and a call that is cancelled just as it is handed one passes it on to the next.
     anyio 3's CapacityLimiter does neither: there, a call could take the token just handed to another, so that one
     call more than the limit ran, or a token was lost along with the cancelled call it was handed to, and the calls
@@ -169,6 +214,15 @@ class _BackendLimiter:
         """What anyio's CapacityLimiter.statistics() says, except the borrowers."""
         waiting = sum(not waiter.done() for waiter in self._waiters)
         return anyio.CapacityLimiterStatistics(self.borrowed_tokens, self.total_tokens, (), waiting)
+
+
+def _key_scope_limiter() -> _BackendLimiter:
+    try:
+        return _key_scope_thread_limiter.get()
+    except LookupError:
+        limiter = _BackendLimiter(_KEY_SCOPE_THREAD_LIMIT)
+        _key_scope_thread_limiter.set(limiter)
+        return limiter
 
 
 async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, method: str, *args, **kwargs) -> Any:
@@ -223,7 +277,8 @@ class _BackendCall:
     _run_in_backend_thread): entering takes a token of the backend limiter (see _BackendLimiter), and leaving gives it
     back, or, if the call is still running in its thread, has the thread give it back once the call has returned. A
     call that is dropped before its thread starts it never starts: run_sync stopped waiting for it, or the work that
-    made it was stopped (see _Detached.stop).
+    made it was stopped (see _Detached.stop). A plain-function key_scope call is made the same way, with the key_scope
+    limiter (see _run_key_scope_in_thread).
     """
 
     def __init__(self, func: Callable[[], Any], limiter: _BackendLimiter) -> None:
@@ -266,6 +321,179 @@ class _BackendCall:
             if release:
                 with contextlib.suppress(RuntimeError):  # the event loop is closed: there is no limiter left to free
                     self.loop.call_soon_threadsafe(self.limiter.release)
+
+
+_NOTHING = object()
+
+
+class _KeyScopeHandoff:
+    """
+    What a plain-function key_scope returned in its worker thread, on its way to its request (see
+    _run_key_scope_in_thread). If the request stops waiting for it, what the function returned is disposed of (see
+    _dispose) by whichever comes second: the request giving up, if the function had returned, or the worker thread, once
+    the function returns. Either order, it is disposed of once.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.guard = threading.Lock()
+        self.value: object = _NOTHING
+        self.abandoned = False
+
+    def deliver(self, value: object) -> None:
+        """Called in the worker thread with what key_scope returned."""
+        with self.guard:
+            if not self.abandoned:
+                self.value = value
+                return
+        try:
+            self.loop.call_soon_threadsafe(_dispose, value)
+        except RuntimeError:  # the event loop is closed: there is no request or loop left to dispose of it on
+            _dispose(value)
+
+    def take(self) -> object:
+        """What key_scope returned, once its call has returned (None if it never ran)."""
+        with self.guard:
+            value, self.value = self.value, _NOTHING
+        return None if value is _NOTHING else value
+
+    def abandon(self) -> None:
+        """Called on the event loop when the request stops waiting for the call."""
+        with self.guard:
+            self.abandoned = True
+            value, self.value = self.value, _NOTHING
+        if value is not _NOTHING:
+            _dispose(value)
+
+
+def _deliver_key_scope(handoff: _KeyScopeHandoff, func: Callable[[], object]) -> None:
+    handoff.deliver(func())
+
+
+async def _run_key_scope_in_thread(func: Callable[[], object]) -> object:
+    """
+    Runs `func`, a call of a plain-function key_scope, in a worker thread, holding a token of the key_scope limiter
+    (see _key_scope_limiter) until it returns, as _run_in_backend_thread does for backend calls, and returns its result
+    or raises its exception.
+
+    A native Task.cancel() stops the wait at once, although the thread still runs `func`, which keeps its token, and
+    what `func` returns then is disposed of (see _KeyScopeHandoff). A cancel scope's cancellation does not interrupt the
+    call (run_sync waits for it shielded): the caller takes it once the call has returned (see _resolve_key_scope).
+    """
+    handoff = _KeyScopeHandoff(asyncio.get_running_loop())
+    call = _BackendCall(partial(_deliver_key_scope, handoff, func), _key_scope_limiter())
+    try:
+        # run_sync only enters its limiter, with `async with`, around the call.
+        await anyio.to_thread.run_sync(call.run, limiter=cast(anyio.CapacityLimiter, call))
+    except BaseException:
+        handoff.abandon()
+        raise
+    return handoff.take()
+
+
+def _is_awaitable(value: object) -> bool:
+    """
+    Whether `await value` awaits it, from its actual type: never through `__class__`, which an object can override to
+    claim another type or to raise. False if that cannot be told: the value is then checked as a scope, and refused.
+    """
+    try:
+        cls = type(value)
+        if cls is types.CoroutineType or issubclass(cls, asyncio.Future):
+            return True
+        if cls is types.GeneratorType:
+            return bool(
+                cast('types.GeneratorType[Any, Any, Any]', value).gi_code.co_flags & inspect.CO_ITERABLE_COROUTINE
+            )
+        return any('__await__' in vars(base) for base in type.__dict__['__mro__'].__get__(cls))
+    except Exception:
+        return False
+
+
+def _dispose(value: object) -> None:
+    """
+    Disposes of what key_scope returned, or what that returned in turn, when its request does not use it: a coroutine
+    that is not running is closed (always on the event loop but for a closed one), so that it does not warn that it was
+    never awaited, and a Future (a Task, say) of the running event loop is left to run, not cancelled, since other code
+    may share it and owns it, but its outcome is retrieved once it is done, so that asyncio never hands an exception it
+    raises to the loop's exception handler, which would log it. A Future of another event loop, which idemptx never
+    waits for, and anything else are left as they are. The Future's own methods are not called: those of
+    asyncio.Future are, whatever a subclass overrides.
+    """
+    try:
+        cls = type(value)
+        if cls is types.CoroutineType:
+            coroutine = cast('types.CoroutineType[Any, Any, Any]', value)
+            if inspect.getcoroutinestate(coroutine) in (inspect.CORO_CREATED, inspect.CORO_SUSPENDED):
+                coroutine.close()
+        elif issubclass(cls, asyncio.Future) and not _of_another_loop(value):
+            asyncio.Future.add_done_callback(cast('asyncio.Future[Any]', value), _retrieve_outcome)
+    except Exception:
+        pass  # its own cleanup failed: it is not what the request ends with
+
+
+def _retrieve_outcome(future: 'asyncio.Future[Any]') -> None:
+    if not asyncio.Future.cancelled(future):
+        asyncio.Future.exception(future)
+
+
+def _of_another_loop(value: object) -> bool:
+    """Whether value is a Future of another event loop than the running one, which it cannot be awaited from."""
+    if not issubclass(type(value), asyncio.Future):
+        return False
+    try:
+        return asyncio.Future.get_loop(cast('asyncio.Future[Any]', value)) is not asyncio.get_running_loop()
+    except Exception:
+        return True
+
+
+class _WaitFailed(Exception):
+    """
+    What _await_once gives instead of an exception that waiting for a Future raised, rather than the Future itself:
+    only methods that a subclass of asyncio.Future overrides can make asyncio.wait raise. The request fails with the
+    fixed error whatever it is, an HTTPException included, which is not the application answering the request. Only the
+    name of its type is kept, for the log.
+    """
+
+    def __init__(self, type_name: str) -> None:
+        super().__init__()
+        self.type_name = type_name
+
+
+async def _await_once(awaitable: object) -> tuple[object, BaseException | None]:
+    """
+    Awaits what key_scope returned once, and returns its result and None, or None and the exception it raised.
+
+    A Future (a Task, say) of the running event loop may be shared with other code, which owns it: the request waits
+    for it with asyncio.wait, which never cancels it, then reads its outcome, which marks an exception as retrieved; a
+    Future that other code cancelled counts as raising CancelledError, which is not the request's cancellation. A
+    request cancelled while it waits stops waiting, leaves the Future running and has its outcome retrieved once it is
+    done (see _dispose), then raises the cancellation it caught. Either way, asyncio never hands an exception of the
+    Future to the loop's exception handler, which would log it, and the Future's own methods are not called to read its
+    outcome: those of asyncio.Future are. An exception that the Future raised, an HTTPException say, is returned as
+    key_scope's own. If asyncio.wait raises anything else, which only methods that a subclass overrides can make it do,
+    a _WaitFailed is returned instead: the request fails with the fixed error. A coroutine or another awaitable is the
+    request's own, and gets the cancellation.
+    """
+    if not issubclass(type(awaitable), asyncio.Future):
+        try:
+            return await cast(Awaitable[object], awaitable), None
+        except Exception as exc:
+            return None, exc
+    future = cast('asyncio.Future[object]', awaitable)
+    try:
+        await asyncio.wait({future})
+    except Exception as exc:
+        _dispose(future)
+        return None, _WaitFailed(_type_name(exc))
+    except BaseException:
+        _dispose(future)
+        raise
+    if asyncio.Future.cancelled(future):
+        return None, asyncio.CancelledError()
+    error = asyncio.Future.exception(future)
+    if error is not None:
+        return None, error
+    return asyncio.Future.result(future), None
 
 
 async def _call_endpoint(func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any]) -> Any:
@@ -498,15 +726,151 @@ async def _get_cached_response(
     return response
 
 
-def _storage_key(method: str, path: str, idempotency_key: str) -> str:
+def _storage_key(method: str, path: str, idempotency_key: str, *, scope: str | None = None) -> str:
     """
-    Builds the backend key for a request from its HTTP method, path and Idempotency-Key.
+    Builds the backend key for a request from its HTTP method, path and Idempotency-Key, and its scope if it has one.
 
     The parts are JSON-encoded as a list (unambiguous, unlike joining them with ':') and hashed,
     so the key has a fixed length and client-supplied values cannot collide across routes or methods.
+
+    Without a scope the list has three items, exactly as in idemptx 0.3.0, so that keys stored before key_scope existed
+    are still found. With a scope it has four, so a scoped key never equals an unscoped one. The fourth item is the
+    scope's own; nothing else may ever be put there. The scope must be valid Unicode (see _key_scope_problem): JSON
+    escapes a lone surrogate the same way as part of a pair, so two different strings could otherwise encode alike.
     """
-    material = json.dumps([method.upper(), path, idempotency_key])
+    parts = [method.upper(), path, idempotency_key]
+    if scope is not None:
+        parts.append(scope)
+    material = json.dumps(parts)
     return hashlib.sha256(material.encode()).hexdigest()
+
+
+def _key_scope_problem(scope: object) -> str | None:
+    """Returns what is wrong with a value returned by key_scope, as a fixed category, or None if it is a valid scope."""
+    # The actual type, never isinstance(): an object can claim to be a str through __class__ (Mock(spec=str), say), or
+    # make __class__ raise.
+    if not issubclass(type(scope), str):
+        return 'wrong type'
+    # The methods of str itself, not those a subclass may override.
+    if not str.strip(cast(str, scope)):
+        return 'empty'
+    try:
+        str.encode(cast(str, scope), 'utf-8')
+    except UnicodeEncodeError:
+        return 'invalid unicode'
+    return None
+
+
+_KEY_SCOPE_FAILED = (
+    'key_scope did not return a valid scope for this request, so it was not processed; '
+    'idemptx logged the reason as an error.'
+)
+
+
+async def _resolve_key_scope(key_scope: KeyScope, is_async: bool, name: str, request: Request) -> str:
+    """
+    Calls key_scope(request) once and returns the scope, as a plain str, if it is valid.
+
+    A coroutine function runs on the event loop. A plain function runs in a worker thread, under a limiter of its own
+    (see _run_key_scope_in_thread). A returned awaitable (a coroutine or a Future returned by a plain function, say) is
+    awaited once (see _await_once). Once the call and the awaitable have returned, and before anything else is done with
+    what they gave, a cancel scope's cancellation that shielded work held back, such as a worker thread that key_scope
+    or what it returned waited for, is taken; then the request yields to the event loop once: a native Task.cancel() is
+    delivered only at an await that suspends, and key_scope may have run to its end without one since the server asked
+    for it (key_scope may even ask for it itself), as may the backend calls that come next. Either cancellation is
+    raised instead of what key_scope gave, without key_scope's exception, which may hold user data; nothing is logged
+    then. What key_scope returned and the request does not use is disposed of (see _dispose). Either way, nothing has
+    been read or locked yet: there is nothing to store or give back.
+
+    An HTTPException that key_scope, or what it returned, raises is passed on: the application raised it to answer the
+    request with it. One that waiting for a Future that key_scope returned raises is not (see _WaitFailed). If
+    key_scope raises anything else, or its result is not a non-blank str that can be encoded as UTF-8, one error is
+    logged and RuntimeError is raised with a fixed message, outside the except clause and without the original
+    exception, so that neither the scope nor the exception's message or traceback (which may hold user data) reaches
+    idemptx's log or the RuntimeError. The log line holds the function's name (`name`), the route's path template, a
+    fixed category ('raised', or what is wrong with the result) and the name of the actual type of the exception or the
+    result. The result is checked from its actual type alone: whatever it overrides, `__class__` included, the request
+    fails the same way.
+    """
+    result, error = await _call_key_scope(key_scope, is_async, request)
+    cancellation = await _take_pending_cancellation()  # a cancel scope's, which it delivers here once it is cancelled
+    if cancellation is not None:
+        _dispose(result)
+        raise cancellation
+    try:
+        await checkpoint()  # yields, even when nothing cancelled the request: a Task.cancel() is delivered there
+    except asyncio.CancelledError:
+        _dispose(result)
+        raise
+    if error is not None:
+        error_cls = type(error)
+        if issubclass(error_cls, StarletteHTTPException):
+            raise error
+        problem: str | None = 'raised'
+        type_name = cast(_WaitFailed, error).type_name if error_cls is _WaitFailed else _type_name(error)
+    else:
+        # Checked apart from the call: a UnicodeEncodeError raised by key_scope itself is 'raised', not 'invalid unicode'.
+        type_name = _type_name(result)
+        try:
+            problem = _key_scope_problem(result)
+            if problem is None:
+                # A plain str with the same characters, whatever a subclass of str overrides.
+                return str.__str__(cast(str, result))
+        except Exception:
+            problem = 'invalid result'
+        _dispose(result)
+    logger.error(
+        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before it took the lock or ran '
+        'the endpoint.',
+        name,
+        request.method,
+        _route_template(request),
+        problem,
+        type_name,
+    )
+    raise RuntimeError(_KEY_SCOPE_FAILED) from None
+
+
+async def _call_key_scope(key_scope: KeyScope, is_async: bool, request: Request) -> tuple[object, BaseException | None]:
+    """
+    Calls key_scope(request), and awaits what it returns once if that is awaitable (see _await_once), but only if the
+    request is still not cancelled by then: a coroutine that has not started is then closed instead (see _dispose).
+    Returns the result and None, or None and the exception that the call or the awaitable raised. A Future of another
+    event loop is not awaited, which could only fail or never end: it is returned as the result, of the wrong type. A
+    cancellation propagates.
+    """
+    try:
+        result: object = key_scope(request) if is_async else await _run_key_scope_in_thread(partial(key_scope, request))
+    except Exception as exc:
+        return None, exc
+    if not _is_awaitable(result) or _of_another_loop(result):
+        return result, None
+    cancellation = await _take_pending_cancellation()
+    if cancellation is not None:
+        _dispose(result)
+        raise cancellation
+    return await _await_once(result)
+
+
+def _type_name(value: object) -> str:
+    """The name of the actual type of value, read from the type itself, which neither the value nor a metaclass sets."""
+    try:
+        return str.__str__(type.__dict__['__name__'].__get__(type(value)))
+    except Exception:
+        return '<unknown>'
+
+
+def _route_template(request: Request) -> str:
+    """
+    The path template of the route a request matched (`/users/{user_id}/payments`), for log messages, or '<unknown>'
+    when the request did not come through a route.
+
+    Only the route's own template: never the path or anything taken from it, whose parameters may hold personal data.
+    That includes `root_path`, to which Starlette appends the part of the path that a Mount matched, its parameters'
+    actual values included: under `app.mount('/tenants/{tenant}', ...)`, it holds the tenant's actual name.
+    """
+    path = getattr(request.scope.get('route'), 'path', None)
+    return path if isinstance(path, str) else '<unknown>'
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -1020,6 +1384,8 @@ def idempotent(
     cache_status_codes: Container[int] = ...,
     lock_ttl: float = ...,
     on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]: ...
 
 
@@ -1034,6 +1400,8 @@ def idempotent(
     cache_status_codes: Container[int] = ...,
     lock_ttl: float = ...,
     on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
 
 
@@ -1072,6 +1440,17 @@ def idempotent(
         'Responses that are not cached at all (see cache_status_codes; streaming and file responses) release '
         'the lock normally.',
     ] = 'hold_lock',
+    *,
+    key_scope: Annotated[
+        KeyScope | None,
+        'Keyword-only. A function that takes the Request as its only parameter and returns the scope of a request '
+        'with an Idempotency-Key: a string derived from an identity the application has already authenticated (e.g. '
+        'a user or tenant ID that a dependency put in request.state). Requests with different scopes never share a '
+        'lock or a cached response. A coroutine function runs on the event loop, a plain function in a worker thread. '
+        'An HTTPException it raises is passed on; if it raises anything else, or returns anything but a str that is '
+        'not blank and can be encoded as UTF-8, the request fails with a 500. Either way the backend and the endpoint '
+        'are not called. Default: None, no scope: keys are the same as in idemptx 0.3.0.',
+    ] = None,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]:
     """
     FastAPI decorator that provides idempotency support.
@@ -1081,14 +1460,53 @@ def idempotent(
     return value the way FastAPI does it, except with ``required=False`` for a request without an
     ``Idempotency-Key``: the endpoint's own return value is then passed through to FastAPI.
 
+    A request is stored under its HTTP method, path and ``Idempotency-Key``, and with ``key_scope`` also under the
+    scope that ``key_scope(request)`` returns (see ``KeyScope``), so that two users or tenants who send the same key
+    each run the endpoint and get their own response. ``key_scope`` is called once per request that has an
+    ``Idempotency-Key``, after the check for a missing key and before the request signature is computed. Without
+    ``key_scope``, keys are byte for byte those of idemptx 0.3.0, so responses and locks stored before the upgrade are
+    still found.
+
     Raises:
-        TypeError: at decoration time if signature_headers is a string.
+        TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
+            that takes the request as its only parameter: ``Depends(...)`` or ``Security(...)``, a class, an object that
+            is not callable, or a callable that the request cannot be passed to by position, or that has another
+            parameter (``*args``, ``**kwargs`` and those that a ``functools.partial`` binds aside, as long as it leaves
+            one position, for the request: by keyword, or by position those before the request and, on Python 3.14 and
+            later, those after a ``functools.Placeholder`` that holds its place), whatever its default or annotation, so
+            that a FastAPI marker such as ``Depends(...)``, ``Header()`` or a pydantic ``Field()``, which idemptx would
+            not resolve, cannot be among them. Annotations are neither read nor evaluated, and no other code of the
+            application runs, such as a ``property``, a ``__repr__`` or a ``__hash__``. The call is followed to the code
+            that runs, through ``partial`` objects, bound methods and their ``__call__`` method-wrappers, the
+            ``__call__`` of objects and ``staticmethod``, and must end in a Python function, whose parameters are read
+            from its code, or in an ``operator.attrgetter``, ``itemgetter`` or ``methodcaller``; each function that
+            ``functools.wraps`` names and each Signature set as ``__signature__`` on the way must take the request alone
+            too, as read through the slots of ``inspect.Signature``. Also if what it cannot follow is on the way: a
+            ``__signature__`` that can be called, which idemptx does not run to get a signature, whether set on an
+            object (a builtin, a Signature whose class defines ``__call__``) or defined by its class (a method, a
+            ``staticmethod`` or a ``classmethod``), or a Signature of a subclass that defines its parameters; a builtin
+            or another callable written in C, such as ``len``, an ``lru_cache`` wrapper, ``operator.call`` or
+            ``Context.run``; a ``__call__`` that a ``property`` or another descriptor computes; a subclass of
+            ``partial`` that overrides ``__call__``; a ``partial`` set as a class's ``__call__``
+            (``staticmethod(partial(...))`` is followed); or a call that leads back to itself, takes more than 64 steps
+            (each partial, method, object, wrapper and function on the way, the one it ends in included) or binds more
+            than 256 arguments. Or if a ``partial`` or a method binds such a marker, by position or by keyword.
         ValueError: at decoration time if key_ttl or lock_ttl is not > 0, wait_timeout is not >= 0,
             or on_cache_error is not a supported value.
+
+    For a request with an ``Idempotency-Key``, an ``HTTPException`` raised by ``key_scope``, or by the awaitable it
+    returns, reaches FastAPI as it is. If ``key_scope`` raises anything else, or returns anything but a ``str`` that is
+    not blank and can be encoded as UTF-8, or if waiting for a Future that it returns fails, the decorated function
+    raises RuntimeError, which FastAPI answers with a 500; the reason is logged as an error, with the function's name,
+    the HTTP method, the route's own path template, what went wrong and the type name of the exception or of the value
+    returned, but without the scope, the exception's message, its traceback or the request's actual path.
     """
+    # One resolution of key_scope's call says both whether it is accepted and whether it runs a coroutine function.
+    key_scope_is_async = check_key_scope(key_scope)
     if isinstance(signature_headers, str):
         raise TypeError('signature_headers must be a sequence of header names, not a string')
     _validate_options(key_ttl, lock_ttl, wait_timeout, on_cache_error)
+    scope_name = key_scope_name(key_scope)
 
     def decorator(func: Callable[_P, Any]) -> Callable[_P, Coroutine[Any, Any, Any]]:
         is_async = _is_async_callable(func)
@@ -1112,10 +1530,17 @@ def idempotent(
                     raise MissingKeyException('Missing Idempotency-Key')
                 return await _call_endpoint(func, is_async, args, kwargs)
 
+            # Resolved once, before the signature is computed or the backend called, and outside the loop below:
+            # waiting for the key or claiming it again never calls key_scope a second time.
+            scope = (
+                await _resolve_key_scope(key_scope, key_scope_is_async, scope_name, request)
+                if key_scope is not None
+                else None
+            )
             req_signature = (
                 hash_request(request, await request.body(), signature_headers) if validate_signature else None
             )
-            cache_key = _storage_key(request.method, request.url.path, idempotency_key)
+            cache_key = _storage_key(request.method, request.url.path, idempotency_key, scope=scope)
 
             # One deadline for the whole request, however often it has to claim the key again.
             deadline = time.monotonic() + wait_timeout

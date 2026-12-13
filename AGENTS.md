@@ -5,10 +5,23 @@ Guidance for AI coding agents working in this repository. Human contributors: se
 ## Project
 
 idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per HTTP method, route path and
-`Idempotency-Key`, stores the response in a pluggable storage backend (Redis or in-memory), and replays it for retries
-with the same key.
+`Idempotency-Key` (and scope, when its `key_scope` option is set), stores the response in a pluggable storage backend
+(Redis or in-memory), and replays it for retries with the same key.
 
-- `src/idemptx/decorator.py`: the `@idempotent` decorator (key and request signature, lock, cache, waiting).
+- `src/idemptx/decorator.py`: the `@idempotent` decorator (key scope, key and request signature, lock, cache,
+  waiting).
+- `src/idemptx/_key_scope_check.py`: the check `@idempotent` runs on `key_scope` when it is applied: a function that
+  takes the Request as its only parameter (others only if a partial binds them and leaves one position, for the Request:
+  by keyword, or by position those before it and, on Python 3.14 and later, those after a `functools.Placeholder`), with
+  no FastAPI marker among the arguments that partials and methods bind. It follows the call, from the actual type of
+  each object, to the code that runs: it must end in a Python function, read from its code object, or in an operator
+  getter (`attrgetter`, `itemgetter`, `methodcaller`). What it cannot follow is refused with a fixed `TypeError`:
+  builtins and other callables written in C, descriptors such as a property, a `__signature__` that can be called (set
+  on the object or defined by its class, a method say), cycles, more than 64 steps (the function the call ends in
+  included) or 256 bound arguments. The same resolution says whether `key_scope` runs on the event loop, from the code
+  flags of the function the call ends in: the decorator must not tell that itself (no `inspect.iscoroutinefunction` or
+  unwrapping of partials on `key_scope`). It runs no code of the application: no annotation, property, `__repr__`,
+  `__hash__` or `__eq__`.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -69,8 +82,9 @@ included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to 
 
 ## Core invariant
 
-The handler must never run twice for the same idempotency key. Any change to the lock, cache reads or writes, the
-wait-for-result logic, or a backend must come with tests that prove it under concurrency:
+The handler must never run twice for the same idempotency key: the same HTTP method, path and `Idempotency-Key`, and,
+when `key_scope` is set, the same scope. Any change to the lock, cache reads or writes, the wait-for-result logic,
+`key_scope`, or a backend must come with tests that prove it under concurrency:
 
 - Make every race deterministic: order the steps with `asyncio.Event`, injected hooks or a fake clock. Never rely on
   `sleep` timing to make a race happen or not happen.
@@ -92,10 +106,15 @@ wait-for-result logic, or a backend must come with tests that prove it under con
   thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
   that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs. The tokens come from
   `_BackendLimiter`, first come, first served, not from anyio's `CapacityLimiter`, which in anyio 3 can lose a token
-  handed to a call cancelled at that moment, or let another call take it. Run work that makes backend calls and that
+  handed to a call cancelled at that moment, or let another call take it. A plain-function `key_scope` runs the same
+  way, with a `_BackendLimiter` of its own (`_run_key_scope_in_thread`). Run work that makes backend calls and that
   the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
   waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
+
+Without `key_scope`, storage keys and Redis key names must stay byte-for-byte those of idemptx 0.3.0, so that
+processes of different versions share locks and responses and stored responses still replay after an upgrade.
+`tests/test_storage_keys.py` pins them: never change its expected values to make a change pass.
 
 ## Code style
 

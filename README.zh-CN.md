@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:5e4debba6082d9b5e2dd802f4b2a965d42be51085bf15c03d2839937fff5612a -->
+<!-- source: README.md sha256:e89c0df1a302a43d7efbdd9ade7a75f3b3a8d599c927e2cfd2c798eb78e07814 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -24,6 +24,7 @@
 - 🔒 基于 Redis 的锁，防止重复执行
 - ⚡️ 同步和异步后端，自动识别
 - 🧠 请求签名校验（HTTP 方法 + 路径 + 排序后的查询参数 + 请求体，默认还包括 `Authorization` 和 `Cookie` 请求头）
+- 👥 可选的 `key_scope`，让不同用户或租户的键彼此分开
 - ⏳ 可配置的 `wait_timeout` 行为
 - 🔁 从缓存中原样重放响应（响应体字节、状态码和响应头），适用于 dict、list、Pydantic 模型、`response_model` 路由以及任何非流式的 `Response`
 - 🚫 默认不缓存 5xx 响应，因此出现临时错误后，重试仍有可能成功
@@ -80,10 +81,12 @@ async def create_order(request: Request):
 | 场景 | 异常 | 状态码 | 额外响应头 |
 |---|---|---|---|
 | 缺少 `Idempotency-Key` 请求头（且 `required=True`） | `MissingKeyException` | `400` | |
-| 同一个键被用于不同的请求 | `ConflictRequestException` | `422` | |
+| 同一个键被用于签名不同的请求（且 `validate_signature=True`） | `ConflictRequestException` | `422` | |
 | 该键仍在被另一个请求处理 | `RequestInProgressException` | `409` | `Retry-After: 1` |
 
 响应体采用 FastAPI 惯用的错误格式，例如 `{"detail": "Missing Idempotency-Key"}`。每个异常还提供 `status_code`、`detail` 和 `headers`，你可以用它们自行构造响应。
+
+`key_scope` 抛出的 `HTTPException` 会原样到达客户端。如果它抛出其他任何异常，或者返回的值不是有效的范围（不是空白、并且能以 UTF-8 编码的字符串），请求会以 `RuntimeError` 失败；无论是否安装了处理器，结果都是 `500`：参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
 
 请求比较的对象是其键所存储的响应，因此在带有该键的第一个请求仍在执行时，发来的另一个不同请求会得到 `409`（设置了 `wait_timeout` 时则会等待），而不是 `422`。第一个响应存储之后，它才会得到 `422`；如果那个响应不会被缓存（参见 `cache_status_codes`），它则会作为一个新请求执行。
 
@@ -106,19 +109,21 @@ async def create_order(request: Request):
     cache_status_codes=range(200, 500),
     lock_ttl=30,
     on_cache_error='hold_lock',
+    key_scope=user_scope,
 )
 ```
 
-这个示例按照 `idempotent()` 参数的顺序列出了所有选项。
+这个示例按照 `idempotent()` 参数的顺序列出了所有选项。最后一个选项 `key_scope` 只能按名称传入；`user_scope` 代表一个函数，例如[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)中的那个。
 
 - `key_ttl`（默认 `3600`，即 1 小时）：已完成的响应保留在缓存中以供重放的秒数。必须大于 0。参见[如何选择 `key_ttl`](#如何选择-key_ttl)。
 - `wait_timeout`（默认 `0`）：当另一个请求持有同一个键的锁时，最多等待这么多秒（每 0.1 秒检查一次）：该请求的缓存响应一出现就立即重放；如果那个请求释放了键却没有缓存任何响应（它失败了，或者它的响应不会被缓存），本请求会接管这个键并执行端点。`0` 会立即以 `RequestInProgressException`（409）响应；等待结束时另一个请求仍持有锁的，也是如此。
-- `validate_signature`（默认 `True`）：将请求的哈希与该键存储的哈希进行比较，两者不同时抛出 `ConflictRequestException`（422）。哈希涵盖 HTTP 方法、路径、按名称排序的查询参数、原始请求体字节，以及 `signature_headers` 中列出的请求头。设为 `False` 时不计算哈希，任何复用某个键的请求都会拿到缓存的响应，无论是谁发送的。
-- `signature_headers`（默认 `('authorization', 'cookie')`）：纳入签名的请求头（不区分大小写）。使用默认值时，其他用户复用某个键会得到 422，而不是第一个用户的响应。缩减这个列表之前，请先阅读下文“限制”中的“用户之间的隔离”，并加入你的客户端用于身份验证的其他任何请求头。它必须是由名称组成的序列，不能是单个字符串。
+- `validate_signature`（默认 `True`）：将请求的哈希与该键存储的哈希进行比较，两者不同时抛出 `ConflictRequestException`（422）。哈希涵盖 HTTP 方法、路径、按名称排序的查询参数、原始请求体字节，以及 `signature_headers` 中列出的请求头。设为 `False` 时不计算哈希，任何复用某个键的请求都会拿到缓存的响应，无论是谁发送的（使用 `key_scope` 时，则是任何范围相同的请求）。
+- `signature_headers`（默认 `('authorization', 'cookie')`）：纳入签名的请求头（不区分大小写）。使用默认值时，用其他凭据（另一个用户的令牌或会话 cookie）复用某个键的请求会得到 422，而不是第一个响应；除非 `key_scope` 让这两个请求的范围不同，这时第二个请求会作为新请求执行。发送相同凭据的用户，例如共用同一个 API 密钥的团队成员，签名也相同。缩减这个列表之前，请先阅读下文“限制”中的“用户之间的隔离”，并加入你的客户端用于身份验证的其他任何请求头。它必须是由名称组成的序列，不能是单个字符串。
 - `cache_status_codes`（默认 `range(100, 500)`，即 5xx 以外的全部）：其响应会被缓存并重放的状态码。其他状态码的响应仍会返回，但不会被缓存，因此用同一个键重试时会再次执行端点。例如 `range(200, 300)` 只缓存成功的响应，`range(100, 600)` 则缓存全部。
 - `lock_ttl`（默认 `30`）：端点执行期间，请求对其键所持有的锁的存活时间，单位为秒（须大于 0）。只要请求仍在处理，锁就会每 `lock_ttl / 3` 秒续期一次，因此端点的执行时间可以超过 `lock_ttl`；`lock_ttl` 只限定崩溃或卡住的进程最多让这个键保持锁定多久。在那之后，用同一个键重试会再次执行端点。
 - `on_cache_error`（默认 `'hold_lock'`）：端点返回了要缓存的响应，但无法确认响应已存储时（因为后端抛出了异常，或者请求在此期间被取消，参见下文“存储失败”），锁如何处理。`'hold_lock'` 会尝试保留锁直到 `lock_ttl` 到期，因此在这段时间内的重试会得到 `RequestInProgressException`（409），而不是再次执行端点。`'release_lock'` 会尝试立即释放锁（fail-open：除非响应实际上已经存储，否则重试会再次执行端点）。两者都只作用于本请求仍持有的锁。
 - `required`（默认 `True`）：设为 `False` 时，没有 `Idempotency-Key` 请求头的请求会照常执行端点，不加锁也不缓存，而不是抛出 `MissingKeyException`（400）。
+- `key_scope`（默认 `None`，仅限关键字）：一个函数，接收请求并返回它的范围：一个不是空白、并且能以 UTF-8 编码的字符串，例如已认证的用户或租户的 ID。范围不同的请求绝不会共用锁或缓存的响应。每个带有 `Idempotency-Key` 的请求都会调用它一次。设为 `None` 时，键与不使用这个选项时相同。参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)。
 
 ### 如何选择 `key_ttl`
 
@@ -156,9 +161,117 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 > ⚠️ 0.3.0 的行为变更：0.2.x 默认将响应保留 300 秒，第一个候选版本 0.3.0rc1 也是如此。采用新的默认值后，在升级后一小时内，Redis 保存的缓存响应最多会变为原来的 12 倍。请确保它有足够的空间，或者传入 `key_ttl=300` 以保留旧的默认值。
 
+### 用 `key_scope` 按用户或租户隔离键
+
+没有 `key_scope` 时，请求按它的 HTTP 方法、路径和 `Idempotency-Key` 存储，因此两个用户发送相同的键时，他们的请求会共用同一个锁和同一个缓存的响应：只有签名检查能防止第二个用户收到第一个用户的响应（参见“限制”中的“用户之间的隔离”）。使用 `key_scope` 时，每个请求还会按它的范围（scope）存储，范围是你的函数为该请求返回的字符串，例如已认证的用户或租户的 ID。范围不同的请求绝不会共用锁或缓存的响应，无论它们的签名如何：每个用户或租户的每个键只会执行一次端点，并拿到自己的响应。
+
+这个函数只接收 `Request`，不接收其他任何参数。idemptx 会在中间件（middleware）和端点的依赖项运行之后、读取缓存或获取锁之前，对每个带有 `Idempotency-Key` 的请求调用它一次。FastAPI 不会解析这个函数的参数，所以它不能声明自己的依赖项：它从 `request.state` 或 `request.user` 读取你的认证已经验证过的身份。FastAPI 只把依赖项的返回值交给端点，因此依赖项还必须把身份放进 `request.state`。如果想让你的认证依赖项保持原样，可以用另一个这样做的依赖项包装它：
+
+```python
+from dataclasses import dataclass
+
+from fastapi import Depends, Request
+from idemptx import idempotent
+
+
+@dataclass(frozen=True)
+class User:
+    id: str  # stable, unique and never reused, e.g. the user's primary key
+
+
+def get_current_user(request: Request) -> User:
+    ...  # your authentication: verify the token or session, or raise HTTPException(status_code=401)
+
+
+def payment_user(request: Request, user: User = Depends(get_current_user)) -> User:
+    # Share the user that get_current_user verified with user_scope.
+    request.state.payment_user = user
+    return user
+
+
+async def user_scope(request: Request) -> str:
+    user = getattr(request.state, 'payment_user', None)
+    if not isinstance(user, User):
+        raise LookupError('payment_user did not run for this request')
+    if not isinstance(user.id, str) or not user.id.strip():
+        raise ValueError('the user has no valid ID')
+    return f'user-v1:{user.id}'
+
+
+@app.post('/payments')
+@idempotent(storage_backend=redis_backend, key_ttl=24 * 60 * 60, key_scope=user_scope)
+async def create_payment(request: Request, user: User = Depends(payment_user)):
+    return {'status': 'paid', 'user': user.id}
+```
+
+`get_current_user` 也可以自己设置 `request.state`，但用 `app.dependency_overrides[get_current_user]` 替换它的测试就会跳过这一步，它们带有键的请求会得到 `500`。包装它的依赖项（例如 `payment_user`）在这些覆盖下仍能正常工作。如果端点用 `Security(get_current_user, scopes=[...])` 获取用户（这是 OAuth2 的 scope，与 `key_scope` 无关），请让包装它的依赖项以相同的 scopes 使用 `Security`，并且不要再添加不带这些 scopes 的 `get_current_user` 依赖项：否则 FastAPI 会对每个请求认证两次。
+
+这个函数只能有 `Request` 这一个参数（另外可以有 `*args` 和 `**kwargs`），否则 `@idempotent` 在应用时就会抛出 `TypeError`。其他参数无论默认值或标注是什么，只要没有被 `functools.partial` 绑定，一律不接受：FastAPI 不会解析这些参数，所以其中的 `Depends(...)`、`Header()` 或 Pydantic 的 `Field()` 对每个请求都会保持同一个值，范围也会随之相同。经过 `functools.wraps` 包装的函数、绑定方法（bound method）及其 `__call__`，以及对象的 `__call__` 也是如此：idemptx 会沿着调用找到实际运行的函数，并从它的代码读取参数，不会读取或求值任何标注，也不会运行你的其他代码，例如 `property` 或 `__repr__`。无法继续追踪的调用会被拒绝：用 C 编写的函数或其他可调用对象，例如 `len`、`lru_cache` 的包装器，或者 `operator.call` 和 `Context.run`，后两者会把 `Request` 转交给 idemptx 无法检查的代码（`operator.attrgetter`、`itemgetter` 和 `methodcaller` 除外，它们只接收 `Request`）；由 `property` 计算出来的 `__call__`；重写了 `__call__` 的 `partial` 子类；被设为类的 `__call__` 的 `partial`（请改写成 `staticmethod(partial(...))`）；以及绕回自身的调用、需要超过 64 步的调用（途中每个 partial、方法、对象和包装器，以及最终到达的函数，各算一步），或者绑定超过 256 个参数的调用。如果要通过这些对象调用函数，请在你自己编写的函数里进行这次调用。如果要给函数其他值（例如前缀），不要写成带默认值的参数：`def user_scope(request, prefix='user-v1')` 会被拒绝。请改为在闭包（closure）里定义函数，例如由 `def make_scope(prefix)` 定义并返回它；或者用 `functools.partial` 绑定这个值，绑定其他参数后只留下一个位置给 `Request`：按关键字绑定，例如对 `def scope(request, prefix)` 使用 `partial(scope, prefix='user-v1')`；按位置绑定，例如对 `def scope(prefix, request)` 使用 `partial(scope, 'user-v1')`（位于 `Request` 之前的参数只能按位置绑定）；或者在 Python 3.14 及以后，在占住 `Request` 位置的 `functools.Placeholder` 之后按位置绑定，例如对 `def scope(request, prefix)` 使用 `partial(scope, Placeholder, 'user-v1')`。`partial` 必须绑定 `Request` 以外的每一个参数，而且绑定的值不能是 `Depends(...)`、`Header()` 或其他 FastAPI 会解析的值。
+
+使用 Starlette 的 `AuthenticationMiddleware` 时，函数可以读取 `request.user`。请检查用户已经通过认证并且有 ID：匿名请求的用户是 `UnauthenticatedUser`，它的 `display_name` 是 `''`，因此 `f'user-v1:{request.user.display_name}'` 会让每个匿名请求都得到相同的范围 `'user-v1:'`。
+
+```python
+from fastapi import HTTPException
+from starlette.authentication import SimpleUser
+
+
+def require_user(request: Request) -> None:
+    if not request.user.is_authenticated:
+        raise HTTPException(status_code=401)
+
+
+async def user_scope(request: Request) -> str:
+    user = request.user
+    if not user.is_authenticated or not isinstance(user, SimpleUser) or not user.username.strip():
+        raise LookupError('no authenticated user')
+    return f'user-v1:{user.username}'  # the user's ID, as your AuthenticationBackend sets it
+
+
+@app.post('/orders', dependencies=[Depends(require_user)])
+@idempotent(storage_backend=redis_backend, key_scope=user_scope)
+async def create_order(request: Request):
+    return {'status': 'created'}
+```
+
+在默认的签名检查（`validate_signature=True`）下，并且已调用 `install_exception_handlers(app)` 时，请求的处理方式如下：
+
+| 请求 | 结果 |
+|---|---|
+| 没有 `Idempotency-Key` | 不调用 `key_scope`。`required=True` 时返回 `400`；`required=False` 时执行端点，不加锁也不缓存。 |
+| `key_scope` 抛出 `HTTPException` | 该异常的响应，例如带有 `WWW-Authenticate` 响应头的 `401`，idemptx 的日志中不会有任何记录。请求不会读取缓存、获取锁或执行端点。 |
+| `key_scope` 抛出其他异常，或者没有返回有效的范围 | `500`（`RuntimeError`，无论是否使用 `install_exception_handlers`），并在日志中记录一个错误。请求不会读取缓存、获取锁或执行端点。 |
+| `key_scope` 运行期间被取消 | 取消照常生效，idemptx 的日志中不会有任何记录。请求不会读取缓存、获取锁或执行端点。 |
+| 范围和键都与已存储的响应相同 | 重放已存储的响应（`X-Idempotency-Status: hit`）；如果请求的签名与已存储的请求不同，则为 `422`。第一个请求执行期间：`409`，或者在设置了 `wait_timeout` 时等待。 |
+| 范围不同、键相同 | 新请求（`new`）：它不会等待另一个范围的请求，不会与之冲突，也不会重放它。 |
+
+有效的范围是既不是空字符串、也不是只有空白字符，并且能以 UTF-8 编码的字符串：例如含有孤立代理字符（lone surrogate）的字符串就不是。没有使用 `install_exception_handlers` 时，`400`、`409` 和 `422` 都会变成 `500`（参见[错误响应](#-错误响应)）。设置 `validate_signature=False` 时，范围和键都与已存储的响应相同的请求会得到该响应，无论它的签名是什么。
+
+需要注意的事项：
+
+- **重放时不会执行端点**，所以端点函数体中的检查也不会执行。请在依赖项或中间件中对每个请求进行认证和授权，它们在重放时也会运行。否则，权限在此之后被缩减的请求，例如带着已经不能再付款的令牌、并且 `signature_headers=()` 的请求，仍会收到为它的范围存储的响应。
+- **使用经过认证且稳定的身份**。范围决定了请求能收到谁的响应。请从你的认证验证过的信息推导范围，绝不要使用客户端可以随意设置的请求头或参数（在你的应用确认用户属于某个租户之后，就可以使用该租户请求头）。不要使用令牌、电子邮件地址或显示名称，它们会改变或可能被复用：请使用稳定、绝不会分配给其他人的 ID。
+- **宁可失败，也不要共用**。请求没有身份时，请抛出异常。不要把 `None` 或空的 ID 格式化进字符串（`f'user-v1:{None}'` 是有效的范围，而且每个这样的请求都相同），也不要退回到共用的值，例如 `'anonymous'`。
+- **每次尝试都使用相同的范围**。重试必须得到第一次尝试的范围，否则会再次执行端点：不要从尝试之间会变化的东西推导范围，例如令牌、会话 ID 或时间。
+- **标明范围标识的对象，并加上版本**。以身份的种类和版本开头，例如 `user-v1:<id>` 或 `tenant-v1:<id>`，让不同种类的 ID，或者你替换掉的 ID 方案中的 ID，绝不会得到相同的范围。如果范围组合了多个值，请先逐一验证，再以不会产生歧义的方式组合，例如 `json.dumps(['user-v1', tenant_id, user_id])`。
+- **使用 `request.state`，而不是 `ContextVar`**。普通的 `def` 依赖项在工作线程中运行，它设置的 `ContextVar` 在它返回时就会丢失。请通过 `request.state` 传递身份。
+- **不要动请求体**。不要在函数中用 `request.stream()` 或 `request.form()` 读取请求：idemptx 将无法再次读取请求体来计算请求签名。
+- **一个 `Request` 参数**。和任何使用 `@idempotent` 的端点一样，端点需要一个标注为 `Request` 的参数；函数收到的就是那个请求。
+- **挂载的应用**。用 `app.mount(...)` 挂载的子应用不会运行它所挂载到的应用的依赖项（`FastAPI(dependencies=[...])`）：请在子应用或它的路由上声明设置 `request.state` 的依赖项，否则它每个带有键的请求都会得到 `500`。中间件则会覆盖挂载的应用。
+- **除非会阻塞，否则使用 `async def`**。`async def` 函数在事件循环上运行；这种函数的 `partial` 或绑定方法，以及 `__call__` 是这种函数的对象，也都在事件循环上运行：idemptx 是根据调用最终到达的函数的代码来判断这一点的。普通的 `def` 函数在工作线程中运行，每个事件循环同时最多 40 个，与运行普通 `def` 端点和依赖项的线程池相互独立。它无法被中断：即使请求已被取消，它仍会占用其线程直到返回；被 anyio 取消作用域取消的请求，也要到那时才会结束。只读取 `request.state` 或 `request.user` 的函数最好写成 `async def`。如果函数返回可等待对象（awaitable），idemptx 会等待它一次。它返回的 `Task` 或 `Future` 仍归应用所有：即使请求被取消，idemptx 也绝不会取消它。它返回的协程如果在请求被取消时还没有开始，就会被关闭。每个带有键的请求都会运行它，重放也包括在内，所以请让它保持快速并且没有副作用。
+- **隐私**。idemptx 只把范围哈希进键中：它既不会把范围写入日志，也不会存储它。函数失败时（抛出 `HTTPException` 以外的异常，或者没有返回有效的范围；`HTTPException` 会原样到达客户端，也不会记录到日志），idemptx 会在日志中记录一个错误，包含函数的名称、HTTP 方法、路由自身的路径模板、出了什么问题，以及异常或返回值的类型，例如 `key_scope user_scope failed for POST /payments: raised (LookupError)`，但不包含范围、请求的实际路径、异常的消息或它的 traceback。路径模板是路由在它自己的应用中的模板：对于用 `app.mount('/tenants/{tenant}', ...)` 挂载的应用，挂载匹配到的那段路径（例如租户的名称）不会记录到日志。
+
+**配合 `key_scope` 使用 `signature_headers`**：在同一个范围内，签名检查仍然适用，所以除非你有理由更改，请保留默认值 `('authorization', 'cookie')`。使用默认值时，用更新后的访问令牌发送的重试会得到 `422`，和没有 `key_scope` 时一样。如果范围是已认证的用户，你可以去掉 `authorization`，即 `signature_headers=('cookie',)`，让这样的重试改为拿到已存储的响应，但前提是响应可以交给该用户的每一个令牌和会话：重试收到的响应与存储时完全相同，包括响应体和 `Set-Cookie` 响应头，因此权限较少的会话，或者另一台设备上的会话，会收到第一个会话拿到的内容。只有在相同的条件下才去掉 `cookie`，并保留你的响应所依赖的其他任何请求头。
+
+**启用、更改或停用 `key_scope`**：升级 idemptx 但不设置 `key_scope`，不会改变任何键：已升级和未升级的进程共用锁和已存储的响应，所以你可以逐个升级它们。在端点上设置 `key_scope`、更改它的返回值或移除它，都会改变该端点请求的键：在更改之前发送的尝试和在更改之后发送的重试不再共用锁或已存储的响应，所以重试会再次执行端点，即使第一次尝试仍在执行也是如此。idemptx 绝不会用两个键查找同一个请求（不做双重读取）：它无法原子地同时检查两者，而且没有范围的已存储响应并没有记录它属于谁。等待 `lock_ttl` 或 `key_ttl` 过去，也不能让这个更改变得安全：请求在执行期间会一直持有它的锁，而客户端可能在超过 `key_ttl` 之后才重试。因此：
+
+- 同时更改为该端点提供服务的每一个进程，或者对请求进行路由，让同一个操作的所有尝试都到达设置相同的进程：设置不同的进程看不到彼此的锁。
+- 在该端点没有请求正在处理时进行更改，或者在客户端可能重试的期间内，持续把更改之前开始的操作的请求发送到使用旧设置的进程。
+- 如[锁的已知限制](#锁的已知限制)所述，在记录该副作用的系统中也要防止不能发生两次的事情，让再次执行端点的重试无法重复它的副作用：在同一个数据库事务中记录该操作的唯一 ID，或者把该操作的 ID 交给支持幂等键的支付服务商。只有当服务商按与你的范围相同的身份把键分开时，例如每个租户都有自己的服务商账户，才把 `Idempotency-Key` 原样传给它：通过多个租户共用的账户，发送相同键的两个租户会得到同一个操作的结果。否则，请传递一个在租户之间、操作之间都不同，并且每次尝试都相同的 ID，例如 `json.dumps([tenant_id, idempotency_key])`，或者客户端每次尝试都会发送的订单 ID。
+- 变更之前开始的操作沿用它们原来的下游 ID：如果你传给服务商的值会随设置改变，那么无论是启用 `key_scope` 还是再次停用它，这些操作的重试都要继续使用之前的 ID。
+
 ### 锁与并发
 
-- 请求在执行端点之前，先获取其键（HTTP 方法、路径和 `Idempotency-Key`）的锁，获取之后再检查一次缓存，因此如果在此期间已经存储了响应，就会改为重放该响应。
+- 请求在执行端点之前，先获取其键（HTTP 方法、路径和 `Idempotency-Key`，使用 `key_scope` 时再加上它的范围）的锁，获取之后再检查一次缓存，因此如果在此期间已经存储了响应，就会改为重放该响应。
 - 锁属于获取它的那个请求：锁已过期的请求，无法释放或续期接管了这个键的请求所持有的锁，也绝不会覆盖那个请求存储的响应。
 - 如果发现锁在端点开始之前就已过期，端点不会执行：请求会重放已存储的响应，或者在其 `wait_timeout` 结束之前重新获取这个键，否则以 `RequestInProgressException`（409）响应。普通 `def` 端点在获得工作线程时会再检查一次，因为它可能等待过工作线程。
 - 如果请求在端点返回之后、响应存储之前被取消，`on_cache_error` 与存储出错时一样适用。执行中被取消的 `async def` 端点会被中断，锁也会被释放，因此重试会再次执行它。普通 `def` 端点无法在其工作线程中被中断：请求会持有锁，直到端点返回，接着在时限内尝试存储其响应（参见下文“存储失败”），之后才让取消生效。只有响应确实存储了，重试才会重放它；如果无法确认是否存储，即适用 `on_cache_error`。
@@ -178,7 +291,7 @@ memory ≈ responses cached per second × memory per response × key_ttl
 
 ### 日志记录
 
-idemptx 通过 `idemptx` logger 及其下级 logger（`idemptx.decorator`、...）的警告和错误，报告需要注意的情况，例如 `Lost idempotency lock ...`，或者无法存储的响应。如果你的应用没有配置 logging，Python 会通过它的最后兜底处理器（last-resort handler）输出这些消息：只有消息本身，没有时间、级别或 logger 名称。uvicorn 默认的 logging 配置只覆盖 uvicorn 自己的 logger。下面是最简单的配置，请在应用启动时执行：
+idemptx 通过 `idemptx` logger 及其下级 logger（`idemptx.decorator`、...）的警告和错误，报告需要注意的情况，例如 `Lost idempotency lock ...`、无法存储的响应，或者失败的 `key_scope`。如果你的应用没有配置 logging，Python 会通过它的最后兜底处理器（last-resort handler）输出这些消息：只有消息本身，没有时间、级别或 logger 名称。uvicorn 默认的 logging 配置只覆盖 uvicorn 自己的 logger。下面是最简单的配置，请在应用启动时执行：
 
 ```python
 import logging
@@ -319,20 +432,20 @@ async def create_something(request: Request):
 - **Request 参数**：端点需要一个类型注解为 `Request` 的参数，名称无所谓。`async def` 和普通 `def` 端点都受支持（普通函数与在 FastAPI 中一样，在线程池中运行）。
 - **返回值**：你返回的 `Response` 会原样缓存。其他任何值（dict、list、Pydantic 模型）都会由装饰器按 FastAPI 的方式序列化，使用路由的 `response_model`（及其 `response_model_include` / `exclude` / `by_alias` / `exclude_*` 选项）、`response_class` 和 `status_code`。由端点（`response: Response`）或其依赖项在 FastAPI 的临时 `Response` 上设置的状态码、响应头和 cookie，会完全按照 FastAPI 的方式应用，而且在那里设置的 5xx 不会被缓存。为了在端点没有声明那个响应时也能拿到它，装饰器会在 FastAPI 检查的函数签名中加入一个隐藏的仅限关键字参数（`_idemptx_response`，如果端点已经有同名参数，则加上数字后缀）；它不会出现在 OpenAPI schema 中。与 FastAPI 一样，当端点自己返回 `Response` 时，对那个临时响应所做的修改会被忽略。被装饰的函数始终是协程函数（coroutine function），端点是普通 `def` 时也一样，因此直接调用它会返回一个协程。await 这个协程会得到 `Response`；如果在被装饰的函数自身的路由之外调用它，端点返回的值如果不是 `Response`，会被渲染为普通 JSON。例外是 `required=False` 且请求没有 `Idempotency-Key` 的情况：此时端点会在不加锁、也不缓存的情况下执行（参见 `required`），而 await 得到的是端点自己的返回值，原样不变，例如一个 `dict`。
 - **重放的内容**：完全相同的响应体字节、状态码和响应头，并保持原来的顺序（包括重复的响应头，例如多个 `Set-Cookie`）。只有 `Content-Length` 不会存储：它会根据响应体重新计算，并排在存储的响应头之后。`StreamingResponse` 和 `FileResponse` 绝不会被缓存：它们会被直接透传，每个端点记录一次警告，因此重试会再次执行端点。抛出的异常（例如 `HTTPException`）也不会被缓存。
-- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。在响应没有被缓存、或端点抛出异常之后，重试会再次执行端点，因此会重复第一次尝试在失败前已经做过的事，例如一笔确认信息丢失的扣款：如果执行这类变更的服务支持幂等键，请把 `Idempotency-Key` 传给它，或者在记录这项变更的地方去重。
+- **状态码**：默认不缓存 5xx 响应，因此重试会再次执行。请用 `cache_status_codes` 选择要缓存哪些响应，例如 `cache_status_codes=range(200, 300)`，或者用 `range(100, 600)` 缓存全部。在响应没有被缓存、或端点抛出异常之后，重试会再次执行端点，因此会重复第一次尝试在失败前已经做过的事，例如一笔确认信息丢失的扣款：如果执行这类变更的服务支持幂等键，请把 `Idempotency-Key` 传给它，或者在记录这项变更的地方去重。使用 `key_scope` 时，只有当该服务按与范围相同的身份把键分开时，才把键原样传给它（参见“启用、更改或停用 `key_scope`”）。
 - **请求签名**：HTTP 方法、路径、查询参数（按名称排序）、原始请求体，以及 `signature_headers` 中列出的请求头（默认：`('authorization', 'cookie')`）。其他请求头（`User-Agent`、追踪 ID 等）在重试之间可能会变化。设置 `validate_signature=False` 时不计算签名，新的响应也不会带有 `X-Idempotency-Signature`。
-- **用户之间的隔离**：缓存键只由 HTTP 方法、路径和 `Idempotency-Key` 组成，并不包含用户。两个用户发送相同的键时，防止一个用户拿到另一个用户的缓存响应（包括响应体和 `Set-Cookie`，均原样重放）的机制是签名检查，而它只有在凭据位于 `signature_headers` 中时才有效：
+- **用户之间的隔离**：没有 `key_scope` 时，缓存键只由 HTTP 方法、路径和 `Idempotency-Key` 组成，并不包含用户。这时，两个用户发送相同的键时，防止一个用户拿到另一个用户的缓存响应（包括响应体和 `Set-Cookie`，均原样重放）的机制是签名检查，而它只有在凭据位于 `signature_headers` 中时才有效。使用 `key_scope` 时，范围不同的请求绝不会共用缓存的响应，下面的内容只适用于范围相同的请求（参见[用 `key_scope` 按用户或租户隔离键](#用-key_scope-按用户或租户隔离键)）：
   - `Cookie` 包含在默认值中，使基于 cookie 的会话和 `Authorization` 一样得到隔离：其他用户复用该键时会得到 `ConflictRequestException`（配合 `install_exception_handlers` 时为 422），而不是第一个用户的响应。
-  - 代价是：`Cookie` 请求头发生变化的重试（例如第一个响应设置了新的 cookie，或者某个跟踪 cookie 变了）也会得到 `ConflictRequestException`（422）。你可以缩减这个列表，例如 `signature_headers=('authorization',)`，但这样你就必须确保 `Idempotency-Key` 绝不会在用户之间共用（例如由客户端生成随机的键，并且不复用）。
-  - `Authorization` 也有同样的代价：如果客户端在同一个请求的两次尝试之间更新了访问令牌（access token），例如 OAuth 和 JWT 客户端在令牌过期时就会这样做，重试就会带着另一个 `Authorization` 请求头发送，这个重试同样会得到 `ConflictRequestException`（422），即使它来自同一个用户。要避免这种情况，请在令牌仍然有效时，用同一个令牌发送同一个请求的每一次尝试，例如在第一次尝试之前就更新即将过期的令牌，而不是在两次尝试之间更新。把 `authorization` 从 `signature_headers` 中去掉也能避免，但这样就和 `Cookie` 的情况一样，你必须确保 `Idempotency-Key` 绝不会在用户之间共用。
-  - 如果客户端通过其他请求头进行身份验证（API 密钥、租户请求头等），请把它加入 `signature_headers`。空列表或 `validate_signature=False` 完全不提供任何隔离。
-  - 客户端应当为每个操作生成一个随机、不可预测的键，例如 UUID v4。可以预测的键（例如订单号）也可能被另一个客户端以相同的 HTTP 方法和路径使用。使用默认的 `wait_timeout=0` 时，在两个使用相同键的请求中，第二个请求在第一个请求执行期间会得到 `409`。第一个请求的响应存储之后，在它过期（`key_ttl`）之前，如果两者的签名不同且启用了签名验证（`validate_signature`，默认启用），第二个请求就会得到 `422`；否则会向它重放第一个请求已存储的响应。无论哪种情况，第二个请求都不会执行。因此，抢先使用这个键的另一个客户端会让原本要使用这个键的请求无法执行，而较晚使用这个键的客户端，如果签名相同，则可能收到该请求的响应，就和键在用户之间共用时一样。
-  - 不依赖签名的完全隔离，需要让缓存键按用户或租户划分范围，这已计划作为一项单独的功能实现。
+  - 代价是：`Cookie` 请求头发生变化的重试（例如第一个响应设置了新的 cookie，或者某个跟踪 cookie 变了）也会得到 `ConflictRequestException`（422）。你可以缩减这个列表，例如 `signature_headers=('authorization',)`，但这样你就必须确保 `Idempotency-Key` 绝不会在用户之间共用（例如由客户端生成随机的键，并且不复用），或者确保不同的用户通过 `key_scope` 总是具有不同的范围。
+  - `Authorization` 也有同样的代价：如果客户端在同一个请求的两次尝试之间更新了访问令牌（access token），例如 OAuth 和 JWT 客户端在令牌过期时就会这样做，重试就会带着另一个 `Authorization` 请求头发送，这个重试同样会得到 `ConflictRequestException`（422），即使它来自同一个用户。要避免这种情况，请在令牌仍然有效时，用同一个令牌发送同一个请求的每一次尝试，例如在第一次尝试之前就更新即将过期的令牌，而不是在两次尝试之间更新。把 `authorization` 从 `signature_headers` 中去掉也能避免，但这样就和 `Cookie` 的情况一样，你必须确保 `Idempotency-Key` 绝不会在用户之间共用。把 `key_scope` 设为已认证的用户时，不同的用户绝不会共用键；如果已存储的响应可以交给同一个用户的每一个令牌和会话，你可以去掉 `authorization`：重试收到的响应与存储时完全相同，包括 `Set-Cookie`，无论它自己的令牌或会话有哪些权限（参见“配合 `key_scope` 使用 `signature_headers`”）。
+  - 如果客户端通过其他请求头进行身份验证（API 密钥、租户请求头等），请把它加入 `signature_headers`。没有 `key_scope` 时，空列表或 `validate_signature=False` 完全不提供任何隔离。
+  - 客户端应当为每个操作生成一个随机、不可预测的键，例如 UUID v4。可以预测的键（例如订单号）也可能被另一个客户端以相同的 HTTP 方法和路径使用。使用默认的 `wait_timeout=0` 时，在两个使用相同键的请求中，第二个请求在第一个请求执行期间会得到 `409`。第一个请求的响应存储之后，在它过期（`key_ttl`）之前，如果两者的签名不同且启用了签名验证（`validate_signature`，默认启用），第二个请求就会得到 `422`；否则会向它重放第一个请求已存储的响应。无论哪种情况，第二个请求都不会执行。因此，抢先使用这个键的另一个客户端会让原本要使用这个键的请求无法执行，而较晚使用这个键的客户端，如果签名相同，则可能收到该请求的响应，就和键在用户之间共用时一样。使用 `key_scope` 时，只有范围相同的客户端能这样做：范围不同的客户端使用这个键时，会执行它自己的请求。
+  - 如果需要不依赖签名的隔离，请把 `key_scope` 设为你的应用认证过的身份，例如用户或租户：这样范围不同的请求绝不会共用锁或缓存的响应，即使 `signature_headers` 为空或 `validate_signature=False` 也是如此。
 - **从 0.2.x 升级**：0.3.0 不会读取 0.2.x 存储的响应和锁，因此两者绝不能同时处理相同的请求。请按照[更新日志中的升级步骤](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)操作。
 
 ### 锁的已知限制
 
-锁是一种租约：除非持有它的请求及时续期，否则它只存活 `lock_ttl`。idemptx 只在请求的租约有效时才启动端点，但租约无法让端点的副作用恰好只发生一次。如果某件事绝不能发生两次（从银行卡扣款、发货），请同时在存储该副作用的系统中强制保证，例如在同一个数据库事务中对幂等键设置唯一约束，或者使用由该系统检查的 fencing token。
+锁是一种租约：除非持有它的请求及时续期，否则它只存活 `lock_ttl`。idemptx 只在请求的租约有效时才启动端点，但租约无法让端点的副作用恰好只发生一次。如果某件事绝不能发生两次（从银行卡扣款、发货），请同时在存储该副作用的系统中强制保证，例如在同一个数据库事务中对幂等键设置唯一约束（使用 `key_scope` 时，则是对键加上范围中的身份，例如租户 ID，一起设置），或者使用由该系统检查的 fencing token。
 
 - **锁丢失时，第二个请求就会执行**。如果锁在端点执行期间消失，用同一个键重试会在同一时间再次执行端点。以下情况会导致这种结果：Redis 丢失了锁（未开启持久化时重启、故障转移到尚未收到该锁的副本、在 `maxmemory` 下被淘汰）、Redis 无法连接的时间超过锁的剩余存活时间、有其他程序删除了锁，或者进程卡住（长时间暂停、事件循环被阻塞、Redis 连接卡住）太久而来不及续期租约。idemptx 会记录丢失的锁（`Lost idempotency lock ...`），而丢失锁的请求，在另一个请求持有锁或已存储响应时，不会存储自己的响应。要防止 Redis 淘汰锁，参见 [Redis 兼容性](#-redis-兼容性)中的“内存上限与淘汰”。
 - **端点开始前的最后一次检查只在本地进行**。请求在启动端点之前，会向后端确认它的锁。普通 `def` 端点如果之后还要等待工作线程，在获得线程时会再检查一次，但只依据请求自己掌握的信息：它最后一次续期成功的时间，以及是否有某次续期发现锁已不存在。在此期间从 Redis 删除的锁，在那里不会被发现。
