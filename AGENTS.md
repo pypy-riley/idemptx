@@ -97,6 +97,11 @@ FastAPI with anyio 3, uploads nothing and has no `id-token: write`. The upload m
 upload leaves the job's result to its other checks; `codecov.yml` keeps Codecov's statuses informational (see "Coverage"
 in CONTRIBUTING.md).
 
+Every CI job that uses Poetry installs it with Python 3.12, in a virtualenv of its own, gives the project the job's
+Python with `poetry env use`, and runs `scripts/check_filelock.py` in both environments: keep it so in a job you add or
+change, since every filelock release with the fixes for its security advisories needs Python 3.11 (see "CI" in
+CONTRIBUTING.md).
+
 ## Core invariant
 
 The handler must never run twice for the same idempotency key: the same HTTP method, path and `Idempotency-Key`, and,

@@ -44,13 +44,34 @@ jobs:
       IDEMPTX_REQUIRE_REAL_REDIS: '1'
     steps:
       - uses: actions/checkout@v7
+      # As in ci.yml (see its lint job): Poetry runs on Python 3.12, in a virtualenv of its own, and the project on
+      # Python 3.15, set up last, the python on PATH.
       - uses: actions/setup-python@v7
+        id: poetry-python
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-python@v7
+        id: python
         with:
           python-version: '3.15'
       - name: Install Poetry
-        run: python -m pip install 'poetry>=2,<3'
+        env:
+          POETRY_PYTHON: ${{ steps.poetry-python.outputs.python-path }}
+        run: |
+          "$POETRY_PYTHON" -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install 'poetry>=2,<3' 'filelock>=4.3.0' packaging
+          "$RUNNER_TEMP/poetry/bin/python" -I scripts/check_filelock.py
+          # Only the poetry command goes on PATH, not the python and pip of its virtualenv.
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/poetry/bin/poetry" "$RUNNER_TEMP/bin/poetry"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install dependencies
-        run: make install
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          poetry env use "$PYTHON"
+          make install
+          poetry run python -I scripts/check_filelock.py
       # As in ci.yml: install over what Poetry chose, and never run `poetry install` or `poetry sync` afterwards.
       - name: Install the newest FastAPI and redis-py
         run: |

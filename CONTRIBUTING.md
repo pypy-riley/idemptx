@@ -141,6 +141,11 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
+The jobs that use Poetry (Lint, the test jobs and the [redis-py canary](#redis-py-canary)) install it with Python
+3.12, in a virtualenv of its own, whatever Python they test, and give the project their Python with
+`poetry env use`: Poetry needs filelock (see [Development](#development)). In each of them, `scripts/check_filelock.py`
+prints the Python and the filelock of both environments, and fails on a filelock older than 4.3.0.
+
 The ruleset that protects `main` (see [Branches, commits and pull requests](#branches-commits-and-pull-requests))
 requires these 18 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
 `README translations`, `Payments example`, `Test (lowest versions)`, `Build and smoke-test wheel (Python 3.10)`,
