@@ -1961,12 +1961,13 @@ async def test_storing_the_response_after_a_cancellation_gives_up_after_its_time
     monkeypatch, caplog, endpoint, source, on_cache_error
 ):
     caplog.set_level(logging.WARNING, logger='idemptx')
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
 
     async def stall_first_write(info):
         if info.index == 1:  # the backend never answers the write of the cancelled request
+            run_out()  # the time limit for storing runs out once the write is in progress, never before
             await asyncio.Event().wait()
 
     hooked.before['commit_result'] = stall_first_write
@@ -1974,7 +1975,10 @@ async def test_storing_the_response_after_a_cancellation_gives_up_after_its_time
     app = build_work_app(hooked, work, endpoint=endpoint, on_cache_error=on_cache_error)
 
     # The cancelled request is not held hostage by the write, and still ends with its cancellation.
-    result = await cancel_while_work_runs(app, CANCEL_SOURCES[source](), work, 'stuck-write')
+    try:
+        result = await cancel_while_work_runs(app, CANCEL_SOURCES[source](), work, 'stuck-write')
+    finally:
+        run_out()
 
     assert logged(caplog, 'after its request was cancelled')
     if on_cache_error == 'hold_lock':
@@ -2529,11 +2533,12 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
     # backend call waits for one of them, and the second request's lock cleanup, which was still waiting for a thread
     # when its request stopped waiting for it, never starts.
     monkeypatch.setattr(decorator_module, '_BACKEND_THREAD_LIMIT', 2)
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     backend = GatedCommitBackend()
+    limiter = decorator_module._backend_limiter()
     first, second = (decorator_module._storage_key('POST', '/pay', name) for name in ('first', 'second'))
     try:
-        for name in ('first', 'second'):
+        for writes, name in enumerate(('first', 'second'), start=1):
             work = BlockingWork()
             cancel = CANCEL_SOURCES[source]()
             async with client_for(cancel.install(build_work_app(backend, work, endpoint='def'))) as client:
@@ -2543,10 +2548,19 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
                     cancel.cancel(task)
                 finally:
                     work.release.set()
+                # Each time limit runs out once the step it limits is under way, never before: the first request's
+                # lock cleanup has all the time it needs to hold the lock.
+                await wait_until(lambda: backend.writing == writes)  # its write is stuck in its thread
+                assert not task.done()
+                run_out()
+                if name == 'second':
+                    # Its lock cleanup waits for a thread, which the two stuck writes keep.
+                    await wait_until(lambda: limiter.statistics().tasks_waiting == 1)
+                    assert not task.done()
+                    run_out()
                 await ended(task)  # its write is still stuck: the request did not wait for it
                 await cancel.ended_cancelled(task)
         await wait_for_abandoned_tasks()  # the requests' store and lock cleanup tasks
-        limiter = decorator_module._backend_limiter()
         assert limiter.borrowed_tokens == 2  # the two writes still have their threads
         assert backend.writing == 2
 
@@ -2556,6 +2570,7 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
         # Plain-function endpoints have a threadpool of their own, which the stuck writes leave alone.
         assert await anyio.to_thread.run_sync(threading.get_ident) != threading.get_ident()
     finally:
+        run_out()
         backend.release.set()
     assert await asyncio.wait_for(third, STEP_TIMEOUT) is None
     await wait_until(lambda: limiter.borrowed_tokens == 0)  # the writes gave their threads back once they returned
@@ -3028,9 +3043,16 @@ async def test_finished_detached_work_frees_the_context_of_its_request_without_t
 
 # Codex review, round 2, item 2: a response whose rendering outlasts the time limit treats the lock as on_cache_error
 # says, and is not stored once the request has stopped waiting for it.
-def rendering_until(finish: asyncio.Event, rendering: asyncio.Event, *, ignores_cancellation: bool = False):
+def rendering_until(
+    finish: asyncio.Event,
+    rendering: asyncio.Event,
+    *,
+    ignores_cancellation: bool = False,
+    entered: Callable[[], object] | None = None,
+):
     """
     A render_response that renders the first response, then holds it until `finish` is set: a rendering that awaits.
+    It sets `rendering` and calls `entered()`, if given, once the first rendering is in progress.
     """
     render = decorator_module.render_response
 
@@ -3039,6 +3061,8 @@ def rendering_until(finish: asyncio.Event, rendering: asyncio.Event, *, ignores_
         if rendering.is_set():
             return response
         rendering.set()
+        if entered is not None:
+            entered()
         if not ignores_cancellation:
             await finish.wait()
         while not finish.is_set():
@@ -3056,9 +3080,10 @@ async def test_response_still_rendered_when_the_request_stops_waiting_treats_the
     monkeypatch, caplog, source, on_cache_error
 ):
     caplog.set_level(logging.WARNING, logger='idemptx')
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     finish, rendering = asyncio.Event(), asyncio.Event()
-    monkeypatch.setattr(decorator_module, 'render_response', rendering_until(finish, rendering))
+    # The time limit for storing runs out once the rendering is in progress, never before.
+    monkeypatch.setattr(decorator_module, 'render_response', rendering_until(finish, rendering, entered=run_out))
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
     work = BlockingWork()
@@ -3067,6 +3092,7 @@ async def test_response_still_rendered_when_the_request_stops_waiting_treats_the
     try:
         result = await cancel_while_work_runs(app, CANCEL_SOURCES[source](), work, 'slow-render')
     finally:
+        run_out()
         finish.set()
     await wait_for_abandoned_tasks()
 
