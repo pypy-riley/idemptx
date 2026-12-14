@@ -9,6 +9,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
 ### Security
 
 - `@idempotent` did not find the `Idempotency-Key` header, or a header of the request signature (`signature_headers`,
@@ -562,7 +564,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0
