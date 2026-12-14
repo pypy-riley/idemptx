@@ -24,6 +24,7 @@ import urllib.parse
 import uuid
 import weakref
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -1227,16 +1228,25 @@ def recording_statuses(app, statuses: list):
     return recorded
 
 
-def ignoring_cancellation(cancelled: asyncio.Event, finish: asyncio.Event, *, then_complete: bool = False):
+def ignoring_cancellation(
+    cancelled: asyncio.Event,
+    finish: asyncio.Event,
+    *,
+    then_complete: bool = False,
+    entered: Callable[[], object] | None = None,
+):
     """
     A HookedBackend hook that holds the first call it sees until `finish` is set, even once it is cancelled, as a
-    backend client that cleans up after a cancellation can: it sets `cancelled` when it is. Then the call raises the
-    cancellation, or, with `then_complete`, goes through as if it had not been cancelled.
+    backend client that cleans up after a cancellation can: it calls `entered()`, if given, once the call is in
+    progress, and sets `cancelled` when it is cancelled. Then the call raises the cancellation, or, with
+    `then_complete`, goes through as if it had not been cancelled.
     """
 
     async def hook(info):
         if info.index != 1:
             return
+        if entered is not None:
+            entered()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
@@ -1246,6 +1256,21 @@ def ignoring_cancellation(cancelled: asyncio.Event, finish: asyncio.Event, *, th
                 raise
 
     return hook
+
+
+def time_limits_run_out_on_demand(monkeypatch) -> Callable[[], None]:
+    """
+    Makes the time limits of the steps that end a request (_CLEANUP_TIMEOUT, see _wait_shielded) run out when the
+    returned function is called, never on their own, however slowly the machine runs: the decorator measures time with
+    a FakeClock that stands still until then (its only other use of time.monotonic is the deadline of wait_timeout,
+    which the tests that use this leave at 0). Meanwhile, a request that waits for such a step checks the clock again
+    every _CLEANUP_TIMEOUT seconds, made short here. Call the function in a `finally` as well: a request still waiting
+    when the test fails then stops waiting.
+    """
+    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    clock = FakeClock()
+    monkeypatch.setattr(decorator_module, 'time', SimpleNamespace(monotonic=clock))
+    return partial(clock.advance, decorator_module._CLEANUP_TIMEOUT)
 
 
 async def wait_for_abandoned_tasks() -> None:
@@ -2197,12 +2222,13 @@ async def test_request_stops_waiting_for_a_write_that_ignores_being_cancelled(
     monkeypatch, caplog, source, on_cache_error
 ):
     caplog.set_level(logging.WARNING, logger='idemptx')
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
     write_cancelled = asyncio.Event()
     finish = asyncio.Event()
-    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish)
+    # The time limit for storing runs out once the write is in progress, never before.
+    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, entered=run_out)
     work = BlockingWork()
     app = build_work_app(hooked, work, endpoint='def', on_cache_error=on_cache_error)
 
@@ -2212,6 +2238,7 @@ async def test_request_stops_waiting_for_a_write_that_ignores_being_cancelled(
         assert write_cancelled.is_set()
         assert decorator_module._abandoned_tasks
     finally:
+        run_out()
         finish.set()
     await wait_for_abandoned_tasks()
 
@@ -2228,12 +2255,12 @@ async def test_request_stops_waiting_for_a_write_that_ignores_being_cancelled(
 @pytest.mark.parametrize('source', [None, *CANCEL_SOURCES])
 async def test_request_stops_waiting_for_a_lock_release_that_ignores_being_cancelled(monkeypatch, caplog, source):
     caplog.set_level(logging.WARNING, logger='idemptx')
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
-    release_cancelled = asyncio.Event()
+    releasing, release_cancelled = asyncio.Event(), asyncio.Event()
     finish = asyncio.Event()
-    hooked.before['release_lock'] = ignoring_cancellation(release_cancelled, finish)
+    hooked.before['release_lock'] = ignoring_cancellation(release_cancelled, finish, entered=releasing.set)
     work = BlockingWork(fails=True)  # nothing to store: the lock is released
     app = build_work_app(hooked, work, endpoint='def')
     cancel = None if source is None else CANCEL_SOURCES[source]()
@@ -2247,6 +2274,11 @@ async def test_request_stops_waiting_for_a_lock_release_that_ignores_being_cance
                     cancel.cancel(task)
             finally:
                 work.release.set()
+            # The heartbeat has stopped and the release is in progress, however long that took: the request still
+            # waits for it until its time limit runs out, now.
+            await wait_for(releasing)
+            assert not task.done()
+            run_out()
             await ended(task)
             if cancel is None:
                 assert task.result().status_code == 503
@@ -2256,6 +2288,7 @@ async def test_request_stops_waiting_for_a_lock_release_that_ignores_being_cance
             assert running_heartbeats() == []
             retry = await asyncio.wait_for(send(client, 'release-ignores-cancel'), STEP_TIMEOUT)
     finally:
+        run_out()
         finish.set()
     await wait_for_abandoned_tasks()
 
@@ -2274,7 +2307,7 @@ async def test_write_that_completes_after_the_request_stopped_waiting_never_over
     # through later. commit_result checks the lock token, so it stores the response only while the lock is still this
     # request's, or once the key has neither a lock nor a stored response: when it held the lock, a retry meanwhile got
     # 409; when it released it, a retry ran the endpoint again, and the late write stores nothing over its response.
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
     write_cancelled = asyncio.Event()
@@ -2284,7 +2317,8 @@ async def test_write_that_completes_after_the_request_stopped_waiting_never_over
     async def record_commit(info):
         commits.append((info.index, info.result))
 
-    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, then_complete=True)
+    # The time limit for storing runs out once the write is in progress, never before.
+    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, then_complete=True, entered=run_out)
     hooked.after['commit_result'] = record_commit
     work = BlockingWork()
     app = build_work_app(hooked, work, endpoint='def', on_cache_error=on_cache_error)
@@ -2292,6 +2326,7 @@ async def test_write_that_completes_after_the_request_stopped_waiting_never_over
     try:
         result = await cancel_while_work_runs(app, ScopeCancel(), work, 'late-write')
     finally:
+        run_out()
         finish.set()
     await wait_for_abandoned_tasks()
     async with client_for(app) as client:
@@ -2315,7 +2350,7 @@ async def test_write_that_completes_after_its_request_released_the_lock_is_store
     # Codex review, round 2, item 4: with release_lock the request gives its lock back, then the write it stopped
     # waiting for goes through before any retry. The key has neither a lock nor a stored response, so commit_result
     # stores it, and the retry replays it.
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
+    run_out = time_limits_run_out_on_demand(monkeypatch)
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
     write_cancelled = asyncio.Event()
@@ -2325,7 +2360,8 @@ async def test_write_that_completes_after_its_request_released_the_lock_is_store
     async def record_commit(info):
         commits.append((info.index, info.result))
 
-    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, then_complete=True)
+    # The time limit for storing runs out once the write is in progress, never before.
+    hooked.before['commit_result'] = ignoring_cancellation(write_cancelled, finish, then_complete=True, entered=run_out)
     hooked.after['commit_result'] = record_commit
     work = BlockingWork()
     cancel = ScopeCancel()
@@ -2348,6 +2384,7 @@ async def test_write_that_completes_after_its_request_released_the_lock_is_store
             await wait_for_abandoned_tasks()
             retry = await send(client, 'late-write-first')
     finally:
+        run_out()
         finish.set()
 
     assert commits == [(1, True)]
