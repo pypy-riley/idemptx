@@ -114,13 +114,33 @@ _current_detached: ContextVar['_DetachedState | None'] = ContextVar('idemptx_det
 DEFAULT_SIGNATURE_HEADERS: tuple[str, ...] = ('authorization', 'cookie')
 
 
+def _header_values(request: Request, name: str) -> list[str]:
+    """
+    The values of the request header `name`, one for each of its lines, in their order, whatever the case of the names
+    of those lines.
+
+    ASGI asks for lowercase request header names but does not require them, so a server or a middleware may give a line
+    whose name is not lowercase, and the lookups of Starlette's `request.headers` match lowercase names only. Lines are
+    read from `request.headers.raw`, the lines `request.headers` reads, and each line it finds is found here as well, so
+    a request whose header names are all lowercase gets exactly what `request.headers.getlist(name)` gives.
+    """
+    wanted = name.lower().encode('latin-1')
+    return [
+        value.decode('latin-1')
+        for line_name, value in request.headers.raw
+        # `line_name == wanted` is how request.headers matches a line.
+        if line_name == wanted or (isinstance(line_name, bytes) and line_name.lower() == wanted)
+    ]
+
+
 def hash_request(request: Request, body: bytes, headers: Iterable[str] = DEFAULT_SIGNATURE_HEADERS) -> str:
     """
     Generates a signature of the request: its method, path, query parameters sorted by name, the values of the
-    given headers (names are case-insensitive) and the raw body bytes.
+    given headers (names are case-insensitive, in `headers` and in the request's header lines alike; each header's
+    values in the order of its lines) and the raw body bytes.
     """
     query = sorted(request.query_params.multi_items(), key=itemgetter(0))
-    header_values = [[name, request.headers.getlist(name)] for name in sorted({name.lower() for name in headers})]
+    header_values = [[name, _header_values(request, name)] for name in sorted({name.lower() for name in headers})]
     metadata = json.dumps([request.method, request.url.path, query, header_values], separators=(',', ':'))
 
     digest = hashlib.sha256(metadata.encode())
@@ -1449,7 +1469,7 @@ def idempotent(
         'lock or a cached response. A coroutine function runs on the event loop, a plain function in a worker thread. '
         'An HTTPException it raises is passed on; if it raises anything else, or returns anything but a str that is '
         'not blank and can be encoded as UTF-8, the request fails with a 500. Either way the backend and the endpoint '
-        'are not called. Default: None, no scope: keys are the same as in idemptx 0.3.0.',
+        'are not called. Default: None, no scope: keys are computed as in idemptx 0.3.0.',
     ] = None,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]:
     """
@@ -1463,9 +1483,12 @@ def idempotent(
     A request is stored under its HTTP method, path and ``Idempotency-Key``, and with ``key_scope`` also under the
     scope that ``key_scope(request)`` returns (see ``KeyScope``), so that two users or tenants who send the same key
     each run the endpoint and get their own response. ``key_scope`` is called once per request that has an
-    ``Idempotency-Key``, after the check for a missing key and before the request signature is computed. Without
-    ``key_scope``, keys are byte for byte those of idemptx 0.3.0, so responses and locks stored before the upgrade are
-    still found.
+    ``Idempotency-Key``, after the check for a missing key and before the request signature is computed. The key is the
+    value of the request's first ``Idempotency-Key`` line, and the signature has the value of each line of the headers
+    in ``signature_headers``, whatever the case of their names. Without ``key_scope``, the storage key of a method,
+    path and key is byte for byte that of idemptx 0.3.0. idemptx 0.3.x and 0.4.0 found these headers under lowercase
+    names only: after an upgrade from them, a request whose header names are all lowercase keeps its key and signature,
+    and finds the responses and locks stored before, but one with a name in another case may not (see the changelog).
 
     Raises:
         TypeError: at decoration time if signature_headers is a string, or if key_scope is not None and not a function
@@ -1524,7 +1547,9 @@ def idempotent(
                     '(any name, e.g. "request: Request") to your FastAPI route function.'
                 )
 
-            idempotency_key = request.headers.get('Idempotency-Key')
+            # The first line, whatever the case of its name: with lowercase names only, what request.headers.get gives.
+            keys = _header_values(request, 'Idempotency-Key')
+            idempotency_key = keys[0] if keys else None
             if not idempotency_key:
                 if required:
                     raise MissingKeyException('Missing Idempotency-Key')

@@ -411,14 +411,20 @@ if a response may go to every token and session of that user: the retry receives
 and `Set-Cookie` headers included, so a session with fewer permissions, or on another device, would receive what the
 first one got. Leave `cookie` out only on the same condition, and keep any other header that your responses depend on.
 
-**Turning `key_scope` on, changing it or turning it off.** Upgrading idemptx without setting `key_scope` changes no
-key: processes with and without the upgrade share locks and stored responses, so you can upgrade them one at a time.
-Setting `key_scope` on an endpoint, changing what it returns or removing it changes the keys of that endpoint's
-requests: an attempt sent before the change and its retry after it no longer share a lock or a stored response, so the
-retry runs the endpoint again, even while the first attempt is still running. idemptx never looks a request up under
-both keys (no dual reads): it cannot check both atomically, and a response stored without a scope does not record whose
-it was. Waiting for `lock_ttl` or `key_ttl` to pass does not make the change safe either: a request keeps its lock for
-as long as it runs, and a client may retry later than `key_ttl`. So:
+**Turning `key_scope` on, changing it or turning it off.** When upgrading from 0.3.x or 0.4.0 to 0.4.1 with `key_scope`
+unset and other options unchanged, requests whose header names are all lowercase keep their storage keys and signatures:
+processes with and without the upgrade share locks and stored responses for such requests, so you can upgrade them one
+at a time. Before 0.4.1, idemptx found the `Idempotency-Key` and the headers in `signature_headers` under lowercase
+names only: if a server or a middleware gives your application names in another case, read [Upgrading from
+0.4.0](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040) before you upgrade. An upgrade
+from 0.2.x is different: 0.3.0 and later do not read the responses and locks that 0.2.x stored, so follow the [upgrade
+steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x) before
+deploying. Setting `key_scope` on an endpoint, changing what it returns or removing it changes the keys of that
+endpoint's requests: an attempt sent before the change and its retry after it no longer share a lock or a stored
+response, so the retry runs the endpoint again, even while the first attempt is still running. idemptx never looks a
+request up under both keys (no dual reads): it cannot check both atomically, and a response stored without a scope does
+not record whose it was. Waiting for `lock_ttl` or `key_ttl` to pass does not make the change safe either: a request
+keeps its lock for as long as it runs, and a client may retry later than `key_ttl`. So:
 
 - Change every process that serves the endpoint together, or route requests so that all attempts of an operation reach
   processes with the same setting: processes with different settings do not see each other's locks.

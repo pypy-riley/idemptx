@@ -112,9 +112,18 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
-Without `key_scope`, storage keys and Redis key names must stay byte-for-byte those of idemptx 0.3.0, so that
-processes of different versions share locks and responses and stored responses still replay after an upgrade.
+Without `key_scope`, the storage key and the Redis key names of a method, path and `Idempotency-Key` value (the value
+that `@idempotent` reads from the request) must stay byte-for-byte those of idemptx 0.3.0, so that processes of
+different versions share locks and responses and stored responses still replay after an upgrade.
 `tests/test_storage_keys.py` pins them: never change its expected values to make a change pass.
+
+`@idempotent` reads the `Idempotency-Key` and the headers of the signature from the request's header lines whatever the
+case of their names (`_header_values` in `src/idemptx/decorator.py`), never with `request.headers.get` or `getlist`,
+which find lowercase names only: a line that a server or a middleware gives with another case, which ASGI allows for
+request headers, must neither leave the request without its key nor leave its credentials out of the signature. The key
+is the value of the first line, and the signature has the value of each line, in their order, so that a request whose
+header names are all lowercase keeps the storage key and the signature of idemptx 0.4.0. `COMPATIBLE_REQUESTS` in
+`tests/test_request_headers.py` pins both: never change its expected values to make a change pass.
 
 ## Code style
 
