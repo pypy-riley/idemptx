@@ -30,6 +30,19 @@ cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, a
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
 
+Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11:
+install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. idemptx itself can
+still be developed on Python 3.10: to give its environment that Python, run `poetry env use python3.10` before
+`make install`.
+
+`.pre-commit-config.yaml` runs Ruff's linter and formatter on the files of each commit, once you turn its hooks on
+with `poetry run pre-commit install`. The hooks are optional, and `make install` installs pre-commit, which needs
+filelock as well, on Python 3.11 and later only. On Python 3.10, either install pre-commit with Python 3.11 or later,
+for instance `pipx install --python python3.11 pre-commit`, then run `pre-commit install`, or do without the hooks and
+run `make lint` and `make format` yourself. A Poetry environment set up on Python 3.10 before pre-commit was limited
+to Python 3.11 still holds filelock, pre-commit and virtualenv, which `make install` leaves in place: recreate the
+environment, or run `poetry lock` and then `poetry sync`, which removes the packages that the lock file does not list.
+
 ### Type checking
 
 idemptx ships `py.typed`, so its annotations are part of its public API. The files in `tests/typing/` show what a
@@ -127,6 +140,11 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   to their newest versions, so only this job runs anyio 3. Unlike them, it does not upload its coverage to Codecov.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
+
+The jobs that use Poetry (Lint, the test jobs and the [redis-py canary](#redis-py-canary)) install it with Python
+3.12, in a virtualenv of its own, whatever Python they test, and give the project their Python with
+`poetry env use`: Poetry needs filelock (see [Development](#development)). In each of them, `scripts/check_filelock.py`
+prints the Python and the filelock of both environments, and fails on a filelock older than 4.3.0.
 
 The ruleset that protects `main` (see [Branches, commits and pull requests](#branches-commits-and-pull-requests))
 requires these 18 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,

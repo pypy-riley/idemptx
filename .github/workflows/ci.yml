@@ -24,13 +24,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # Every job that uses Poetry runs it on Python 3.12, in a virtualenv of its own, whatever Python the job tests:
+      # Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11.
+      # `poetry env use` then gives the project the job's Python, here 3.12 as well. check_filelock.py shows the Python
+      # and the filelock of each of the two environments, and fails on a filelock older than 4.3.0; it compares versions
+      # with packaging, which Poetry needs as well.
       - uses: actions/setup-python@v7
+        id: python
         with:
           python-version: '3.12'
       - name: Install Poetry
-        run: python -m pip install 'poetry>=2,<3'
+        env:
+          POETRY_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          "$POETRY_PYTHON" -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install 'poetry>=2,<3' 'filelock>=4.3.0' packaging
+          "$RUNNER_TEMP/poetry/bin/python" -I scripts/check_filelock.py
+          # Only the poetry command goes on PATH, not the python and pip of its virtualenv.
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/poetry/bin/poetry" "$RUNNER_TEMP/bin/poetry"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install dependencies
-        run: make install
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          poetry env use "$PYTHON"
+          make install
+          poetry run python -I scripts/check_filelock.py
       - name: Ruff
         run: make lint
       - name: Mypy
@@ -115,13 +135,34 @@ jobs:
       IDEMPTX_REQUIRE_REAL_REDIS: '1'
     steps:
       - uses: actions/checkout@v7
+      # As in the lint job: Poetry runs on Python 3.12, the project on the job's Python. The one set up last is the
+      # python on PATH.
       - uses: actions/setup-python@v7
+        id: poetry-python
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-python@v7
+        id: python
         with:
           python-version: ${{ matrix.python }}
       - name: Install Poetry
-        run: python -m pip install 'poetry>=2,<3'
+        env:
+          POETRY_PYTHON: ${{ steps.poetry-python.outputs.python-path }}
+        run: |
+          "$POETRY_PYTHON" -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install 'poetry>=2,<3' 'filelock>=4.3.0' packaging
+          "$RUNNER_TEMP/poetry/bin/python" -I scripts/check_filelock.py
+          # Only the poetry command goes on PATH, not the python and pip of its virtualenv.
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/poetry/bin/poetry" "$RUNNER_TEMP/bin/poetry"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install dependencies
-        run: make install
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          poetry env use "$PYTHON"
+          make install
+          poetry run python -I scripts/check_filelock.py
       # Poetry resolves one set of versions for all of python = "^3.10", so `make install` gives every Python the
       # newest versions that still support 3.10. Install this job's versions over them with pip, and never run
       # `poetry install` or `poetry sync` afterwards, which would put Poetry's back.
@@ -219,13 +260,33 @@ jobs:
       LOWEST: redis==4.5.5 fastapi==0.110.1 starlette==0.37.2 anyio==3.7.1
     steps:
       - uses: actions/checkout@v7
+      # As in the lint job: Poetry runs on Python 3.12, the project on Python 3.10, set up last, the python on PATH.
       - uses: actions/setup-python@v7
+        id: poetry-python
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-python@v7
+        id: python
         with:
           python-version: '3.10'
       - name: Install Poetry
-        run: python -m pip install 'poetry>=2,<3'
+        env:
+          POETRY_PYTHON: ${{ steps.poetry-python.outputs.python-path }}
+        run: |
+          "$POETRY_PYTHON" -m venv "$RUNNER_TEMP/poetry"
+          "$RUNNER_TEMP/poetry/bin/python" -m pip install 'poetry>=2,<3' 'filelock>=4.3.0' packaging
+          "$RUNNER_TEMP/poetry/bin/python" -I scripts/check_filelock.py
+          # Only the poetry command goes on PATH, not the python and pip of its virtualenv.
+          mkdir "$RUNNER_TEMP/bin"
+          ln -s "$RUNNER_TEMP/poetry/bin/poetry" "$RUNNER_TEMP/bin/poetry"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install dependencies
-        run: make install
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          poetry env use "$PYTHON"
+          make install
+          poetry run python -I scripts/check_filelock.py
       # As in the test jobs: never run `poetry install` or `poetry sync` afterwards.
       - name: Install the lowest versions
         run: |
