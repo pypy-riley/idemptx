@@ -82,7 +82,7 @@ class BlockingScope:
     - 'async': a coroutine function, held at an await that a cancellation interrupts;
     - 'async-thread': a coroutine function that waits in the threadpool, which anyio does not interrupt;
     - 'def-coroutine': a plain function, held in its worker thread, that then returns a coroutine (kept in
-      `coroutines`) that returns the result;
+      `coroutines`, in the order of the calls) that returns the result;
     - 'def-waiting-coroutine': a plain function that returns at once a coroutine that waits in the threadpool.
     """
 
@@ -139,11 +139,13 @@ class BlockingScope:
         return await run_in_threadpool(self._blocking, request)
 
     def _returning_a_coroutine(self, request: Request):
-        first = self._enter()
-        if first:
+        # The coroutine is made and kept before the call can be held, so that `coroutines` follows the order of the
+        # calls, however late the worker thread of the first one goes on once it is released.
+        coroutine = self._later(request, self.calls == 0)
+        self.coroutines.append(coroutine)
+        if self._enter():
             self._hold()
-        self.coroutines.append(self._later(request, first))
-        return self.coroutines[-1]
+        return coroutine
 
     def _returning_a_waiting_coroutine(self, request: Request):
         return run_in_threadpool(self._blocking, request)
