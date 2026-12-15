@@ -22,17 +22,37 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
   flags of the function the call ends in: the decorator must not tell that itself (no `inspect.iscoroutinefunction` or
   unwrapping of partials on `key_scope`). It runs no code of the application: no annotation, property, `__repr__`,
   `__hash__` or `__eq__`.
-- `src/idemptx/coalescing.py`: the `@coalesce` decorator, which lets concurrent identical GET and HEAD requests
-  without an `Idempotency-Key` share one run of the endpoint within each event loop (the key of a request, the
-  registry of the requests that wait for one run, handing the run on, what may be shared). It imports the primitives
-  it needs from `decorator.py` rather than having copies of them. `@idempotent` checks, when it is applied, how it is
-  stacked with `@coalesce`, from the private attributes each sets on its wrapper, read on the function it is applied
-  to and on each function that a `__wrapped__` below it names (`_wrapped_chain`); `@coalesce` checks the same way that
-  it is above neither `@idempotent` nor itself. Attributes are read from each object's own `__dict__`
-  (`_own_attribute`), never through `getattr`, which a Mock answers for any name; a bound method (`types.MethodType`,
-  exactly) holds none itself, so they are read on the function it binds, its `__func__`, as Python reads them.
-  `@idempotent` refuses a method bound from `@coalesce`, whose endpoint it would call without the object the method is
-  bound to.
+- `src/idemptx/coalescing.py`: the `@coalesce` decorator, which lets concurrent identical GET and HEAD requests without
+  an `Idempotency-Key` share one run of the endpoint within each event loop (the key of a request, the registry of the
+  requests that wait for one run, handing the run on, what may be shared), and, with a Redis `storage_backend`, across
+  processes: the operations on Redis and their time limits (`_RedisOps`, `_RedisCall`), the circuit breaker
+  (`_Breaker`), the heartbeat of a claim, closing a generation in Redis before anybody gets its response and publishing
+  its outcome after, and the identity of a route, built from what is known to have one form in every process only
+  (`_type_ident`, an allowlist: a class only if its module holds it under its qualified name, checked again at each
+  request and before each claim (`_found_by_name`), whether a `class` statement or a factory such as `create_model` made
+  it, in a function or not; anything else, such as a class that a `class` statement defines in a function (its qualified
+  name holds `<locals>`), a type alias or a serializer in `Annotated`, makes the route coalesce within each event loop
+  only, never a repr). It imports the primitives it needs from `decorator.py` rather than having copies of them.
+  `@idempotent` checks, when it is applied, how it is stacked with `@coalesce`, from the private attributes each sets on
+  its wrapper, read on the function it is applied to and on each function that a `__wrapped__` below it names
+  (`_wrapped_chain`); `@coalesce` checks the same way that it is above neither `@idempotent` nor itself. Attributes are
+  read from each object's own `__dict__` (`_own_attribute`), never through `getattr`, which a Mock answers for any name;
+  a bound method (`types.MethodType`, exactly) holds none itself, so they are read on the function it binds, its
+  `__func__`, as Python reads them. `@idempotent` refuses a method bound from `@coalesce`, whose endpoint it would call
+  without the object the method is bound to.
+- `src/idemptx/backend/_coalescing.py`: the Redis side of `@coalesce`, private: its keys, Lua scripts and payload
+  format, and its six operations (claim, refresh, release, finish, publish, poll), each a Lua script, in a sync and an
+  async adapter. Keep the two adapters symmetric: a change to one needs the matching change, and test, in the other.
+  Coalescing has no `WATCH`/`MULTI` path: an operation sends EVALSHA and, only when Redis answers NOSCRIPT, SCRIPT LOAD
+  once and EVALSHA once more, one command for each call of the adapter, which checks the operation's `_OpBudget` before
+  it sends it and never goes on to the next on its own: the request starts each of them, once it took a cancellation
+  that is pending (`_RedisOps.run`), and the worker thread of a sync adapter never sends two. It never sends a command
+  again on its own for a reply that did not come. A server that answers that it does not know EVALSHA or SCRIPT
+  (`_NO_SCRIPTING`: an error that starts so, with the name whole, in a pair of quotes, and that of the command just
+  sent; nothing looser) turns the adapter's `lua` off, with a warning logged once, and from then on that backend object
+  coalesces within each event loop only; any other error, `NOPERM` included, is a failure like any other. The adapters
+  neither read nor change the `_scripting_supported` of the backend: the lock's `WATCH`/`MULTI` fallback in
+  `backend/redis.py` is its own.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -150,7 +170,8 @@ header names are all lowercase keeps the storage key and the signature of idempt
 ### Coalescing
 
 `@coalesce` must never hand a request a response it should not get. Any change to its key, its registry, handing the
-run on, its deadlines or what it shares must keep these, and come with tests that prove them under concurrency:
+run on, its deadlines, what it shares, its Redis protocol or its Redis adapters must keep these, and come with tests
+that prove them under concurrency:
 
 - A response never goes to a request with another key. The credentials (every header but those in `ignore_headers`,
   which can never leave out `Authorization`, `Proxy-Authorization`, `Cookie`, `Host` and `X-API-Key`) and the scope of
@@ -171,11 +192,61 @@ run on, its deadlines or what it shares must keep these, and come with tests tha
   `tests/test_coalescing.py`), not by holding the request in a wait of its own, which anyio simply interrupts.
 - Each request has one deadline (`wait_timeout`), checked again when the response is handed out: a request whose
   deadline passed runs the endpoint itself, and its response goes to no one else.
+- With Redis, a response never goes to a request in another namespace, under another `prefix`, on another route identity
+  or another Redis. A request joins a group that claims or follows a generation in Redis only if it would claim that
+  same digest itself (`_may_join`): one whose route can no longer be coalesced across processes (`_Coalescer._remote`: a
+  class of its identity no longer found under its name, or a server found to run no scripts) goes to a group beside it,
+  and each claim, that of a next round included, checks it again (`_claim`). A group of requests in several processes
+  closes in Redis, atomically, before anybody gets its response (FINISH), and its outcome reaches Redis only once it
+  closed, after the response was handed out, over the mark that FINISH left (PUBLISH): if FINISH does not come to a
+  known end, nothing is published, and RELEASE gives the generation up. No generation may be joined and have an outcome
+  to read at once, whichever command of a script fails (Redis does not roll a script back). A request in another process
+  gets the outcome only once a reply sent after it joined confirmed it (a claim that follows, or a poll that says
+  'pending'; 'closed' confirms nobody). This rests on Redis never handing out a generation number twice: a Redis whose
+  state goes back in time is a documented exception, not a case to guard against.
+- A failure of Redis never makes a request fail, nor answers with an error of `@coalesce` (no `503`): every operation
+  goes through `_RedisOps.run`, which returns a reply and never raises, within `_REDIS_OP_TIMEOUT` (for the whole
+  operation, all of its round trips); what fails is coalesced within the event loop instead. The cancellation rule is
+  about what `@coalesce` does, not the endpoint's code. `@coalesce` sees a cancellation, by `Task.cancel()` or by an
+  anyio scope, that arrives while `@coalesce` waits itself (a Redis command, the worker thread of a plain-function
+  endpoint, closing the flight or handing it on) before the request goes on, even before the cancellation has reached
+  the request; a cancellation of an async endpoint goes into the endpoint's code, and `@coalesce` sees it once it comes
+  out of the endpoint (until then, the endpoint runs, a clean-up say, and the heartbeat renews the claim). From then on
+  the request starts no Redis command of its own but RELEASE: no CLAIM, POLL or FINISH, nor the SCRIPT LOAD and the
+  EVALSHA that follow NOSCRIPT. `_RedisOps.run` takes a pending cancellation before each command it starts, and the
+  `_OpBudget` of work that a request stops is stopped the moment the cancellation arrives (`_RedisCall.wait`). The
+  heartbeat renews the claim in a task of its own, and stops once `@coalesce` sees the cancellation: a driver cancelled
+  while a plain-function endpoint runs stops it then (`_Coalescer._cancelled`, through the `on_cancelled` of
+  `_call_endpoint_to_completion`) and never sends FINISH, and a driver cancelled while it closes its flight stops it the
+  same way (the `on_cancelled` of `_RedisOps.run`, from `_finalize`): a heartbeat goes on only while the drive role can
+  still be handed on to another request. Between the moment a cancellation is issued and the moment `@coalesce` sees it
+  (a driver whose wait was over already, and which has not resumed yet), the heartbeat may start a REFRESH, or the
+  SCRIPT LOAD of one, which can still reach Redis: an accepted boundary, harmless, since the RELEASE, or FINISH and
+  PUBLISH, that follows ends the generation as it would have. Don't close it by reading the pending cancellation of
+  another task (`Task.cancelling()` or anyio's internals) or by having the driver run the heartbeat; the
+  `..._harmlessly` tests in `tests/test_coalescing_faults.py` pin that it stays harmless. The response goes to the
+  requests of its event loop, and RELEASE gives the generation up once the flight closed (as when the drive role was
+  handed on too many times). Only a FINISH it had sent already is followed by PUBLISH, as usual, if it came to a known
+  end and another process joined. Two cases are accepted and documented, not guarded against: an endpoint that cancels
+  its own task and then returns, and one that catches the cancellation and raises another exception, which `@coalesce`
+  handles as that exception; don't read `Task.cancelling()` or run the endpoint in a task of its own for them. The reply
+  to a command sent already is still waited for, and applied; a command already handed to redis-py may still reach Redis
+  late, or be sent again by the client's retries, which the scripts allow for. A server that runs no scripts makes
+  coalescing local for its backend object, never an error, and only an answer that it does not know the EVALSHA or
+  SCRIPT just sent says so.
 - Tests of `@coalesce` live in `tests/test_coalescing.py` and `tests/test_coalescing_stacking.py`, with the helpers of
-  `tests/coalescing_helpers.py`. They order every step with events, gates and the hooks of `_Hooks`, never with
+  `tests/coalescing_helpers.py`; those of Redis in `tests/test_coalescing_redis.py` (the adapters, on a real Redis with
+  both protocols and `decode_responses`, and on fakeredis, which runs no scripts), `tests/test_coalescing_two_level.py`
+  (two "processes" in one event loop), `tests/test_coalescing_faults.py` (the breaker, time limits, and faults of the
+  network through `tests/redis_fault_proxy.py`, a proxy for tests only that listens on 127.0.0.1) and
+  `tests/test_coalescing_processes.py` (real processes, with a real Redis only), with the helpers of
+  `tests/coalescing_redis_helpers.py`. They order every step with events, gates and the hooks of `_Hooks`, never with
   `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation sources (and
-  `BaseHTTPMiddleware`); and use the `coalescing_state` fixture, which checks at the end of each test that no group of
-  requests, slot or abandoned task is left over.
+  `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
+  `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
+  scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of each test that no group
+  of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
+  for it (`wait_for_abandoned_tasks`) before asserting what it did.
 
 ## Code style
 
@@ -189,7 +260,7 @@ run on, its deadlines or what it shares must keep these, and come with tests tha
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
 - Don't add `lupa` (or `fakeredis[lua]`) to the dev dependencies: CI checks that it is absent, so that fakeredis
-  exercises the `WATCH`/`MULTI` fallback.
+  exercises the `WATCH`/`MULTI` fallback of the lock, and `@coalesce` on a server that runs no scripts.
 - The package ships `py.typed`, so annotations of the public API are part of it: annotate every public name fully
   (no bare `dict` or `Callable`). `tests/typing/` states what users' type checkers must infer (`assert_type`) and
   report (`# type: ignore[<code>]`); a change to a public signature updates those cases, and `make typecheck` must

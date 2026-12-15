@@ -14,10 +14,12 @@ import types
 from collections.abc import Callable
 from typing import Any
 
+import fakeredis
 import pytest
 from fastapi import FastAPI, Request, Response
 from idemptx import coalesce, coalescing, idempotent, install_exception_handlers
 from idemptx import decorator as decorator_module
+from idemptx.backend import AsyncRedisBackend, RedisBackend
 from idemptx.backend.memory import InMemoryBackend
 from starlette.concurrency import run_in_threadpool
 
@@ -28,6 +30,7 @@ from tests.coalescing_helpers import (
     Watch,
     adding_header_lines,
     apart,
+    hooks_of,
     named,
     together,
 )
@@ -95,6 +98,44 @@ async def test_requests_without_a_key_are_coalesced_without_any_lock_or_cache_op
     assert a.json() == b.json() == {'ran': 'a'}
     assert sum(storage.counts.values()) == 0
     assert coalesced == ['a', 'b']
+
+
+@pytest.mark.asyncio
+async def test_coalesce_on_redis_below_idempotent_claims_for_requests_without_a_key_only(
+    backend, coalesced, monkeypatch
+):
+    if not isinstance(backend, RedisBackend | AsyncRedisBackend):
+        pytest.skip('coalescing across processes needs Redis')
+    monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
+    storage = HookedBackend(backend)
+    spy = type(backend)(backend.redis, prefix=f'{backend.prefix}coalesce-spy:')  # keys apart from those of storage
+    handler = Handler('async')
+    app = FastAPI()
+    install_exception_handlers(app)
+    inner = coalesce(storage_backend=spy, namespace='tests')(endpoint_of(handler))
+    app.add_api_route('/r', idempotent(storage, required=False)(inner), methods=['GET'])
+    sent: list[tuple[str, str]] = []
+    hooks_of(inner).after_redis = lambda op, reply: sent.append((op, reply.kind))
+    async with client_for(app) as client:
+        a, b = await together(handler, Watch(inner), lambda: client.get('/r'), lambda: client.get('/r'))
+        assert (a.json(), b.json()) == ({'ran': 'a'}, {'ran': 'a'})
+        # A real Redis runs the scripts: the run is claimed, then closed. fakeredis runs none: within the event loop.
+        real = not isinstance(backend.redis, fakeredis.FakeRedis | fakeredis.aioredis.FakeRedis)
+        assert sent == ([('claim', 'owner'), ('finish', 'value')] if real else [('claim', 'unsupported')])
+        assert sum(storage.counts.values()) == 0
+        sent.clear()
+        keyed = await named('c', lambda: client.get('/r', headers=KEY))
+    assert (keyed.headers['x-idempotency-status'], keyed.json()) == ('new', {'ran': 'c'})
+    assert sent == [] and coalesced == ['a', 'b'] and handler.calls == ['a', 'c']
+    # A key on a line whose name is not lowercase: @idempotent finds it, and calls the endpoint itself; an empty one,
+    # which it takes for no key, @coalesce finds, and runs the request alone. Neither sends a coalescing operation to
+    # Redis.
+    lines = {'d': [(b'Idempotency-Key', b'k-2')], 'e': [(b'IDEMPOTENCY-KEY', b'')]}
+    async with client_for(adding_header_lines(app, lambda name: lines[name])) as client:
+        mixed = await named('d', lambda: client.get('/r'))
+        empty = await named('e', lambda: client.get('/r'))
+    assert (mixed.headers['x-idempotency-status'], mixed.json(), empty.json()) == ('new', {'ran': 'd'}, {'ran': 'e'})
+    assert sent == [] and coalesced == ['a', 'b', 'e'] and handler.calls == ['a', 'c', 'd', 'e']
 
 
 @pytest.mark.asyncio

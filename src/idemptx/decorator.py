@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Container, Coroutine, Iterable,
 from contextvars import ContextVar, copy_context
 from functools import partial, wraps
 from operator import itemgetter
-from typing import Annotated, Any, Literal, NoReturn, ParamSpec, TypeAlias, cast, overload
+from typing import Annotated, Any, Literal, NoReturn, ParamSpec, Protocol, TypeAlias, cast, overload
 
 import anyio
 import anyio.to_thread
@@ -265,10 +265,10 @@ async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, m
     return await _maybe_await(result)
 
 
-async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
+async def _run_in_backend_thread(func: Callable[[], Any], *, limiter: '_BackendLimiter | None' = None) -> Any:
     """
-    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of the backend limiter (see
-    _backend_limiter) until `func` returns, and returns its result.
+    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of `limiter`, by default the backend
+    limiter (see _backend_limiter), until `func` returns, and returns its result.
 
     anyio.to_thread.run_sync gives its limiter's token back as soon as it stops waiting, which a native Task.cancel()
     makes it do although the thread still runs `func`: a thread cannot be interrupted. A backend that stalls would then
@@ -279,7 +279,7 @@ async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
     If the current task runs work that its request may stop (see _Detached), the call is registered with it until it
     ends (see _DetachedState), so that stopping the work drops the call at once if it has not started.
     """
-    call = _BackendCall(func, _backend_limiter())
+    call = _BackendCall(func, _backend_limiter() if limiter is None else limiter)
     work = _current_detached.get()
     if work is not None:
         work.calls.add(call)
@@ -559,16 +559,23 @@ async def _wait_shielded(task: asyncio.Future[Any], timeout: float | None = None
     return cancellation
 
 
+class _Droppable(Protocol):
+    """A call that stopping the work it was made in drops (see _Detached.stop): _BackendCall, or another of the kind."""
+
+    def drop(self) -> None: ...
+
+
 class _DetachedState:
     """
     The sync backend calls that the task of a _Detached makes, registered while they run (see _run_in_backend_thread),
-    and whether the work was stopped. The task's context holds this, so it holds nothing that holds the task: the
-    context, and whatever the request's context variables hold, is freed with the task, without the cycle collector.
+    or other calls that stopping it drops, and whether the work was stopped. The task's context holds this, so it holds
+    nothing that holds the task: the context, and whatever the request's context variables hold, is freed with the
+    task, without the cycle collector.
     """
 
     def __init__(self) -> None:
         self.stopped = False
-        self.calls: set[_BackendCall] = set()
+        self.calls: set[_Droppable] = set()
 
 
 class _Detached:
@@ -639,7 +646,13 @@ async def _take_pending_cancellation() -> BaseException | None:
 
 
 async def _call_endpoint_to_completion(
-    func: Callable, is_async: bool, args: tuple, kwargs: dict[str, Any], may_start: Callable[[], bool]
+    func: Callable,
+    is_async: bool,
+    args: tuple,
+    kwargs: dict[str, Any],
+    may_start: Callable[[], bool],
+    *,
+    on_cancelled: Callable[[], None] | None = None,
 ) -> tuple[Any, BaseException | None]:
     """
     Calls the endpoint like _call_endpoint, but only while `may_start()` holds when it starts, and does not let a
@@ -663,6 +676,10 @@ async def _call_endpoint_to_completion(
     came from catch its own CancelledError, so a new one would not end there (no 504 from a timeout middleware). If
     the endpoint raised after such a cancellation, even a CancelledError of its own, the cancellation is raised from
     its exception.
+
+    `on_cancelled`, if given, is called on the event loop the moment the request is cancelled while a plain-function
+    endpoint runs in its thread, before the endpoint returns; a cancellation found pending once it returned does not
+    call it, and is returned (or raised) as above.
     """
     if is_async:
         if not may_start():
@@ -693,6 +710,8 @@ async def _call_endpoint_to_completion(
             call.cancel()
             raise
         cancellation = exc
+        if on_cancelled is not None:
+            on_cancelled()
         await _wait_shielded(call)  # a later cancellation adds nothing: this one is re-raised
     else:
         # anyio does not cancel a task whose wait is already over: a cancel scope cancelled just as the endpoint

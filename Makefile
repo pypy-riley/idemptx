@@ -54,6 +54,6 @@ publish: build
 	poetry publish
 
 clean:
-	rm -rf dist .pytest_cache .ruff_cache .coverage coverage.xml htmlcov
+	rm -rf dist .pytest_cache .ruff_cache .coverage .coverage.* coverage.xml htmlcov
 	find . -name '*.pyc' -exec rm -f {} +
 	find . -name '__pycache__' -exec rm -rf {} +

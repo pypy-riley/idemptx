@@ -147,6 +147,22 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | 工作行程 |
 | raw path / raw query string / root path | 原始路徑／原始查詢字串／根路徑 |
 | upstream service | 上游服務 |
+| claim (a run, in Redis) / renew it | 認領／續期 |
+| namespace (`namespace`) | 命名空間（namespace） |
+| pod | pod |
+| poll | 輪詢 |
+| publish (a response, in Redis) | 發布 |
+| close (a run, in Redis) | 關閉 |
+| release (a run, in Redis) | 釋放 |
+| mark (that a closed run leaves in Redis) | 標記 |
+| circuit breaker | 斷路器（circuit breaker） |
+| round trip | 往返 |
+| metadata (of `Annotated`) | 中繼資料（metadata） |
+| type alias | 型別別名 |
+| backend object (one `RedisBackend` instance) | 後端物件 |
+| rolling deploy | 滾動部署 |
+| snapshot | 快照 |
+| edge (proxies, CDNs) | 邊緣（edge） |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -253,6 +269,22 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | 工作进程 |
 | raw path / raw query string / root path | 原始路径／原始查询字符串／根路径 |
 | upstream service | 上游服务 |
+| claim (a run, in Redis) / renew it | 认领／续期 |
+| namespace (`namespace`) | 命名空间（namespace） |
+| pod | pod |
+| poll | 轮询 |
+| publish (a response, in Redis) | 发布 |
+| close (a run, in Redis) | 关闭 |
+| release (a run, in Redis) | 释放 |
+| mark (that a closed run leaves in Redis) | 标记 |
+| circuit breaker | 熔断器（circuit breaker） |
+| round trip | 往返 |
+| metadata (of `Annotated`) | 元数据（metadata） |
+| type alias | 类型别名 |
+| backend object (one `RedisBackend` instance) | 后端对象 |
+| rolling deploy | 滚动部署 |
+| snapshot | 快照 |
+| edge (proxies, CDNs) | 边缘（edge） |
 
 ### Español (`README.es.md`)
 
@@ -360,6 +392,22 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | proceso de trabajo (worker) |
 | raw path / raw query string / root path | ruta sin procesar / cadena de consulta sin procesar / ruta raíz |
 | upstream service | servicio upstream |
+| claim (a run, in Redis) / renew it | reserva, reservar / renovar |
+| namespace (`namespace`) | espacio de nombres (namespace) |
+| pod | pod |
+| poll | consultar, consulta |
+| publish (a response, in Redis) | publicar |
+| close (a run, in Redis) | cerrar |
+| release (a run, in Redis) | liberar / liberación |
+| mark (that a closed run leaves in Redis) | marca |
+| circuit breaker | disyuntor (circuit breaker) |
+| round trip | viaje de ida y vuelta |
+| metadata (of `Annotated`) | metadatos (metadata) |
+| type alias | alias de tipo |
+| backend object (one `RedisBackend` instance) | objeto del backend |
+| rolling deploy | despliegue gradual (rolling deploy) |
+| snapshot | instantánea (snapshot) |
+| edge (proxies, CDNs) | borde (edge) |
 
 ### 日本語 (`README.ja.md`)
 
@@ -469,6 +517,22 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | ワーカープロセス／ワーカー |
 | raw path / raw query string / root path | 生のパス（raw path）／生のクエリ文字列／ルートパス（root path） |
 | upstream service | 上流のサービス |
+| claim (a run, in Redis) / renew it | 確保する／更新する |
+| namespace (`namespace`) | 名前空間（namespace） |
+| pod | Pod |
+| poll | ポーリングする |
+| publish (a response, in Redis) | 書き込む |
+| close (a run, in Redis) | 締め切る |
+| release (a run, in Redis) | 解放 |
+| mark (that a closed run leaves in Redis) | 印 |
+| circuit breaker | サーキットブレーカー（circuit breaker） |
+| round trip | 往復 |
+| metadata (of `Annotated`) | メタデータ（metadata） |
+| type alias | 型エイリアス |
+| backend object (one `RedisBackend` instance) | バックエンドのオブジェクト |
+| rolling deploy | ローリングデプロイ |
+| snapshot | スナップショット |
+| edge (proxies, CDNs) | エッジ（edge） |
 
 ### 한국어 (`README.ko.md`)
 
@@ -578,6 +642,22 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | 워커 프로세스 |
 | raw path / raw query string / root path | 원시 경로 / 원시 쿼리 문자열 / 루트 경로 |
 | upstream service | 업스트림 서비스 |
+| claim (a run, in Redis) / renew it | 선점 / 갱신하다 |
+| namespace (`namespace`) | 네임스페이스(namespace) |
+| pod | 파드(pod) |
+| poll | 폴링하다 |
+| publish (a response, in Redis) | 게시하다 |
+| close (a run, in Redis) | 닫다 |
+| release (a run, in Redis) | 해제 |
+| mark (that a closed run leaves in Redis) | 표시 |
+| circuit breaker | 서킷 브레이커(circuit breaker) |
+| round trip | 왕복 |
+| metadata (of `Annotated`) | 메타데이터(metadata) |
+| type alias | 타입 별칭 |
+| backend object (one `RedisBackend` instance) | 백엔드 객체 |
+| rolling deploy | 롤링 배포 |
+| snapshot | 스냅숏 |
+| edge (proxies, CDNs) | 엣지(edge) |
 
 ### Deutsch (`README.de.md`)
 
@@ -688,3 +768,19 @@ the English term in parentheses. A language may keep more terms in English, as i
 | worker process | Worker-Prozess |
 | raw path / raw query string / root path | roher Pfad / roher Query-String / Root-Pfad |
 | upstream service | Upstream-Dienst |
+| claim (a run, in Redis) / renew it | Claim, beanspruchen / erneuern |
+| namespace (`namespace`) | Namespace |
+| pod | Pod |
+| poll | abfragen (Poll) |
+| publish (a response, in Redis) | veröffentlichen |
+| close (a run, in Redis) | schließen |
+| release (a run, in Redis) | freigeben / Freigeben |
+| mark (that a closed run leaves in Redis) | Markierung |
+| circuit breaker | Circuit Breaker |
+| round trip | Roundtrip |
+| metadata (of `Annotated`) | Metadaten (Metadata) |
+| type alias | Typalias |
+| backend object (one `RedisBackend` instance) | Backend-Objekt |
+| rolling deploy | Rolling Deployment |
+| snapshot | Snapshot |
+| edge (proxies, CDNs) | Rand des Netzes (Edge) |

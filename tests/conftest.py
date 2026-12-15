@@ -154,10 +154,14 @@ def coalescing_state(monkeypatch):
     monkeypatch.setattr(coalescing._Registry, 'unregister', tracked_unregister)
     monkeypatch.setattr(asyncio.BaseEventLoop, 'call_exception_handler', recorded)
     yield state
+    # A task left behind belongs to a loop that is closed now, and never ends: taken out before any check, it fails
+    # this test only, whatever else does.
+    left = set(decorator_module._abandoned_tasks)
+    decorator_module._abandoned_tasks.clear()
     gc.collect()
     assert [context.get('message') for context in state.loop_errors] == []
     for registry in state.registries:
         assert (registry.flights, registry.finishing, dict(registry.slots)) == ({}, {}, {})
     assert [flight for flight in state.flights if not flight.closed] == []
     assert [state.unregistered[flight] for flight in state.flights] == [1] * len(state.flights)
-    assert decorator_module._abandoned_tasks == set()
+    assert left == set()

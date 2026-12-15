@@ -30,6 +30,21 @@ cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, a
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
 
+`@coalesce` across processes runs Lua scripts only: its tests that reach Redis (`tests/test_coalescing_redis.py`,
+`tests/test_coalescing_two_level.py`, `tests/test_coalescing_faults.py`) run on a real server, that of
+`IDEMPTX_TEST_REDIS_URL` or one they start, and are skipped, saying why, without either. On fakeredis, which runs no
+scripts without `lupa`, they test that each process then coalesces its requests within itself only.
+
+`tests/test_coalescing_faults.py` injects the faults of a network with `tests/redis_fault_proxy.py`, a TCP proxy for
+tests only, which listens on 127.0.0.1, on a port of its own, and forwards to that real server. A test points a client
+at `proxy.url` and makes the proxy refuse connections, accept them and answer nothing, hold a command on its way to
+Redis, or lose or hold a reply, of the next command that matches; `proxy.count(...)` says how many commands of a name
+the proxy received. Use it in tests only, never in front of a Redis that something else uses.
+
+`tests/test_coalescing_processes.py` needs `IDEMPTX_TEST_REDIS_URL`, and is skipped without it: it starts three Python
+processes with the `spawn` method, each with a `PYTHONHASHSEED` of its own, so that a route is shown to have the same
+identity in each, and has them coalesce requests through that Redis. Each process takes a second or two to start.
+
 Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11:
 install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. idemptx itself can
 still be developed on Python 3.10: to give its environment that Python, run `poetry env use python3.10` before
@@ -132,7 +147,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
   test and runs `make test-cov` against its Redis server, then uploads the coverage to Codecov (see
   [Coverage](#coverage)). It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
-  fakeredis backends test the `WATCH`/`MULTI` fallback while the real Redis runs the scripts. The job with the newest
+  fakeredis backends test the `WATCH`/`MULTI` fallback of the lock, and `@coalesce` on a server that runs no scripts,
+  while the real Redis runs the scripts. The job with the newest
   Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own Python version.
 - **Test (lowest versions)**: Python 3.10, redis-py 4.5.5, FastAPI 0.110.1, Starlette 0.37.2, anyio 3.7.1 and Redis
   7, pinned with pip and checked before `make test-cov` runs (see

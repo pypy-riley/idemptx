@@ -16,6 +16,29 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `share_status_codes`, `wait_timeout`, `max_in_flight`, `max_response_bytes`.
 - `@idempotent` now refuses to wrap `@coalesce` in the wrong order or around a plain-function endpoint (TypeError when
   applied).
+- `@coalesce(storage_backend=..., namespace=...)`: with a `RedisBackend` or `AsyncRedisBackend`, requests are also
+  coalesced across workers and pods that use the same Redis, `prefix`, `namespace` and route; the request that runs the
+  endpoint closes its run in Redis before it hands the response out (one more step, of at most 100 ms in all), and
+  publishes the response after, if that step succeeded and requests of other processes joined the run; while the state
+  of Redis does not go back in time, a request that arrives once the response went out never gets it (see "Freshness and
+  scope" in the README). Redis failures fall back to per-worker coalescing, never to an error. Once idemptx sees that a
+  request was cancelled (while it waits itself, for Redis, a worker thread or the end of a run; for an `async def`
+  endpoint, once the cancellation comes out of the endpoint), it starts no Redis command for it but the release of a run
+  it claimed (or the publish of a run it had closed already), and stops renewing a claim that no other request can take
+  on: a plain `def` endpoint that runs to its end once its request was cancelled hands its response to the requests of
+  its worker only, and requests of other processes run the endpoint again, possibly while it still runs. The claim is
+  renewed in a task of its own, which stops once idemptx sees the cancellation: a renewal, or the `SCRIPT LOAD` that one
+  needs, that this task starts in between can still reach Redis, before the run is released or closed as usual. An
+  endpoint that cancels its own task and returns, or turns its cancellation into another exception, is handled as what
+  it returns or raises. A route whose response model idemptx cannot encode the same way in every process (a class that
+  its module does not hold under its qualified name, such as one that a `class` statement defines in a function, or one
+  that `create_model` made, in a function or not, and that its module holds under another name, a type alias, a
+  serializer in `Annotated`, a generic model of Pydantic 1) is coalesced within each event loop only; this is checked
+  again for each request and before each claim in Redis, but a class swapped for another under the same name while other
+  processes still run the old one needs a new `namespace`. It needs Redis 7 or 8 with Lua scripting, and the `TYPE`,
+  `STRLEN`, `PTTL` and `TIME` commands on top of those of the backend; it has no `WATCH`/`MULTI` fallback: on a server
+  that does not know `EVALSHA` or `SCRIPT`, a backend object logs a warning once and coalesces within each event loop
+  only, for as long as it is used. An `InMemoryBackend` keeps coalescing within each event loop.
 
 ## [0.4.1] - 2026-12-14
 
