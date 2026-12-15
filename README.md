@@ -969,6 +969,44 @@ follows is what those settings mean for it.
   all gets the fallback, for the lock only: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC`
   transactions run instead. An ACL that denies them (`NOPERM`) is not worked around: the operation raises. *ACL
   permissions* below lists what a Redis user needs. `@coalesce` has no fallback: see its item below.
+
+  The fallback sends the reads and commands of each transaction on the connection that its `WATCH` was sent on, or not
+  at all. When that connection has to connect again in between (the application called `disconnect()` on the client's
+  connection pool, say), idemptx refuses, so that nothing it refused is sent on a new connection, and starts the
+  operation over from the `WATCH`. It starts it over as well when the connection fails during the transaction (a
+  connection error or a timeout, which redis-py raises `WatchError` for while watching). These connection problems count
+  together, three restarts at most: the fourth makes the operation raise `redis.ConnectionError`, a storage failure (see
+  *Storage failures*). A watched key that changed, or a `WatchError` that a response callback of the application raised,
+  does not count: it starts the operation over as often as it happens, as before. That `redis.ConnectionError` does not
+  mean that nothing was written: each `MULTI` ... `EXEC` sent before may have run, under its own `WATCH` and on the
+  connection of that `WATCH`, and only its reply been lost (up to four, one per `WATCH`, when every reply is lost), so
+  the outcome is unknown.
+
+  For the time of a transaction, idemptx sets `connect`, `connect_check_health` and `retry` on its connection object:
+  the connection refuses to connect, and the client's retry policy takes no part, so that redis-py sends no command of
+  the transaction again on its own (from redis-py 5.0.2 on, a client that retries on `WatchError`, or on any exception,
+  sends `MULTI` ... `EXEC` again without the `WATCH` once `EXEC` found a watched key changed). This also changes which
+  errors redis-py turns into a `WatchError` during the transaction: a connection error or a timeout while watching,
+  whatever errors the client's policy lists, so that a reply lost then is a connection problem, which makes the
+  operation start over, even when the client retries on `TimeoutError` only, say. How other errors come out is up to
+  redis-py: a `ValueError` that a response callback of the application raises once `MULTI` ... `EXEC` ran comes out
+  once, and the transaction took effect once. The rest is left to redis-py: the commands that set up a new connection,
+  those of the application's connect callbacks, the `UNWATCH` that ends the transaction, and the client's retry policy
+  once the connection is back in the pool. A `connection_class` of your own must connect through `connect` and
+  `connect_check_health` only, as redis-py's connections do, and let these and `retry` be set on its objects. If they
+  cannot be set, the operation raises `TypeError` before anything of the transaction is sent; a request may hold its
+  lock by then (taken with `SET NX`, which needs no transaction) and fail when it confirms or releases it, and the lock
+  then stays until its `lock_ttl` ends, as for any storage failure.
+
+  Changing the client's retry policy during a transaction is not supported: call `set_retry()` on the client when no
+  lock operation is in progress. `set_retry()` sets the policy on the connections in use too, so that one called during
+  a transaction applies to the rest of it, and stays once it is over. Each refusal still counts, even when the new
+  policy turns it into a `WatchError`, and a watched key that changed may then count as well: the new policy may run
+  into several refusals before it gives control back, each of which counts, so that the operation may give up sooner. A
+  connection that fails (a connection error or a timeout) during the transaction in which the policy changed may not
+  count, though, so that the operation may start over more than three times: the limit of three restarts holds only
+  while the client's settings stay as they are. A new policy that retries every exception without end may keep the
+  operation in the client's own retries, out of idemptx's reach, as that setting does for any command.
 - **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
   `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
   runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for

@@ -167,6 +167,54 @@ is the value of the first line, and the signature has the value of each line, in
 header names are all lowercase keeps the storage key and the signature of idemptx 0.4.0. `COMPATIBLE_REQUESTS` in
 `tests/test_request_headers.py` pins both: never change its expected values to make a change pass.
 
+On a server without Lua scripting, the lock's compare-and-set runs as a `WATCH`/`MULTI`/`EXEC` transaction
+(`_atomically` in `src/idemptx/backend/redis.py`). Its reads and commands go on the connection the `WATCH` was sent on,
+or not at all: a `WATCH` holds on its connection only, and redis-py connects again without raising when that connection
+was dropped (the application calling `disconnect()` on the client's pool, a failed health check), so a read or a
+transaction sent then would go without the compare. From the reply to the `WATCH` until the pipeline resets,
+`_KeepWatchConnection` changes that connection object, and nothing else:
+
+- `connect` and `connect_check_health` raise instead of connecting: every redis-py in the supported range, sync and
+  async, connects through one of them before it sends a command, never to read a reply;
+- `retry` is a policy that sends nothing again (`_RetryNothing`, `_AsyncRetryNothing`), in place of the client's:
+  every redis-py in the range runs each command of a pipeline through the `retry` of its connection, and nothing else
+  retries one. The client's policy must take no part: from redis-py 5.0.2 on, one that retries on `WatchError` or on
+  any exception sends `MULTI` ... `EXEC` again once `EXEC` found a watched key changed, when redis-py no longer
+  watches, so without the `WATCH`, and one that retries without end would loop on the refusal to connect, out of
+  `_atomically`'s reach. Connection errors and timeouts still go through redis-py's failure handler, which raises
+  `WatchError` while watching, whatever errors the client's policy lists, and the policy tells the guard first
+  (`failed`, once per attempt, however many failure handlers the error goes through); any other error, a refusal
+  included, goes through it as it is.
+
+A connection problem starts the operation again from the `WATCH`: a refusal, or a connection that failed during the
+transaction. They count together, at most `_MAX_CONNECTION_PROBLEMS` restarts in an operation, then it raises
+`redis.ConnectionError`. The guard counts them itself (`refused`, `failed`), whatever comes out of the attempt. A retry
+policy that the application sets on the client during the transaction (`set_retry()` sets it on the connections in use
+too) runs the rest of it: it may turn a refusal into a `WatchError`, and may run into several refusals in one attempt,
+each of which counts, but it does not call `failed`, so that a connection that fails in that attempt may not count, and
+the operation may then start over more than `_MAX_CONNECTION_PROBLEMS` times: the limit holds only while the client's
+settings stay as they are. A `WatchError` with no connection problem (a changed key, one that a response callback of the
+application raised) starts over as often as it happens, as it always did. The count is for the whole operation, not for
+problems in a row: one that a successful read reset would never end when only the reply to `MULTI` ... `EXEC` is lost,
+and one that a changed key reset would never end when the two alternate. The error leaves the outcome unknown, never
+"nothing was written": each `MULTI` ... `EXEC` sent before, under its own `WATCH`, may have run and lost its reply,
+which redis-py raises `WatchError` for. How an error or a cancellation once `MULTI` ... `EXEC` was sent comes out is
+redis-py's; it is never taken for a new connection. The pipeline's `reset`, which it wraps on that pipeline object,
+first puts back each attribute that still has the value it set, before the `UNWATCH` and before the connection goes back
+to the pool, so that the reset, the next user of the connection, PubSub, the handshake, the connect callbacks and the
+client's retry policy are redis-py's own; a value set since (a retry policy of `set_retry()`) stays. Changing the retry
+policy during a transaction is not supported (README): the guard still counts each refusal, may miss a connection that
+fails in the attempt in which the policy changed, and keeps the newer value, and a policy that retries every exception
+without end may keep the operation in redis-py's retries. Don't build it on redis-py's connect callbacks: a callback
+that removes itself as it runs makes redis-py skip the next one. Test a change to the fallback with the helpers of that
+section of `tests/test_locking.py` (`drop_connections_during_watch`, `interfere_with_watch_attempts`,
+`InterruptedReply`, `Borrower`, `client_retrying`, `set_retry_at_first_read` and `BoundedBackoff`, which makes a retry
+loop that does not end fail the test instead of hanging it), and with lost replies through the proxy of
+`tests/redis_fault_proxy.py` (`tests/test_locking_faults.py`), on the sync and async backends of fakeredis and of a real
+Redis, with and without a change to the lock or the stored response in between, with the client's default retry policy,
+with one that retries on `WatchError` or on any exception, and with one set during the transaction, and run them on the
+lowest and the highest redis-py of the supported range.
+
 ### Coalescing
 
 `@coalesce` must never hand a request a response it should not get. Any change to its key, its registry, handing the
