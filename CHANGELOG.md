@@ -9,13 +9,31 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
 ### Added
 
-- `@coalesce()`: concurrent identical GET and HEAD requests without an Idempotency-Key share one run of the endpoint
-  within each event loop (opt-in per route). Options: `key_scope`, `key_func`, `ignore_headers`, `public`,
-  `share_status_codes`, `wait_timeout`, `max_in_flight`, `max_response_bytes`.
-- `@idempotent` now refuses to wrap `@coalesce` in the wrong order or around a plain-function endpoint (TypeError when
-  applied).
+- `@coalesce()`: concurrent identical `GET` and `HEAD` requests without an `Idempotency-Key` share one run of the
+  endpoint within each event loop (opt-in per route). Options: `key_scope`, `key_func`, `ignore_headers`, `public`,
+  `share_status_codes`, `wait_timeout`, `max_in_flight`, `max_response_bytes`. Nothing is cached: a request that
+  arrives once the response has been handed out runs the endpoint again. Requests share a response only when their
+  method, URL (or what `key_func` returns in place of the query), body, scope (`key_scope`) and headers are the same:
+  every header but those in `ignore_headers`, which cannot leave out `Authorization`, `Proxy-Authorization`, `Cookie`,
+  `Host` or `X-API-Key`, or, with `public=True`, which declares that the response does not depend on who asks, only
+  `Host`, `Accept`, `Accept-Encoding` and `Accept-Language`. An exception, a response with `Set-Cookie` and a
+  streaming or file response are never shared; a request with an `Idempotency-Key` header, even an empty one, whatever
+  the case of its name, is never coalesced; and `@coalesce` never answers with an error of its own. See [Coalescing
+  concurrent requests without an Idempotency-Key](README.md#-coalescing-concurrent-requests-without-an-idempotency-key)
+  (#27).
+- `CoalesceKeyFunc`, the type of `key_func`, exported from `idemptx` (#27).
+- `@idempotent(..., required=False)` applied right above `@coalesce(...)`, over an `async def` endpoint: a request
+  with a non-empty `Idempotency-Key`, whatever the case of the header's name, gets `@idempotent` alone, exactly as
+  without `@coalesce`, and a request without one gets `@coalesce` alone. `@coalesce` above `@idempotent` or above
+  another `@coalesce`, another decorator between the two (detected if its wrapper names the function it wraps as
+  `__wrapped__`, as `functools.wraps` does), `@idempotent` applied to a method bound from `@coalesce`, and a plain
+  `def` endpoint under both raise `TypeError` when applied; `@idempotent(required=True)` above `@coalesce` logs a
+  warning when applied, since it refuses every request without a key. See [With
+  `@idempotent`](README.md#with-idempotent) (#27, #32).
 - `@coalesce(storage_backend=..., namespace=...)`: with a `RedisBackend` or `AsyncRedisBackend`, requests are also
   coalesced across workers and pods that use the same Redis, `prefix`, `namespace` and route; the request that runs the
   endpoint closes its run in Redis before it hands the response out (one more step, of at most 100 ms in all), and
@@ -38,7 +56,32 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   processes still run the old one needs a new `namespace`. It needs Redis 7 or 8 with Lua scripting, and the `TYPE`,
   `STRLEN`, `PTTL` and `TIME` commands on top of those of the backend; it has no `WATCH`/`MULTI` fallback: on a server
   that does not know `EVALSHA` or `SCRIPT`, a backend object logs a warning once and coalesces within each event loop
-  only, for as long as it is used. An `InMemoryBackend` keeps coalescing within each event loop.
+  only, for as long as it is used. An `InMemoryBackend` keeps coalescing within each event loop. See [Across workers and
+  pods](README.md#across-workers-and-pods) (#33).
+
+### Changed
+
+- `SECURITY.md` says what `@coalesce` guarantees, with Redis and without, which uses of it are not vulnerabilities in
+  idemptx (`public=True` on a route whose responses depend on who asks, an identity that is in none of the headers,
+  query, body or scope, a `namespace` that does not tell apart what should be, Redis that fails, runs no scripts or goes
+  back in time), and that `@coalesce` with Redis stores the responses it shares there, unencrypted, for 2 seconds
+  (#27, #33).
+
+### Upgrading from 0.4.x
+
+No change to your code or configuration is needed. 0.5.0 adds `@coalesce` and the `CoalesceKeyFunc` type: `@coalesce`
+does nothing on a route that it does not decorate, and `@idempotent` on a route without `@coalesce` behaves as in
+0.4.1. The options of `@idempotent` and their defaults, the backend interface and the dependencies are those of 0.4.x,
+and so are the supported versions: Python 3.10 and later, redis-py `>=4.5.5,<9` and FastAPI 0.110.1 and later. 0.5.0
+computes the same storage keys and signatures as 0.4.1 and uses the same Redis key names, cache records and lock
+scripts, so it replays the responses that 0.4.1 stored, and instances that run 0.4.1 and 0.5.0 can serve the same
+requests at the same time, as during a rolling deploy. The keys that `@coalesce` writes in Redis start with the
+backend's `prefix` followed by `coalesce:`, apart from those of `@idempotent`.
+
+0.5.0 includes the fix released in 0.4.1. If you upgrade from 0.4.0, read [Upgrading from 0.4.0](#upgrading-from-040)
+as well: for a request whose header names are all lowercase when it reaches `@idempotent`, 0.4.0 and 0.5.0 compute
+the same storage key and signature, so the above holds for them, but not always for other requests. If you upgrade
+from 0.3.x, read [Upgrading from 0.3.x](#upgrading-from-03x) too.
 
 ## [0.4.1] - 2026-12-14
 
@@ -595,7 +638,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.5.0
 [0.4.1]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
