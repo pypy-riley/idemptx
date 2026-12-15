@@ -539,12 +539,23 @@ async def test_empty_idempotency_key_is_neither_cached_nor_coalesced_when_none_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('value', [b'k-1', b''])
-async def test_request_whose_idempotency_key_name_is_not_lowercase_is_never_coalesced(backend, coalesced, value):
-    # A middleware added the line with its name as it is. @idempotent reads request.headers, as without @coalesce, which
-    # does not find such a name: it hands the request on as one without a key, and @coalesce runs it alone.
+async def test_request_whose_idempotency_key_name_is_not_lowercase_gets_idempotency_alone(backend, coalesced):
+    # A middleware added the line with its name as it is: @idempotent finds it whatever its case, as without @coalesce.
     handler = Handler('async')
     app, _ = stacked(backend, handler)
-    async with client_for(adding_header_lines(app, lambda name: [(b'Idempotency-Key', value)])) as client:
+    async with client_for(adding_header_lines(app, lambda name: [(b'Idempotency-Key', b'k-1')])) as client:
+        first = await named('a', lambda: client.get('/r'))
+        replay = await named('b', lambda: client.get('/r'))
+    assert (first.headers['x-idempotency-status'], replay.headers['x-idempotency-status']) == ('new', 'hit')
+    assert replay.json() == {'ran': 'a'}
+    assert handler.calls == ['a'] and coalesced == []
+
+
+@pytest.mark.asyncio
+async def test_empty_idempotency_key_whose_name_is_not_lowercase_is_never_coalesced(backend, coalesced):
+    # @idempotent hands the request on as one without a key, and @coalesce, which sees a key, runs it alone.
+    handler = Handler('async')
+    app, _ = stacked(backend, handler)
+    async with client_for(adding_header_lines(app, lambda name: [(b'Idempotency-Key', b'')])) as client:
         await apart(handler, lambda: client.get('/r'), lambda: client.get('/r'))
     assert coalesced == ['a', 'b']

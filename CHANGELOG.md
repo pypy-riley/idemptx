@@ -17,6 +17,78 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - `@idempotent` now refuses to wrap `@coalesce` in the wrong order or around a plain-function endpoint (TypeError when
   applied).
 
+## [0.4.1] - 2026-12-14
+
+### Security
+
+- `@idempotent` did not find the `Idempotency-Key` header, or a header of the request signature (`signature_headers`,
+  by default `authorization` and `cookie`), when the name of its line in the request was not lowercase
+  ([GHSA-rjm7-6596-94x2](https://github.com/pypy-riley/idemptx/security/advisories/GHSA-rjm7-6596-94x2)). ASGI asks
+  for lowercase request header names but does not require them: a server may keep the case that the client sent, and a
+  middleware may add or rename a line, such as `Idempotency-Key` or `Authorization`, with another case. `@idempotent`
+  read these headers with Starlette's `request.headers`, whose lookups match lowercase names only. A request whose
+  header names were all lowercase when it reached `@idempotent` was not affected, whatever the client sent. The status
+  codes below are those that `install_exception_handlers(app)` gives.
+  - `Idempotency-Key` lines whose name was not lowercase were ignored, so a request with no other counted as having no
+    key. With `required=True`, it got a `MissingKeyException` (`400`). With `required=False`, the endpoint ran with no
+    lock and nothing stored, once for each retry, so it could run twice for one key.
+  - A line of a signature header whose name was not lowercase was left out of the signature, so a request that reused
+    a key with other credentials, sent under such a name, could get the response stored for the first request, its
+    body and any `Set-Cookie` headers it stored included, instead of a `ConflictRequestException` (`422`). For that,
+    the response had to be stored and not expired (`key_ttl`), the second request had to have the same method, path,
+    non-empty `Idempotency-Key`, query parameters and body, the same scope when `key_scope` is set, and the same values
+    on the lowercase lines of the signature headers, and the application had to let it reach the endpoint. With
+    `key_scope` set to the authenticated user, requests of different users never shared a response.
+
+  `@idempotent` now reads the request's header lines whatever the case of their names. The key is the value of the
+  first `Idempotency-Key` line, and an empty one still counts as no key; the signature has the value of each line of a
+  header, in their order.
+
+### Upgrading from 0.4.0
+
+No change to your code or configuration is needed: the public API, the options and their defaults, the backend
+interface and the dependencies are those of 0.4.0, and 0.4.1 uses the same Redis key names, cache records and lock
+scripts. For a request whose header names are all lowercase when it reaches `@idempotent`, 0.4.1 computes the same
+storage key and signature as 0.4.0: if all of your requests are such, instances that run 0.4.0 and 0.4.1 can serve the
+same requests at the same time, as during a rolling deploy. 0.3.x reads these headers as 0.4.0 does, so what follows
+applies to an upgrade from 0.3.x as well.
+
+Otherwise, when 0.4.0 serves one attempt of an operation and 0.4.1 another, in either order, the two versions may not
+agree. The status codes below are those that `install_exception_handlers(app)` gives.
+
+When the first `Idempotency-Key` line of a request is not lowercase, 0.4.1 takes its value as the key, where 0.4.0 took
+the value of the first lowercase line, if any. This matters whether signature validation is on or off:
+
+- **Another lock.** When both lines have a value and the values differ, the two attempts get different storage keys:
+  they share no lock and no stored response, so the endpoint runs again, even while the other attempt still runs.
+- **A run without idempotency.** When only one of the two lines has a value, as when the request has no lowercase
+  `Idempotency-Key` line, the version that reads the other finds no key. With `required=False`, it runs the endpoint
+  with no lock and nothing stored, which leaves nothing for the other version to find, so the endpoint runs again. With
+  `required=True`, it raises `MissingKeyException` (`400`) and runs nothing.
+
+**Signature conflicts** can happen even when the name of every `Idempotency-Key` line is lowercase. When both versions
+read the same non-empty key, the two attempts have the same scope (or `key_scope` is not set), and signature validation
+is on (`validate_signature=True`, the default), 0.4.1 puts in the signature each line of a header in
+`signature_headers` whose name is not lowercase, which 0.4.0 left out. The two attempts share the lock, but while a
+response that one version stored has not expired (`key_ttl`), an attempt that the other version serves, with otherwise
+the same inputs, gets a `ConflictRequestException` (`422`) instead of that response. With signature validation off, no
+signature is computed, so there is no such conflict. When no response was stored, as when the endpoint raised an
+exception or its status code is not cached, the attempt runs the endpoint again, as it would with one version.
+
+These differences outlast the deploy: a request can finish before the switch and be retried after it, and a response
+that 0.4.0 stored keeps its signature until it expires (`key_ttl`). Changing every instance at once, even while no
+request is in progress, does not cover the retries of operations that have completed. So, before you upgrade:
+
+- Check which header names reach `@idempotent` on every way into the application: those that your servers give and
+  the lines that each middleware adds or renames. If they are all lowercase, nothing changes.
+- Otherwise, plan for the retries that come after the switch. For the operations affected, switch only once their
+  earlier attempts can no longer be retried, or make sure that the system that records their side effect deduplicates
+  it on its own, as described under [Known limitations of the lock](README.md#known-limitations-of-the-lock), and
+  decide how to handle retries that meet a response stored by 0.4.0. Making those names lowercase in a middleware
+  calls for the same care: in front of 0.4.0, it gives these requests the keys and signatures of 0.4.1.
+- Send at most one `Idempotency-Key` line, with a value: when a proxy or a middleware adds another, the key depends on
+  which line each component reads.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added
@@ -500,7 +572,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/pypy-riley/idemptx/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/pypy-riley/idemptx/compare/v0.2.2...v0.3.0
