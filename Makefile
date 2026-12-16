@@ -1,4 +1,4 @@
-.PHONY: install check-env test test-cov lint typecheck format check-translations example build publish clean
+.PHONY: install check-env test test-cov lint typecheck format check-translations check-links example build publish clean
 
 install:
 	poetry install
@@ -34,6 +34,15 @@ format: check-env
 # Needs only Python's standard library, not `make install`.
 check-translations:
 	python3 scripts/check_readme_translations.py
+
+# Fails when a link or an anchor of a Markdown file of the repository is broken (see "Documentation" in
+# CONTRIBUTING.md). Needs cmarkgfm, which renders the files and which `make install` leaves out.
+check-links: check-env
+	@poetry run python -c 'import cmarkgfm' >/dev/null 2>&1 || { \
+		echo "error: cmarkgfm is not installed. Run 'poetry install --with doc-links' first." >&2; \
+		exit 1; \
+	}
+	poetry run python scripts/check_doc_links.py
 
 # Runs examples/payments with Docker Compose, checks every response of its demo (client.py --check), then removes its
 # containers, network and volumes, whether the check passed or not. Needs Docker with Compose v2 and Python 3.10+,

@@ -23,15 +23,29 @@ is in [CONTRIBUTING.md](../CONTRIBUTING.md#readme-translations).
 - Use the terms of the language's glossary below, the same way throughout. The first time a term appears, its English
   name may follow in parentheses, e.g. 冪等鍵（idempotency key）.
 - Translate headings. A link to a heading of the same README points to the anchor that GitHub makes from the translated
-  heading: GitHub lowercases it, removes punctuation and emoji and turns each space into a hyphen, and keeps letters
-  with accents or umlauts, Chinese characters, kana and Hangul, so `## 🧩 Redis 相容性` gets `#-redis-相容性`. Check
-  every such link in GitHub's rendering of the file. Links to `CHANGELOG.md` keep pointing to the English changelog.
+  heading: GitHub lowercases it, turns each space into a hyphen, and removes most punctuation and emoji, but not `_`,
+  `-` and some symbols. Letters with accents or umlauts, Chinese characters, kana and Hangul stay, so
+  `## 🧩 Redis 相容性` gets `#-redis-相容性`. What GitHub makes of the heading is what counts: check every such link in
+  its rendering of the file. `make check-links` fails for one that names no anchor of the file. Links to
+  `CHANGELOG.md` keep pointing to the English changelog.
 - A link to a page of `docs/` keeps the URL it has in `README.md` and its text in English, as the reader finds that
   title on the page, and is followed by the language's note that the page is in English, given in the language's
-  section below: `請參閱 [Logging](...)（英文）。`
+  section below: `請參閱 [Logging](...)（英文）。` `make check-links` compares the whole addresses of
+  `docs/` on `main` (`https://github.com/pypy-riley/idemptx/blob/main/docs/...`, `.../tree/main/docs`): it fails unless
+  a translation has those of `README.md`, the same URLs in the same order, a link for a link and an image for an
+  image. It does not count a relative link to `docs/`, or one to another branch or tag, so don't write those.
 - Where `README.md` has `<a name="...">` in place of a heading, for a section that is now a page of `docs/`, keep in
   its `name` the anchor that the translated heading had, so that links to the section of the translation still find
-  it: `- <a name="範例"></a>[Example](...)（英文）`.
+  it: `- <a name="範例"></a>[Example](...)（英文）`. Besides that, write Markdown: `make check-links` refuses any raw
+  HTML but such an `<a name="..."></a>` and comments.
+- Keep the comment in the first line as the only one of the file. That is a convention of the translations:
+  `make check-links` takes a comment elsewhere too.
+- Other sites link to the sections of a translation as well. `scripts/published_anchors.json` lists the anchors of
+  each README, and `make check-links` fails when one of them is gone: a heading whose translation changes keeps the
+  anchor it had, in an `<a name="..."></a>` before it. A new `README.<language>.md` adds its anchors to that list,
+  and so does a heading added to an existing one (see
+  [Adding a language](../CONTRIBUTING.md#adding-a-language) and
+  [Documentation](../CONTRIBUTING.md#documentation) in CONTRIBUTING.md).
 - Where `README.md` names another section in italics (*Storage failures*), name the translated heading or label. In
   Chinese, Japanese and Korean, put it in the quotation marks of the language instead of italics. A section that is
   in `docs/` and not in the README keeps its English name, as a link to its page.

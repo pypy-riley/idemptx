@@ -34,6 +34,10 @@
       the change and names the new hash in its first line, and `make check-translations` passes. A change to a
       summary of `README.md` adds no guarantee that holds only under conditions, and keeps each warning that
       "Summaries and warnings of the README" in CONTRIBUTING.md lists, in every translation too.
+- [ ] If a Markdown file changed, `make check-links` passes.
+- [ ] No anchor was taken out of `scripts/published_anchors.json`, which `make check-links` cannot notice, and the
+      anchor of each heading added to `README.md`, a `README.<language>.md` or a page of `docs/` other than
+      `readme-translations.md` was added to it.
 - [ ] A change to behavior, defaults, response headers or the public API passes `make example`, and updates the
       payments example (its code, its README, the expectations in `client.py`) where they no longer hold.
 - [ ] A change that adds, removes or renames a job of `.github/workflows/ci.yml`, or changes a job's matrix, says so

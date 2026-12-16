@@ -13,6 +13,7 @@ make lint       # ruff check
 make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
 make format     # ruff format
 make check-translations  # check that every README translation matches README.md (see README translations)
+make check-links  # check the links and the anchors of every Markdown file (see Documentation)
 make example    # run the payments example in Docker and check its demo (see The payments example)
 ```
 
@@ -167,7 +168,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 
 `.github/workflows/ci.yml` runs on pushes to `main`, on pull requests and, before publishing, on releases:
 
-- **Lint**: `make lint` and `make typecheck`.
+- **Lint**: `make lint` and `make typecheck`, then `make check-links` and the tests of its script,
+  `tests/test_check_doc_links.py`, with cmarkgfm, which only this job installs (see [Documentation](#documentation)).
 - **README translations**: `make check-translations`, on Python 3.10 (see [README translations](#readme-translations)).
 - **Payments example**: `make example`, with `client.py` on Python 3.10 (see
   [The payments example](#the-payments-example)).
@@ -309,7 +311,86 @@ failures, logging), [key-scope.md](docs/key-scope.md), [coalescing.md](docs/coal
   - <a name="with-idempotent"></a>[With `@idempotent`](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#with-idempotent)
   ```
 
-  PyPI removes the `name` of such an `<a name>`, so a link of `README.md` to one of its own sections names a heading.
+  PyPI removes the `name` of such an `<a name>`, so a link of `README.md` that is only a `#fragment` names a heading.
+- **`make check-links`** runs `scripts/check_doc_links.py` on every `*.md` file that git tracks, and the Lint job of
+  CI runs it. It renders each file to HTML with [cmarkgfm](https://pypi.org/project/cmarkgfm/), the parser of GitHub
+  Flavored Markdown that GitHub is built on and that PyPI renders `README.md` with, and reads the links, the images,
+  the headings and the anchors from that HTML. It opens no connection. It takes the few ways to write them that these
+  files need. Anything else is an error, also where GitHub would make sense of it, and the message says what to write:
+
+  - Write Markdown. The only raw HTML is `<a name="..."></a>`, with nothing inside, and comments, `<!-- ... -->`, with
+    nothing after them on a line that starts with one, and nothing that ends them early for a browser (`<!-->`,
+    `--!>`). The name has only letters, numbers (such as `½` too), combining marks, `-` and `_`, and does not start with
+    `user-content-`, which GitHub adds itself. It is not in the text of a link.
+  - Don't start a file with a line `---`: GitHub takes what follows for YAML, and shows a table.
+  - Give every heading text that makes an anchor: an image, punctuation and most emoji make none. The script works out
+    anchors with the Unicode data of the Python that runs it, and refuses a heading with a character that it lacks.
+  - A link, or an image, is one of these:
+
+    | Address | Names |
+    |---|---|
+    | `<path>`, with `..` to go up | a file or a directory, from the directory of the file that has the link |
+    | `https://github.com/pypy-riley/idemptx` | the `README.md` at the top |
+    | `https://github.com/pypy-riley/idemptx/blob/<ref>/<path>` | a file |
+    | `https://github.com/pypy-riley/idemptx/tree/<ref>/<path>` | a directory; the top without `/<path>` |
+    | `https://raw.githubusercontent.com/pypy-riley/idemptx/<ref>/<path>` | a file; takes no `#<anchor>` |
+    | `#<anchor>`, alone or after one of those above | a heading or an `<a name>` |
+    | `https://github.com/pypy-riley/idemptx.git` | the repository, to clone it; takes nothing after it |
+    | `https://github.com/pypy-riley/idemptx/<kind>`, then `/<path>` and `?<query>` if need be | not looked up |
+    | any other `http://`, `https://` or `//` address | not looked up; on GitHub, no `.` or `..` in its path |
+    | `mailto:<address>`, without a `/` | not looked up |
+
+    An address is of this repository when its host is `github.com`, `githubusercontent.com` or any host under these two,
+    such as `raw.github.com`, and `pypy-riley/idemptx` is in its path, whatever its scheme. It then has one of the forms
+    above, letter for letter: `https://github.com/...`, or `https://raw.githubusercontent.com/...` for a raw file.
+    `<kind>` is `actions`, `commit`, `compare`, `issues`, `pull`, `pulls`, `releases`, `security` or `tags`; a new one
+    is added to the script (`ELSEWHERE`) and here. `<ref>` is `main`, or a tag, a commit or another branch, which is
+    not looked up. `HEAD`, `refs`, `blob` and `tree` are none, in uppercase or lowercase, nor is `main` in any but
+    lowercase, nor a name with a dot at its start or end, or two in a row. Each name in a `<path>` or a `<ref>` has only
+    ASCII letters, digits, `.`, `_` and `-`: no `%`, no `?`, no `./`, and no `/` at the start, at the end or twice. Only
+    `<kind>` takes a `?`, with any `<query>` after it.
+
+    The host of an address, of another site too, has only ASCII letters, digits, `.` and `-`: a browser makes
+    `github.com` of `%67ithub.com`, or of one with a fullwidth dot. Write an internationalized domain name in its
+    punycode form (`xn--...`).
+  - What a link names exists. A file exists when git tracks it, upper and lower case the same, and it is in the working
+    tree; a directory, when such a file is in it. An anchor is one of the Markdown file that the link names, or of the
+    `README.md` of the directory; after any other file, `#L3` or `#L3-L7` names lines that it has.
+  - Text outside links and code has no `http://`, `https://`, `ftp://` or `www.` in it, in uppercase or lowercase: that
+    is an address that the renderer made no link of, after a `[` that nothing closes for example, and GitHub may. Write
+    `[text](https://...)` or `<https://...>`, or put it in backticks.
+  - In a file under `.github/`, write whole addresses, no relative link and no `#<anchor>` alone: a template is not
+    shown as a page of the repository.
+  - In `README.md`, write whole addresses too, as PyPI shows it, or `#<anchor>` alone for one of its own headings. Such
+    a link cannot name an `<a name>`, whose `name` PyPI removes; the whole address of `README.md` with the anchor can,
+    since it leads to GitHub, also for a reader who follows it from PyPI.
+  - Every translation has the whole addresses of `docs/` on `main` that `README.md` has, letter for letter and in the
+    same order, a link for a link and an image for an image.
+  - No anchor of `scripts/published_anchors.json` is gone. The file lists the anchors that other sites may link to:
+    those of `README.md`, of every `README.<language>.md` and of every page of `docs/` but `readme-translations.md`.
+    Add the anchor of a heading that you add to one of those files:
+    `poetry run python scripts/check_doc_links.py --anchors <file>` prints the anchors of a file as the list has them.
+    The list only grows: the script cannot tell that an anchor was taken out of it, so a review looks at that.
+
+  Known limits:
+
+  - It does not look at what GitHub adds to GitHub Flavored Markdown and these files do not use: footnotes, math,
+    alerts (`> [!NOTE]`), `:emoji:` names and the like.
+  - It does not look at an address of this repository on another site, such as a mirror, a CDN or an online editor.
+  - It does not look up what another `<ref>` than `main` has, nor what a `<kind>` has.
+  - Text that a mistake kept from being a link, such as a missing bracket or a space before the parenthesis, is text. It
+    is noticed only when it leaves an address in the text, or was a published anchor or a link of a translation to
+    `docs/`. So look at the rendered file when you change a link.
+  - It reads only Markdown files, not comments in the code, YAML or `pyproject.toml`, and not what the text of a link
+    says.
+
+  cmarkgfm is in a Poetry dependency group of its own, `doc-links`, which `make install` leaves out: its wheels hold
+  compiled code, and it has none yet for the newest Python that CI tests. Install it with
+  `poetry install --with doc-links`. Without it, `make check-links` says so, and `make test` skips
+  `tests/test_check_doc_links.py`; the Lint job installs it and sets `IDEMPTX_REQUIRE_CMARKGFM=1`, which makes those
+  tests fail instead of being skipped. A change to the script comes with tests on small pieces of Markdown, and adds no
+  code that reads Markdown or raw HTML: when GitHub and the script disagree on a way to write something, make the
+  script refuse it.
 - **What tests read.** `tests/test_locking.py` and `tests/test_coalescing_redis.py` read the ACL permissions that
   [docs/redis-compatibility.md](docs/redis-compatibility.md) lists and compare them with the ones they test: change
   the two together.
@@ -403,7 +484,10 @@ languages, say so in the pull request: CI fails until every translation is updat
    links.
 4. Since `README.md` changed, update the hash in every translation, the new one included, and run
    `make check-translations`.
-5. Add an entry under `## [Unreleased]` in `CHANGELOG.md`.
+5. Add the new file to `scripts/published_anchors.json`, with the anchors that
+   `poetry run python scripts/check_doc_links.py --anchors README.<language>.md` prints, and run `make check-links`
+   (see [Documentation](#documentation)).
+6. Add an entry under `## [Unreleased]` in `CHANGELOG.md`.
 
 ## Branches, commits and pull requests
 
