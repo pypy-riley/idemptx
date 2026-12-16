@@ -15,10 +15,11 @@ is in [CONTRIBUTING.md](../CONTRIBUTING.md#readme-translations).
 - Keep the structure of `README.md`: the same headings with the same emoji, and the same lists, tables and code
   blocks, in the same order.
 - Translate sentence by sentence and leave nothing out, least of all where correctness depends on it: the error
-  response table, and what `README.md` has under `key_scope`, coalescing, *Redis Compatibility*, *Limitations* (the
-  upgrade from 0.2.x included) and *Known limitations of the lock*. Keep every condition, number and warning, and
-  don't soften what `README.md` says, such as that the lock does not make side effects happen exactly once, or that
-  0.2.x and 0.3.0 must not serve the same requests at the same time.
+  response table, the option table, and the warnings that
+  [CONTRIBUTING.md](../CONTRIBUTING.md#summaries-and-warnings-of-the-readme) lists, with the section of `README.md`
+  each one is in. Keep every condition, number and warning, and don't soften what `README.md` says, such as that the
+  lock does not make side effects happen exactly once, or that 0.2.x and a later version must not serve the same
+  requests at the same time.
 - Use the terms of the language's glossary below, the same way throughout. The first time a term appears, its English
   name may follow in parentheses, e.g. 冪等鍵（idempotency key）.
 - Translate headings. A link to a heading of the same README points to the anchor that GitHub makes from the translated
@@ -172,6 +173,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | 滾動部署 |
 | snapshot | 快照 |
 | edge (proxies, CDNs) | 邊緣（edge） |
+| time to live (of a cached response) | 存活時間 |
+| unique constraint (database) | 唯一限制 |
 
 ### 简体中文 (`README.zh-CN.md`)
 
@@ -295,6 +298,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | 滚动部署 |
 | snapshot | 快照 |
 | edge (proxies, CDNs) | 边缘（edge） |
+| time to live (of a cached response) | 存活时间 |
+| unique constraint (database) | 唯一约束 |
 
 ### Español (`README.es.md`)
 
@@ -419,6 +424,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | despliegue gradual (rolling deploy) |
 | snapshot | instantánea (snapshot) |
 | edge (proxies, CDNs) | borde (edge) |
+| time to live (of a cached response) | tiempo de vida |
+| unique constraint (database) | restricción de unicidad |
 
 ### 日本語 (`README.ja.md`)
 
@@ -545,6 +552,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | ローリングデプロイ |
 | snapshot | スナップショット |
 | edge (proxies, CDNs) | エッジ（edge） |
+| time to live (of a cached response) | 有効期間 |
+| unique constraint (database) | 一意制約 |
 
 ### 한국어 (`README.ko.md`)
 
@@ -672,6 +681,8 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | 롤링 배포 |
 | snapshot | 스냅숏 |
 | edge (proxies, CDNs) | 엣지(edge) |
+| time to live (of a cached response) | 수명 |
+| unique constraint (database) | 고유 제약 조건 |
 
 ### Deutsch (`README.de.md`)
 
@@ -799,3 +810,5 @@ the English term in parentheses. A language may keep more terms in English, as i
 | rolling deploy | Rolling Deployment |
 | snapshot | Snapshot |
 | edge (proxies, CDNs) | Rand des Netzes (Edge) |
+| time to live (of a cached response) | Lebensdauer |
+| unique constraint (database) | Unique-Constraint |

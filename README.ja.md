@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:99a3327da256cacaf1d00981b993e1ff63156f43c1f6f01b82809d2416695571 -->
+<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -67,13 +67,29 @@ async def create_order(request: Request):
 
 > ⚠️ エンドポイントには、`Request` 型の注釈が付いた引数が必要です。名前は何でもかまいません（例：`req: Request`）。
 
-クライアントは、操作ごとに新しいランダムな値（UUID v4 など）を `Idempotency-Key` ヘッダーで送り、その操作をリトライするたびに、同じキーで同じリクエストを送ります。キーを予測できる値にしてはいけない理由は、「制限事項」の「ユーザー間の分離」を参照してください。
+クライアントは、操作ごとに新しいランダムな値（UUID v4 など）を `Idempotency-Key` ヘッダーで送り、その操作をリトライするたびに、同じキーで同じリクエストを送ります。キーを予測できる値にしてはいけない理由は、[Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md)（英語）の「Isolation between users」を参照してください。
+
+上のクライアントは redis-py のデフォルトのままで作成されています。本番環境では、接続タイムアウト、読み取りタイムアウト、リトライ回数の上限を自分で設定してください。[Redis との互換性](#-redis-との互換性)を参照してください。
 
 ---
 
 ## 💡 サンプル
 
-[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) は、Docker Compose で Redis とともに動作する決済 API で、この文書が決済向けに推奨する設定を使っています。`docker compose up --build` で起動してから、デモの `python3 client.py` を実行してください。デモは、決済をリトライし、その冪等キーを別の決済に再利用し、まだ処理中の決済をリトライし、冪等キーなしで決済を送信して、各レスポンスと、各決済が何回課金されたかを表示します。各レスポンスと各設定については、サンプルの README で説明しています。
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) は、Docker Compose で Redis とともに動作する決済 API で、ドキュメントが決済向けに推奨する設定を使っています。`docker compose up --build` で起動してから、デモの `python3 client.py` を実行してください。デモは、決済をリトライし、その冪等キーを別の決済に再利用し、まだ処理中の決済をリトライし、冪等キーなしで決済を送信して、各レスポンスと、各決済が何回課金されたかを表示します。各レスポンスと各設定については、サンプルの README で説明しています。
+
+---
+
+## 📚 ドキュメント
+
+この README は概要です。詳細は [`docs/`](https://github.com/pypy-riley/idemptx/blob/main/docs/README.md)（英語）の各ページにあり、これらのページは英語版のみです。
+
+| ページ | 内容 |
+|---|---|
+| [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md)（英語） | `@idempotent` のすべてのオプション、`key_ttl` の選び方、ロック、ストレージ障害、ログ出力 |
+| [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md)（英語） | ユーザーやテナントごとにキーを分ける |
+| [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md)（英語） | `@coalesce`：同時に届いた同一のリクエストでエンドポイントの 1 回の実行を共有する |
+| [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md)（英語） | サポートするバージョン、ACL の権限、クライアントのタイムアウトとリトライ、メモリとエビクション |
+| [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md)（英語） | 何がキャッシュされリプレイされるか、ユーザー間の分離、ロックが保証しないこと |
 
 ---
 
@@ -101,8 +117,6 @@ async def create_order(request: Request):
 
 ## 🔧 高度な使い方
 
-[Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md)（英語）を参照してください。
-
 ```python
 @idempotent(
     storage_backend=redis_backend,
@@ -118,119 +132,73 @@ async def create_order(request: Request):
 )
 ```
 
-この例では、すべてのオプションを `idempotent()` の引数の順に並べています。最後の `key_scope` は名前でしか渡せません。`user_scope` は、[`key_scope` によるユーザーやテナントごとのキーの分離](#key_scope-によるユーザーやテナントごとのキーの分離)にあるような関数を表しています。
+この例では、すべてのオプションを `idempotent()` の引数の順に並べています。最後の `key_scope` は名前でしか渡せません。`user_scope` は、[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md)（英語）にあるような関数を表しています。
+
+`storage_backend` は必須です。そのほかのオプションと、それぞれのデフォルトは次のとおりです（上の例では、いくつかを別の値にしています）。
+
+| オプション | デフォルト | 制御する内容 |
+|---|---|---|
+| `key_ttl` | `3600` | キャッシュされたレスポンスの有効期間（秒）。 |
+| `required` | `True` | リクエストに `Idempotency-Key` が必須かどうか。`False` の場合、キーのないリクエストについて、`@idempotent` はロックを取得せず、レスポンスもキャッシュしません。 |
+| `wait_timeout` | `0` | 同じキーのロックを別のリクエストが保持しているときに、リクエストが最大でどれだけ待つか（秒）。`0` は待ちません。 |
+| `validate_signature` | `True` | リクエストのハッシュ（メソッド、パス、クエリパラメーター、ボディ、`signature_headers`）を、そのキーに保存されたものと比較するかどうか。 |
+| `signature_headers` | `('authorization', 'cookie')` | ハッシュに含めるリクエストヘッダー。 |
+| `cache_status_codes` | `range(100, 500)` | レスポンスがキャッシュの対象になりうるステータスコード。デフォルトには 5xx は含まれません。 |
+| `lock_ttl` | `30` | リクエストが自分のキーに対して保持するロックの有効期間（秒）。リクエストはロックの更新を試みるので、エンドポイントは `lock_ttl` より長く実行できます。 |
+| `on_cache_error` | `'hold_lock'` | レスポンスの保存が確認できなかったときに、リクエストが自分のロックをどう扱うか。`'hold_lock'` は `lock_ttl` の期限が切れるまでロックを保持しようとし、`'release_lock'` はすぐに解放しようとします。 |
+| `key_scope` | `None` | リクエストのスコープを返す関数。スコープは、認証済みのユーザーやテナントの ID などです。`None` の場合、リクエストにスコープはありません。 |
+
+各オプションの詳しい説明は [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md)（英語）を参照してください。
 
 ### `key_ttl` の選び方
 
-[Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl)（英語）を参照してください。
-
-リトライが保存済みのレスポンスを受け取れるのは、それがキャッシュされている間、つまり最初のリクエストがレスポンスを保存してから `key_ttl` 秒の間だけです。それより後に同じ `Idempotency-Key` で送られたリクエストは、新しいリクエストとしてエンドポイントを再度実行します。クライアントがリクエストを再送する可能性のある時間より長い `key_ttl` を選んでください。
-
-- デフォルトの 1 時間は、クライアントの自動リトライと、短い障害の後に再送されるリクエスト（たとえば数分間接続が切れたクライアントによるもの）をカバーします。
-- 決済や注文のように 2 回実行されてはならない操作には 24 時間を使い、下記のとおりそのための Redis のメモリを確保してください。比較として、Stripe の API v1 は、作成から少なくとも 24 時間が経過した冪等キーを削除します（[Idempotent requests](https://docs.stripe.com/api/idempotent_requests)）。Powertools for AWS Lambda の冪等性ユーティリティは、デフォルトでレコードを 1 時間保持します（[Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)）。
-
-**メモリ**：Redis は直近 `key_ttl` 秒間にキャッシュされたすべてのレスポンスを保持するため、それらが使うメモリはおよそ次のとおりです。
-
-```text
-memory ≈ responses cached per second × memory per response × key_ttl
-```
+`key_ttl` は、キャッシュされたレスポンスの有効期間です。レスポンスがキャッシュからなくなった後に同じ `Idempotency-Key` を再利用するリクエストは、エンドポイントを再度実行する可能性があります。クライアントがリクエストを再送する可能性のある時間より長い `key_ttl` を選んでください。デフォルトは 1 時間です。決済や注文のように 2 回実行されてはならない操作には、24 時間を推奨します。[Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl)（英語）では、その理由と、`key_ttl` に必要な Redis のメモリの見積もりを説明しています。
 
 ### `key_scope` によるユーザーやテナントごとのキーの分離
 
-[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md)（英語）を参照してください。
+`key_scope` を使わない場合、メソッド、パス、`Idempotency-Key` が同じリクエストは、誰が送ったものであっても、1 つのロックと 1 つのキャッシュされたレスポンスを共有します。`key_scope` には、リクエストのスコープを返す関数を渡します。スコープは文字列で、たとえば認証済みのユーザーを表す `user-v1:<id>` です。スコープの異なるリクエストがロックやキャッシュされたレスポンスを共有することはありません。
 
-注意すべき点：
+- **認証済みで安定したアイデンティティを返す**。スコープは認証が検証したものから導き、クライアントが自由に設定できるものからは決して導かないでください。リトライのたびに同じで、ほかの人に割り当てられることのない ID を使ってください。リクエストにアイデンティティがない場合は、例外を送出してください。共有の値にフォールバックしてはいけません。
+- **各リクエストの認証と認可は、依存関係かミドルウェアで行う**。エンドポイントの本体では行わないでください。リプレイされたレスポンスを受け取るリクエストや、`@coalesce` が共有するレスポンスを受け取るリクエストでは、エンドポイントは実行されません。スコープはリクエストをグループに分けるだけで、認可はしません。
 
-- **リプレイではエンドポイントは実行されない**ので、エンドポイントの本体にあるチェックも実行されません。各リクエストの認証と認可は、リプレイでも実行される依存関係やミドルウェアで行ってください。そうしないと、その後に権限が減らされたリクエスト（たとえば、もう支払いができなくなったトークンを持ち、`signature_headers=()` のリクエスト）が、そのスコープに保存されたレスポンスを受け取り続けます。
-- **認証済みで安定したアイデンティティを使う**。スコープは、リクエストが誰のレスポンスを受け取れるかを決めます。スコープは認証が検証したものから導き、クライアントが自由に設定できるヘッダーや引数からは決して導かないでください（テナントヘッダーは、ユーザーがそのテナントに属していることをアプリケーションが確認した後なら使えます）。トークン、メールアドレス、表示名は、変わったり再利用されたりするので使わないでください。ほかの人に割り当てられることのない、安定した ID を使ってください。
-- **共有するより失敗させる**。リクエストにアイデンティティがない場合は、例外を送出してください。`None` や空の ID を文字列に埋め込まないでください（`f'user-v1:{None}'` は有効なスコープであり、そうしたリクエストすべてで同じになります）。`'anonymous'` のような共有の値にフォールバックすることもしないでください。
-
-**`key_scope` と `signature_headers`**：スコープの中では、シグネチャのチェックは引き続き適用されるので、変更する理由がない限り、デフォルトの `('authorization', 'cookie')` のままにしてください。デフォルトでは、更新されたアクセストークンで送られたリトライは、`key_scope` を使わない場合と同じく `422` を受け取ります。スコープが認証済みのユーザーであれば、`authorization` を外して `signature_headers=('cookie',)` にし、そうしたリトライが代わりに保存済みのレスポンスを受け取るようにできます。ただしそれは、レスポンスをそのユーザーのどのトークンやセッションに渡してもよい場合に限ります。リトライは、保存されたとおりのレスポンスを、ボディや `Set-Cookie` ヘッダーも含めて受け取るので、権限の少ないセッションや別のデバイスのセッションが、最初のセッションが受け取ったものを受け取ることになります。`cookie` を外すのも同じ条件の場合だけにし、レスポンスが依存するほかのヘッダーは残してください。
-
-**`key_scope` の有効化、変更、無効化**：0.3.x または 0.4.0 から 0.4.1 へ、`key_scope` を設定せず、ほかのオプションも変えずにアップグレードする場合、ヘッダー名がすべて小文字のリクエストは、保存用のキーもシグネチャも変わりません。そうしたリクエストについては、アップグレード済みのプロセスとそうでないプロセスがロックと保存済みのレスポンスを共有するので、1 つずつアップグレードできます。0.4.1 より前の idemptx は、`Idempotency-Key` と `signature_headers` のヘッダーを小文字の名前でしか見つけられませんでした。サーバーやミドルウェアが大文字を含む名前をアプリケーションに渡す場合は、アップグレードする前に[変更履歴の 0.4.0 からのアップグレードの説明](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040)を読んでください。0.2.x からのアップグレードは事情が異なります。0.3.0 以降は 0.2.x が保存したレスポンスとロックを読み取らないため、デプロイする前に[変更履歴のアップグレード手順](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)に従ってください。エンドポイントに `key_scope` を設定したり、その戻り値を変えたり、削除したりすると、そのエンドポイントのリクエストのキーが変わります。変更前に送られた試行と、変更後のそのリトライは、ロックも保存済みのレスポンスも共有しなくなるので、リトライはエンドポイントを再度実行します。最初の試行がまだ実行中であってもです。idemptx は 1 つのリクエストを両方のキーで探すことはしません（二重読み取りはしません）。両方をアトミックにチェックすることはできず、スコープなしで保存されたレスポンスには、それが誰のものだったかが記録されていないからです。`lock_ttl` や `key_ttl` が過ぎるのを待っても、変更は安全になりません。リクエストは実行中ずっとロックを保持し、クライアントは `key_ttl` より後にリトライすることもあるからです。したがって：
-
-- エンドポイントを処理するすべてのプロセスを一緒に変更するか、1 つの操作のすべての試行が同じ設定のプロセスに届くようにリクエストをルーティングしてください。設定の異なるプロセスは、互いのロックを認識しません。
-- エンドポイントのリクエストが処理中でないときに変更するか、変更前に始まった操作のリクエストを、クライアントがリトライする可能性がある間は、古い設定のプロセスに送り続けてください。
-- [ロックの既知の制限](#ロックの既知の制限)で説明しているとおり、2 回起きてはならないことは、それを記録するシステムの側でも防ぎ、エンドポイントを再度実行したリトライがその副作用を繰り返せないようにしてください。操作の一意な ID を同じデータベーストランザクションの中で記録するか、冪等キーに対応した決済プロバイダーに操作の ID を渡します。`Idempotency-Key` をそのまま渡してよいのは、プロバイダーがスコープと同じアイデンティティでキーを分けている場合（たとえばテナントごとにプロバイダーのアカウントがある場合）だけです。複数のテナントが共有するアカウントを通すと、同じキーを送った 2 つのテナントが1 つの操作の結果を受け取ることになります。そうでなければ、テナント間でも操作間でも異なり、試行ごとに変わらない ID を渡してください。たとえば `json.dumps([tenant_id, idempotency_key])` や、クライアントが試行のたびに送る注文 ID です。
-- 変更前に始まった操作は、下流に渡していた ID を使い続けます。プロバイダーに渡す値が設定によって変わるなら、`key_scope` を有効にする場合も、無効に戻す場合も、それらの操作のリトライには以前の ID を渡し続けてください。
+[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md)（英語）には、例、この関数のすべてのルール、`key_scope` を有効化、変更、無効化する前にすべきことがあります。
 
 ### ロックと同時実行
 
-[Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency)（英語）を参照してください。
+リクエストは、エンドポイントを実行する前に自分のキーのロックを取得し、エンドポイントの実行中は定期的にロックの更新を試みるので、エンドポイントは `lock_ttl` より長く実行できます。[Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency)（英語）では、ロックの期限が切れたとき、リクエストがキャンセルされたとき、クライアントが切断したときに何が起こるかを説明しています。ロックはリースであり、エンドポイントの副作用が厳密に 1 回だけ起こることを保証するものではありません。[ロックの既知の制限](#ロックの既知の制限)を参照してください。
 
 ### ストレージ障害
 
-[Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures)（英語）を参照してください。
+ストレージバックエンドの呼び出しが例外を送出した場合、idemptx はその結果を失敗ではなく不明として扱います。コマンドは実行されていて、応答だけが失われた可能性があるからです。レスポンスの保存が確認できなかった場合でも、クライアントはレスポンスを受け取ることがあります。`on_cache_error` が制御するのは、リクエストがロックをまだ保持している場合に、そのロックをどう扱おうとするかだけです。[Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures)（英語）では、それぞれの場合を説明しています。
 
 ### ログ出力
 
-[Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging)（英語）を参照してください。
+idemptx は、失われたことがわかったロック、確認できなかったキャッシュへの書き込み、無効なスコープなど、注意が必要なことを、`idemptx` ロガーとその配下のロガーの警告およびエラーとして報告します。[Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging)（英語）には、logging を設定していないアプリケーション向けの最小限の設定があります。
 
 ---
 
 ## 🤝 Idempotency-Key のない同時リクエストの集約
 
-[Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md)（英語）を参照してください。
+`@coalesce()` を使うと、`Idempotency-Key` のない同一の `GET` リクエストや `HEAD` リクエストが同時に届いたとき、それらはエンドポイントの 1 回の実行を共有できます。そのうちの 1 つがエンドポイントを実行している間、同じキーを持つほかのリクエストは、エンドポイントを再度実行する代わりに、それを待って、そのレスポンスのコピーを受け取ることができます。レポートや別のサービスの呼び出しのように実行に時間やコストのかかるエンドポイントで、多くのクライアントが同時に同じものを求める場合のためのものです。ルートごとのオプトインです。
 
-### できること、できないこと
+- **キャッシュでも、書き込みの重複を排除する手段でもない**。決済のような書き込みが 2 回起きるのを防ぐことはできません。書き込みのリトライには `@idempotent` を使ってください。
+- **ベストエフォートである**。レスポンスを共有できない場合、待っていた実行が例外を送出した場合、または自分の `wait_timeout` が過ぎた場合、待機中のリクエストは自分でエンドポイントを実行することがあります。いずれの場合も、`@coalesce` が独自のエラーを生じさせることはありません。
+- **各イベントループの中で働く**。通常は、各ワーカープロセスの中でということです。Lua スクリプトを実行するサーバーの Redis を `storage_backend` に使うと、集約（coalescing）の範囲を、ワーカーや Pod をまたいで広げることができます。[Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods)（英語）を参照してください。
+- **読み取りは、重なった書き込みを反映しないことがある**。クライアントが書き込んだばかりのデータを読むには、集約されないリクエストを送ってください。
+- **レスポンスを変えるものは、すべてキーに残す**。デフォルトでは、キーにはすべてのリクエストヘッダーとクエリ文字列が含まれます。レスポンスが依存するヘッダー（`ignore_headers`）やクエリパラメーター（`key_func`）を除外しないでください。クエリに含まれる認証情報も同じです。ヘッダーにないアイデンティティは、`key_scope` でキーに入れてください。`public=True` は、エラーレスポンスも含めて、誰に対しても同じになるレスポンスにだけ使ってください。
+- **プロセスをまたいで集約する場合、`namespace` は idemptx から見えない違いを区別しなければならない**。アプリケーション、そのデータソース、デプロイのリージョンと環境、レスポンス形式のバージョンです。
 
-[What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not)（英語）を参照してください。
+そのほかの内容は [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md)（英語）にあります。各節は次のとおりです。
 
-`@coalesce()` は、`Idempotency-Key` のない同一の `GET` リクエストや `HEAD` リクエストが同時に届いたとき、それらにエンドポイントの 1 回の実行を共有させます。そのうちの 1 つがエンドポイントを実行している間、同じキーを持つほかのリクエストは、エンドポイントを再度実行する代わりに待機し、それぞれがそのレスポンスのコピーを受け取ります。レポートや別のサービスの呼び出しのように実行に時間やコストのかかるエンドポイントで、多くのクライアントが同時に同じものを求めるときに役立ちます。ルートごとのオプトインです。
-
-- **冪等性ではない**。何もキャッシュされません。レスポンスが配られた後に届いたリクエストは、エンドポイントを再度実行します。決済のような書き込みが 2 回起きるのを防ぐことはできません。それには `@idempotent` を使ってください。
-- **ベストエフォートである**。レスポンスを共有できない場合、エンドポイントが例外を送出した場合、リクエストの `wait_timeout` が過ぎた場合、またはすでに `max_in_flight` 個のキーが集約（coalescing）されている場合、そのリクエストは自分でエンドポイントを実行します。`@coalesce` が独自のエラーで応答することはありません。
-- **リクエストは各イベントループの中で集約される**。通常は、各ワーカープロセスの中でということです。別のワーカーに届いたリクエストは、そのワーカーでエンドポイントを実行します。Lua スクリプトを実行するサーバーの Redis を `storage_backend` に使うと、ワーカーや Pod をまたいでも集約されます。[ワーカーと Pod をまたいだ集約](#ワーカーと-pod-をまたいだ集約)を参照してください。
-
+- <a name="できることできないこと"></a>[What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not)（英語）
 - <a name="例"></a>[Example](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#example)（英語）
-
-### どのリクエストが同じとみなされるか
-
-[Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same)（英語）を参照してください。
-
-**`ignore_headers`** は、ヘッダーをキーから除外します。たとえば、リクエストごとに異なり、どの 2 つのリクエストも別々にしてしまうトレース用ヘッダーです：`traceparent`、`tracestate`、`baggage`、`x-request-id`、`x-amzn-trace-id`、`cf-ray`、`x-cloud-trace-context`、`sentry-trace`。除外するのは、レスポンスが依存しないヘッダーだけにしてください。`authorization`、`proxy-authorization`、`cookie`、`host`、`x-api-key` は除外できません（デコレーターの適用時に `ValueError` になります）。
-
-**`key_scope`** は、[`key_scope` によるユーザーやテナントごとのキーの分離](#key_scope-によるユーザーやテナントごとのキーの分離)で説明している `@idempotent(key_scope=...)` と同じ契約の関数を受け取ります。スコープの異なるリクエストがレスポンスを共有することはありません。スコープはリクエストを分けるものであり、リクエストを認可するものではありません。認証と認可は依存関係で行い、その依存関係が検証したアイデンティティを `key_scope` に読み取らせてください。この関数は、集約されうるリクエストごとに、`key_func` の後で 1 回呼び出されます。関数が送出した `HTTPException` はそのままクライアントに届きます。それ以外の例外を送出した場合や、有効なスコープでない値を返した場合は、`@idempotent` と同じく、リクエストは `500` で失敗します。スコープがあっても、ヘッダーはキーに残ります。同じテナントのユーザーでも、認証情報が異なれば、レスポンスを共有することはありません。
-
-**`key_func`** は、`Request` を受け取る関数を受け取ります。`key_scope` と同じく、同期でも非同期でもかまいません。その結果が、キーの中で生のクエリ文字列の代わりになります。たとえば、`utm_source` のようなトラッキング用パラメーターを除いて、クエリパラメーターをソートしたものです。置き換わるのはクエリだけで、それ以外は何も置き換わりません。メソッド、パス、ヘッダー、スコープ、ボディはキーに残ります。`None` を返した場合、そのリクエストは自分でエンドポイントを実行します。関数は、UTF-8 で 4,096 バイト以下の空白でない文字列か、`None` を返さなければなりません。関数のエラーは `key_scope` のエラーと同じように処理されます。認証情報がクエリで送られる場合（`?api_key=...`）、結果にはそれを残さなければなりません。
-
-**`public=True`** は、レスポンスが誰の要求かに依存しないことを宣言します。キーに含まれるヘッダーは `Host`、`Accept`、`Accept-Encoding`、`Accept-Language` だけになるため、異なるユーザーからの、異なる認証情報を持つリクエストがレスポンスを共有します。これには 2 つの保護が伴います。ユーザーによって `Location` が異なりうる `3xx` レスポンスと、`Cache-Control: private` を持つレスポンス（エンドポイントごとに一度だけ警告がログに記録されます）は、決して共有されません。`key_scope` と組み合わせることはできず、`ignore_headers` とも、それが空でない限り組み合わせることはできません（`TypeError`）。公開カタログのように、誰にとっても同じレスポンスにだけ使ってください。
-
-**ヘッダーにないアイデンティティ**。クライアント証明書（mTLS）、クライアントのアドレス、プロキシが付加し、あなたが `ignore_headers` で除外したアイデンティティのヘッダー、`key_func` が取り除くクエリ内のトークン：これらだけが異なるリクエストは、キーが同じになり、レスポンスを共有します。そうしたアイデンティティは、`key_scope` でスコープに含めてください。idemptx は、アプリケーションがクライアントを識別するあらゆる方法を知ることはできません。あらゆる点で同じ匿名のリクエストは、意図どおり集約されます。
-
+- <a name="どのリクエストが同じとみなされるか"></a>[Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same)（英語）
 - <a name="どのレスポンスが共有されるか"></a>[Which responses are shared](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-responses-are-shared)（英語）
 - <a name="待機期限キャンセル"></a>[Waiting, deadlines and cancellation](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#waiting-deadlines-and-cancellation)（英語）
 - <a name="idempotent-との併用"></a>[With `@idempotent`](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#with-idempotent)（英語）
-
-### 鮮度と適用範囲
-
-[Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope)（英語）を参照してください。
-
-リクエストのグループは、その実行のレスポンスが配られた時点で締め切られます。それ以降に届いたリクエストは、新しい実行を開始します。そのため、レスポンスの古さは最大でもエンドポイントの実行 1 回分です。同一のリクエストの実行中に届いたリクエストは、その間に書き込みがあったとしても、そのリクエストのレスポンスを受け取ります。これが集約というものです。クライアントが書き込んだばかりの内容を読み取るには、集約されないリクエストを送ってください。たとえば、そのリクエストに対しては `key_func` が `None` を返すようにします。
-
-Redis の `storage_backend` がない場合や、そのサーバーが Lua スクリプトを実行しない場合、リクエストはイベントループごとに集約されます。複数のワーカーがある場合、各ワーカーは、そのワーカーに届いた同時リクエストのグループごとにエンドポイントを 1 回実行します。
-
-Lua スクリプトを実行する Redis の `storage_backend` がある場合、複数のプロセスにまたがるリクエストのグループは、どのリクエストもレスポンスを受け取る前に、Redis の中で 1 つのスクリプトで締め切られます。それ以降に届いたリクエストは、どのプロセスであっても新しい実行を開始します。実行がレスポンスを Redis に書き込むのは、締め切ってレスポンスを配った後だけで、2 秒間残ります。書き込むのは、締め切られる前にほかのプロセスのリクエストがその実行に参加した場合だけで、受け取れるのはそれらのリクエストだけです。実行の締め切りが失敗した場合や、全体で 100 ms（その往復をすべて含みます。Redis がスクリプトを失っていた場合は 2 回増えます）を超えた場合でも、レスポンスはそのまま配られますが、何も書き込まれません。その実行を待っていたほかのプロセスのリクエストや、締め切られたことを Redis が知る前に Redis でその実行に参加したリクエストは、新しい実行に進みます。これは Redis がデータを保持している限り成り立ちます。Redis の状態が過去に戻った場合、つまり、あるグループの実行のカウンターを失っている間にクロックが巻き戻された場合、古いスナップショットから復元された場合、またはフェイルオーバーで確認済みの書き込みが失われた場合には、すでに配られた実行が Redis の中で再び開始されることがあり、それに参加したリクエストはそのレスポンスを受け取ります。Redis サーバーのクロックが巻き戻らないようにし（NTP で徐々に調整する slew を使ってください）、集約に使う Redis を古いスナップショットから復元しないでください。Redis の障害中は、各ワーカーは自分のリクエストだけを集約し、2 つのワーカーが同じリクエストのグループのためにそれぞれエンドポイントを実行することがあります。
-
+- <a name="鮮度と適用範囲"></a>[Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope)（英語）
 - <a name="集約の制限事項"></a>[Limitations of coalescing](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#limitations-of-coalescing)（英語）
-
-### ワーカーと Pod をまたいだ集約
-
-[Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods)（英語）を参照してください。
-
-**`namespace` に入れるもの**。idemptx は、宣言されたとおりのパス（`/{x:int}` と `/{x:str}` は別のルートです）、エンドポイントのモジュールと修飾名（qualified name）、ルートのレスポンスモデル（Pydantic 2 での `Page[Item]` のようなジェネリックなものは、そのモデルと各引数のモジュールと名前で区別します）と設定によってルートを区別します。2 つのレスポンスを異ならせるそれ以外の要素は見えません。論理的なアプリ、そのデータソース、デプロイのリージョンと環境、レスポンス形式のバージョンです。これらを `namespace` に入れ（UTF-8 で最大 1,024 バイト。ハッシュされてから Redis のキーに入ります）、ローリングデプロイの新旧のプロセスがレスポンスを共有してはならないときは変更してください。1 つのファクトリーが同じルートで作る 2 つのアプリが異なるデータを読む場合は、それぞれに名前空間（namespace）が必要です。
-
-```python
-def create_app(region: str) -> FastAPI:
-    app = FastAPI()
-
-    @app.get('/products')
-    @coalesce(storage_backend=redis_backend, namespace=f'catalog/{region}/prod/v3')
-    async def products(request: Request) -> list[Product]:
-        return await list_products(region)
-
-    return app
-```
+- <a name="ワーカーと-pod-をまたいだ集約"></a>[Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods)（英語）
 
 ---
 
@@ -244,11 +212,11 @@ async_client = aioredis.Redis(host='localhost', port=6379, db=0)
 async_backend = AsyncRedisBackend(async_client)
 ```
 
+このクライアントも redis-py のデフォルトのままで作成されています。本番環境で設定すべきことは、[Redis との互換性](#-redis-との互換性)を参照してください。
+
 ---
 
 ## 🧩 Redis との互換性
-
-[Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md)（英語）を参照してください。
 
 | サポート | CI でのテスト |
 |---|---|
@@ -257,53 +225,13 @@ async_backend = AsyncRedisBackend(async_client)
 | バックエンド | `RedisBackend`（同期）と `AsyncRedisBackend`（`redis.asyncio`） |
 | クライアント設定 | RESP2 と RESP3（`protocol=2` / `3`）、`decode_responses` のオン・オフ |
 
-idemptx は、渡されたクライアントをそのまま使います。プロトコル、リトライ、タイムアウト、プールを変更することはありません。以下では、それらの設定が idemptx にとって何を意味するかを説明します。
+idemptx は、渡されたクライアントの設定を行いません。プロトコル、リトライ、タイムアウト、コネクションプールをどうするかは、利用者に委ねられています。そのため、次のことは自分で設定する必要があります。
 
-- **リトライとタイムアウト**は、redis-py のバージョンとクライアントの作成方法によって異なります（同期・非同期とも同じです。タイムアウトとは `socket_connect_timeout` と `socket_timeout` のことです）：
+- **タイムアウトとリトライ**。`socket_connect_timeout`、`socket_timeout`、および回数に上限のある `retry` を、クライアントに自分で設定してください。それらの値は、失敗するコマンドが、すべてのリトライを含めて `lock_ttl / 3`（デフォルトの `lock_ttl` では 10 秒）以内に余裕をもって終わるように選んでください。redis-py のデフォルトはバージョンによって異なり、デフォルトによってはコマンドが無期限に待つことがあります。「クイックスタート」と「非同期 Redis バックエンド」のクライアントは、そのデフォルトのままです。
+- **メモリ**。idemptx が使う Redis では `maxmemory-policy noeviction` を使ってください。それ以外のポリシーでは、Redis が `maxmemory` に達すると、ロックやキャッシュされたレスポンスがエビクションされる可能性があります。`maxmemory` は十分な余裕を持たせて設定し、メモリがなくなるよりかなり前にアラートを出してください。`noeviction` では、メモリがいっぱいになった Redis は、代わりに新しいロックやレスポンスを拒否します。
+- **テストもサポートもしていないもの**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis パーサー、クライアントサイドキャッシュ。バックエンドの `prefix` には `{` と `}` を使わないでください。
 
-  | redis-py | リトライ回数、`Redis(...)` | リトライ回数、`Redis.from_url(...)` | 接続・読み取りのタイムアウト |
-  |---|---|---|---|
-  | 4.5.5–5.x | なし（`retry_on_timeout=True` で 1 回） | なし | なし（無期限に待機） |
-  | 6.x、7.x | 3 | なし | なし（無期限に待機） |
-  | 8.x | 10 | なし | 5 秒 |
-
-  リクエストは `lock_ttl / 3` 秒ごとにロックを更新します（デフォルトの `lock_ttl=30` では 10 秒）。1 つのコマンドがすべてのリトライを含めてその時間内に余裕をもって終わるように、`socket_timeout` を選んでください。そうしないと、停止した接続がロックの期限切れまで更新を妨げ、その後の同じキーでのリトライがエンドポイントを 2 回目に実行することになります。リトライは、到達できない Redis への呼び出しが失敗するまでの時間も長くします。また、`wait_timeout` が呼び出しを途中で打ち切ることはありません。バージョン間で変わるデフォルトに頼るのではなく、`retry` と `socket_timeout` をクライアントに自分で設定してください。
-
-  リトライは、Redis の再起動やフェイルオーバーのときにも重要です。そのときクライアントのコネクションプールにある接続は閉じられ、リトライがないと、それぞれの接続での最初のコマンドが `ConnectionError` で失敗することがあります。idemptx にとってこれはストレージ障害です（「ストレージ障害」を参照）。リクエストはエンドポイントの実行前に `500` を受け取るため、何かが 2 回実行されることはありませんが、各プロセスは接続が置き換わるまで、いくつかのリクエストに `500` で応答します。テストでは、redis-py 4.5.5、4.6、5.3 の非同期クライアント（5.3 は `Redis(...)` で作成した場合のみ）と、redis-py 8.1 の `redis.asyncio.Redis.from_url(...)` でこれが起きました。同期クライアントは自動的に再接続しました。`ConnectionError` と `TimeoutError` に対してリトライすると、テストしたすべての redis-py バージョンでこれを回避できました。たとえば次のように、20～100 ms の間隔で 2 回リトライします。
-
-  ```python
-  import redis
-  import redis.asyncio as aioredis
-  from redis.asyncio.retry import Retry as AsyncRetry
-  from redis.backoff import ExponentialBackoff
-  from redis.retry import Retry
-
-  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
-
-  client = redis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  async_client = aioredis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  ```
-
-  非同期クライアントには `redis.asyncio.retry` の `Retry` が、同期クライアントには `redis.retry` の `Retry` が必要です。`Redis.from_url(...)` も同じ引数を受け取ります。`retry_on_error` は省かないでください。redis-py 4.x では、`retry` だけでは失敗を防げませんでした。`socket_connect_timeout` も設定してください。設定しないと、redis-py 8 は接続に最大 5 秒待ちます。
-
-- **メモリ上限とエビクション**：idemptx が保存するすべてのキーには TTL（キャッシュされたレスポンスには `key_ttl`、ロックには `lock_ttl`）があるため、Redis が `maxmemory` に達すると、`noeviction` 以外のどの `maxmemory-policy` でも、`volatile-*` ポリシーを含め、それらのキーがエビクションされる可能性があります。レスポンスがエビクションされると、リトライがエンドポイントを再度実行します。ロックがエビクションされると、最初のリクエストがまだエンドポイントを実行している間に、リトライがエンドポイントを実行します。最初のリクエストは、次の更新の時点でエンドポイントがまだ実行中であれば `Lost idempotency lock ...` をログに記録します。Redis 7.4 と 8.12 を `maxmemory` を超えるまで埋めたテストでは、エビクションを行うすべてのポリシーで保存済みのレスポンスがエビクションされ、`allkeys-lfu` と `volatile-lfu` 以外のすべてのポリシーでは、エンドポイントを実行中のリクエストのロックもエビクションされ、リトライがエンドポイントを 2 回目に実行しました。
-
-  したがって、idemptx が使う Redis では `maxmemory-policy noeviction` を使ってください。理想的には idemptx 専用の Redis にします。このポリシーはサーバー全体に適用されるため、エビクションに頼るキャッシュと共有することはできません。`maxmemory` は [`key_ttl` の選び方](#key_ttl-の選び方)の見積もりより十分な余裕を持たせて設定し、`used_memory`（`INFO memory` 内）がそれに達するよりかなり前にアラートを出してください。`evicted_keys`（`INFO stats` 内）は 0 のままでなければなりません。Redis のデフォルトは `noeviction` ですが、キャッシュとして構成されたサーバーはそうでない場合があり、Amazon ElastiCache のデフォルトのパラメーターグループは `volatile-lru` を使います（[Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)）。`CONFIG GET maxmemory-policy` か、利用しているサービスの設定を確認してください。
-- **テストもサポートもしていないもの**：Redis Cluster、Redis Sentinel、TLS（`rediss://`）、hiredis パーサー、クライアントサイドキャッシュ。`@coalesce` についても `@idempotent` と同じです。特に Redis Cluster では、ロックの `WATCH`/`MULTI` フォールバックは動作せず、ロックのスクリプトは、リクエストのキャッシュエントリとロックが同じスロット（slot）にあることを必要とします。そのため、キーは冪等キーを `{...}` のハッシュタグ（hash tag）に入れていますが、`{` や `}` を含む `prefix` はこれを壊します。`prefix` には波かっこを使わないでください。
+Redis はレスポンスのボディとヘッダーを保存し、そこには `Set-Cookie` が含まれることがあるので、Redis へのアクセスを制限してください。[Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md)（英語）には、各項目の詳細、そのようなクライアントの設定例、idemptx が必要とする ACL の権限があります。[Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl)（英語）では、確保すべきメモリを見積もっています。[Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock)（英語）には、独自のストレージバックエンドが従うべき契約があります。
 
 ---
 
@@ -338,25 +266,15 @@ async def create_something(request: Request):
 
 ## ❗️制限事項
 
-[Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md)（英語）を参照してください。
+- **リトライが必ず最初のレスポンスを受け取るわけではない**。デフォルトでは 5xx レスポンスはキャッシュされません。また、送出された例外、`StreamingResponse`、`FileResponse` は、`cache_status_codes` の設定にかかわらず、決してキャッシュされません。レスポンスがキャッシュされなかった場合は、リトライがその操作と副作用を繰り返すことに備えてください。
+- **`key_scope` を使わない場合、メソッド、パス、`Idempotency-Key` が同じリクエストは、誰が送ったものであっても、1 つのロックと 1 つのキャッシュされたレスポンスを共有する**。シグネチャのチェックは有効のままにし（`validate_signature=True`、デフォルト）、誰がリクエストしているかを示すヘッダーと、レスポンスが依存するヘッダーをすべて `signature_headers` に入れてください。デフォルトは `authorization` と `cookie` だけです。
+- **アップグレードや `key_scope` の変更によって、保存用のキーやシグネチャが変わることがある**。0.2.x に、それ以降のバージョンと同じリクエストを同時に処理させてはなりません。[変更履歴のアップグレード手順](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)に従ってください。サーバーやミドルウェアが、すべて小文字ではないヘッダー名をアプリケーションに渡す場合は、0.4.1 より前のバージョンからアップグレードする前に、[変更履歴の 0.4.0 からのアップグレードの説明](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040)を読んでください。エンドポイントに `key_scope` を設定する、それが返すものを変える、またはそれを取り除く前には、[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md)（英語）を読んでください。
 
-- **リプレイされる内容**：ボディのバイト列、ステータスコード、ヘッダーがそのまま、元の順序で再現されます（複数の `Set-Cookie` のような重複したヘッダーも含みます）。`Content-Length` だけは保存されず、ボディから再計算されて、保存されたヘッダーの後に付けられます。`StreamingResponse` と `FileResponse` はキャッシュされることがなく、そのまま通過させたうえでエンドポイントごとに一度だけ警告がログに記録されるため、リトライではエンドポイントが再度実行されます。送出された例外（例：`HTTPException`）もキャッシュされません。
-- **ステータスコード**：デフォルトでは 5xx レスポンスはキャッシュされないため、リトライは再度実行されます。何をキャッシュするかは `cache_status_codes` で選べます。たとえば `cache_status_codes=range(200, 300)`、すべてをキャッシュするなら `range(100, 600)` です。キャッシュされなかったレスポンスの後や、エンドポイントが例外を送出した後のリトライは、エンドポイントを再度実行するため、最初の試行が失敗する前に行ったこと（たとえば確認が届かなかった課金）を繰り返します。そのような変更を行うサービスが冪等キーに対応していれば `Idempotency-Key` をそのサービスに渡すか、変更を記録する場所で重複を排除してください。`key_scope` を使う場合、キーをそのまま渡してよいのは、そのサービスがスコープと同じアイデンティティでキーを分けている場合だけです（「`key_scope` の有効化、変更、無効化」を参照）。
-- **リクエストシグネチャ**：メソッド、パス、クエリパラメーター（名前順にソート）、生のボディ、`signature_headers` に挙げたヘッダー（デフォルト：`('authorization', 'cookie')`）が対象です。そのほかのヘッダー（`User-Agent`、トレース ID など）は、リトライのたびに変わることがあります。`validate_signature=False` の場合、シグネチャは計算されず、新しいレスポンスには `X-Idempotency-Signature` が付きません。
-- **ユーザー間の分離**：`key_scope` を使わない場合、キャッシュキーはメソッド、パス、`Idempotency-Key` だけで構成され、ユーザーは含まれません。その場合、2 人のユーザーが同じキーを送ったときに、あるユーザーが別のユーザーのキャッシュされたレスポンス（ボディや `Set-Cookie` も含め、そのままリプレイされます）を受け取らないようにしているのはシグネチャのチェックであり、これは認証情報が `signature_headers` に含まれている場合にしか機能しません。`key_scope` を使う場合、スコープの異なるリクエストがキャッシュされたレスポンスを共有することはなく、以下の内容は同じスコープのリクエストにだけ当てはまります（[`key_scope` によるユーザーやテナントごとのキーの分離](#key_scope-によるユーザーやテナントごとのキーの分離)を参照）：
-  - `Cookie` がデフォルトに含まれているのは、Cookie ベースのセッションを `Authorization` と同じように分離するためです。キーを再利用した別のユーザーは、最初のユーザーのレスポンスではなく `ConflictRequestException`（`install_exception_handlers` を使っている場合は 422）を受け取ります。
-  - その代償として、`Cookie` ヘッダーが変わったリトライ（たとえば、最初のレスポンスが新しい Cookie を設定した場合や、トラッキング用の Cookie が変わった場合）も `ConflictRequestException`（422）を受け取ります。`signature_headers=('authorization',)` のようにリストを絞り込むこともできますが、その場合は `Idempotency-Key` がユーザー間で決して共有されないようにしなければなりません（たとえば、クライアントがランダムなキーを生成し、再利用しないようにする）。または、`key_scope` によって異なるユーザーが常に異なるスコープを持つようにしなければなりません。
-  - `Authorization` にも同じ代償があります。同じリクエストの 2 回の試行の間にクライアントがアクセストークンを更新すると（OAuth や JWT のクライアントはトークンの期限が切れたときにそうします）、リトライは別の `Authorization` ヘッダーで送られ、同じユーザーからのリクエストであっても `ConflictRequestException`（422）を受け取ります。これを避けるには、トークンが有効なうちは、同じリクエストのすべての試行を同じトークンで送ってください。たとえば、期限が切れそうなトークンは、試行と試行の間ではなく、最初の試行の前に更新します。`signature_headers` から `authorization` を外しても避けられますが、その場合は `Cookie` のときと同じく、`Idempotency-Key` がユーザー間で決して共有されないようにしなければなりません。`key_scope` を認証済みのユーザーにすれば、異なるユーザーがキーを共有することはありません。保存されたレスポンスを同じユーザーのどのトークンやセッションに渡してもよいのであれば、`authorization` を外せます。リトライは、保存されたとおりのレスポンスを `Set-Cookie` も含めて受け取ります。リトライ自身のトークンやセッションの権限は関係ありません（「`key_scope` と `signature_headers`」を参照）。
-  - クライアントが別のヘッダー（API キー、テナントヘッダーなど）で認証する場合は、それを `signature_headers` に追加してください。`key_scope` を使わない場合、空のリストや `validate_signature=False` では、分離はまったく行われません。
-  - クライアントは、操作ごとにランダムで予測できないキー（UUID v4 など）を生成するべきです。予測できるキー（注文番号など）は、別のクライアントが同じメソッドとパスで使うこともできます。デフォルトの `wait_timeout=0` では、同じキーを持つ 2 つのリクエストのうち 2 番目のリクエストは、最初のリクエストの実行中は `409` を受け取ります。最初のリクエストのレスポンスが保存された後は、その期限が切れる（`key_ttl`）まで、2 つのシグネチャが異なり、かつ `validate_signature` が有効（デフォルト）であれば、2 番目のリクエストは `422` を受け取ります。そうでなければ、最初のリクエストのレスポンスが 2 番目のリクエストにリプレイされます。どちらの場合も、2 番目のリクエストは実行されません。そのため、別のクライアントがキーを先に使うと、そのキーを使うはずだったリクエストは実行されなくなり、後から使ったクライアントは、シグネチャが一致すれば、そのリクエストのレスポンスを受け取ることがあります。これは、キーがユーザー間で共有された場合と同じです。`key_scope` を使う場合、これができるのは同じスコープのクライアントだけです。別のスコープのクライアントがそのキーを使うと、そのクライアント自身のリクエストが実行されます。
-  - シグネチャに依存しない分離が必要なら、`key_scope` を、ユーザーやテナントのようにアプリケーションが認証したアイデンティティに設定してください。そうすれば、`signature_headers` が空でも `validate_signature=False` でも、スコープの異なるリクエストがロックやキャッシュされたレスポンスを共有することはありません。
-- **0.2.x からのアップグレード**：0.3.0 は 0.2.x が保存したレスポンスとロックを読み取らないため、両者に同じリクエストを同時に処理させてはなりません。[変更履歴のアップグレード手順](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x)に従ってください。
+そのほかの内容は [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md)（英語）にあります。
 
 ### ロックの既知の制限
 
-[Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock)（英語）を参照してください。
-
-ロックはリースです。保持しているリクエストが期限内に更新しない限り、`lock_ttl` の間だけ有効です。idemptx は、リクエストのリースが有効な間にのみエンドポイントを開始しますが、リースによってエンドポイントの副作用が厳密に 1 回だけ起こるようにすることはできません。決して 2 回起きてはならないこと（カードへの請求、注文の発送）は、その副作用を保存するシステムの側でも保証してください。たとえば、同じデータベーストランザクション内で冪等キー（`key_scope` を使う場合は、キーとスコープのアイデンティティ、たとえばテナント ID の組み合わせ）に一意制約をかける、あるいはそのシステムが検証する fencing token を使う、といった方法があります。
+`Idempotency-Key` があっても、エンドポイントの副作用が厳密に 1 回だけ起こるようになるわけではありません。ロックはリースです。保持しているリクエストが期限内に更新しない限り、`lock_ttl` の間だけ有効であり、エンドポイントの実行中に失われることがあります（Redis の再起動、フェイルオーバー、エビクション、あるいはプロセスやその接続の停止）。その場合、最初のリクエストがまだ実行中であっても、リトライがエンドポイントを再度実行することがあります。決して 2 回起きてはならないこと（カードへの請求、注文の発送）は、それを記録するシステムの側でも保証してください。たとえば、同じデータベーストランザクション内で、その操作の ID に一意制約を課します。[Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock)（英語）に、それぞれの場合を挙げています。
 
 ---
 

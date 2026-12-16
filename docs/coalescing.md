@@ -397,7 +397,7 @@ deadlines of its own for what it calls, since one that never returns keeps its c
 waiting, and set `wait_timeout`.
 
 **Redis.** Coalescing needs Redis 7 or 8, and one that runs Lua scripts: the claim script reads `TIME` before it writes,
-which Redis replicates as the script's effects since Redis 7. *Redis Compatibility* lists the permissions it needs. For
+which Redis replicates as the script's effects since Redis 7. [*Redis Compatibility*](redis-compatibility.md) lists the permissions it needs. For
 each group of requests, Redis holds a few short keys: the claim of the run (up to 3 seconds, renewed while it runs), a
 counter of runs (5 seconds after its last write), and, once a run that other processes joined has closed, a mark that
 its response replaces (up to 3 seconds), then the response, about a third larger than its body and headers, for 2

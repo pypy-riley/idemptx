@@ -7,7 +7,7 @@ license = "MIT"
 readme = "README.md"
 homepage = "https://github.com/pypy-riley/idemptx"
 repository = "https://github.com/pypy-riley/idemptx"
-documentation = "https://github.com/pypy-riley/idemptx#readme"
+documentation = "https://github.com/pypy-riley/idemptx/tree/main/docs"
 keywords = ["fastapi", "idempotency", "decorator", "redis", "cache"]
 classifiers = [
   "Framework :: FastAPI",
