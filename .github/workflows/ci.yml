@@ -55,6 +55,19 @@ jobs:
         run: make lint
       - name: Mypy
         run: make typecheck
+      # The links and the anchors of every Markdown file, read from the HTML that cmarkgfm renders the file to (see
+      # "Documentation" in CONTRIBUTING.md), and the tests of that check. cmarkgfm is in a dependency group of its own,
+      # which `make install` leaves out: it has no wheel for the newest Python that the test jobs run. Only this job
+      # installs it, so the test jobs skip tests/test_check_doc_links.py; here IDEMPTX_REQUIRE_CMARKGFM makes those
+      # tests fail, instead of being skipped, if it is missing.
+      - name: Install cmarkgfm
+        run: poetry install --with doc-links
+      - name: Check the links and anchors of the documentation
+        env:
+          IDEMPTX_REQUIRE_CMARKGFM: '1'
+        run: |
+          make check-links
+          poetry run pytest tests/test_check_doc_links.py
 
   readme-translations:
     name: README translations
