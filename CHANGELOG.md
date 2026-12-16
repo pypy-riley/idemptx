@@ -9,6 +9,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-16
+
 ### Fixed
 
 - On a Redis server without Lua scripting, where the lock falls back to `WATCH`/`MULTI`/`EXEC` transactions, a
@@ -20,7 +22,7 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   releasing the lock could delete the other request's lock, refreshing it could extend that lock, and storing the
   response could overwrite a newer one or delete the other request's lock; a retry could then run the endpoint while
   the other request was still running it. The Lua scripts that a server with scripting runs, and taking a lock that
-  nobody holds, were not affected.
+  nobody holds, were not affected (#35).
   - From the `WATCH` until the transaction is over, idemptx now refuses to let its connection connect again, so that
     nothing it refused is sent on a new connection, and starts the operation over from the `WATCH`, as it does when
     the connection fails during the transaction (a connection error or a timeout). idemptx counts these connection
@@ -47,6 +49,31 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
     policy changed may not count, so that the operation may start over more than three times: the limit holds only
     while the client's settings stay as they are. A policy that retries every exception without end may keep the
     operation in the client's own retries.
+
+### Upgrading from 0.5.0
+
+Most applications need no change to their code or configuration: the public API, the options and their defaults, the
+backend interface and the dependencies are those of 0.5.0, and so are the supported versions: Python 3.10 and later,
+redis-py `>=4.5.5,<9` and FastAPI 0.110.1 and later. 0.5.1 changes only what happens on a Redis server without Lua
+scripting, on which the lock falls back to `WATCH`/`MULTI`/`EXEC` transactions; on a server with scripting, 0.5.1
+behaves as 0.5.0 does. On a server without scripting, two cases are the exception:
+
+- If your Redis client uses a `connection_class` of your own, make sure that its connections connect through `connect`
+  and `connect_check_health` only, as redis-py's do: idemptx relies on it and does not check it. For the time of a
+  transaction, idemptx sets `connect`, `connect_check_health` and `retry` on the connection object. If these cannot be
+  set on its connection objects, a lock operation that uses the fallback raises `TypeError`.
+- If your application calls the client's `set_retry()` while a lock operation may be in progress, call it only when
+  none is: changing the retry policy during a transaction is not supported.
+
+0.5.1 computes the same storage keys and signatures as 0.5.0 and uses the same Redis key names, cache records and Lua
+scripts, those of `@coalesce` included, so it replays the responses that 0.5.0 stored, and instances that run 0.5.0
+and 0.5.1 can serve the same requests at the same time, as during a rolling deploy. On a server without scripting,
+though, the instances that still run 0.5.0 keep the problem fixed above until they are replaced: their transactions
+can still run without their `WATCH`, and so delete or extend a lock that a request served by either version holds, or
+overwrite a response that it stored.
+
+If you upgrade from 0.4.x, read [Upgrading from 0.4.x](#upgrading-from-04x) as well, which also says what to read when
+you upgrade from 0.4.0 or 0.3.x.
 
 ## [0.5.0] - 2026-12-15
 
@@ -677,7 +704,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/pypy-riley/idemptx/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.5.0
 [0.4.1]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/pypy-riley/idemptx/compare/v0.3.1...v0.4.0
