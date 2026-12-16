@@ -298,6 +298,38 @@ failures, logging), [key-scope.md](docs/key-scope.md), [coalescing.md](docs/coal
   [docs/redis-compatibility.md](docs/redis-compatibility.md) lists and compare them with the ones they test: change
   the two together.
 
+### Summaries and warnings of the README
+
+`README.md` summarizes each topic in a few sentences, and leaves the conditions to the topic's page of `docs/`:
+
+- It makes no guarantee that holds only under conditions. When the conditions do not fit into the sentence, it says
+  what the feature does and what it does not, and links to the page: don't lengthen a summary to fit them in.
+- The option table under *Advanced Usage* has each option of `@idempotent` with its default and what it controls, not
+  what it guarantees. `tests/test_readme_options.py` compares the names and the defaults, in `README.md` and in each
+  translation, with the signature of `idempotent()`: a change to a default changes the tables in the same pull request.
+- It keeps the warnings below, each as a short sentence in the section the table names, in `README.md` and in every
+  translation: a reader who follows the README without opening `docs/` would otherwise build something unsafe or
+  incorrect. There are at most 15: to add one, merge two or drop one. A pull request that changes one of these
+  sentences, or the section it is in, reads the table again, and each translation of the sentence.
+
+| #  | Warning | Section of `README.md` |
+|----|---------|------------------------|
+| 1  | A new, unpredictable `Idempotency-Key` for each operation; the same key with the same request for each retry | Quick Start |
+| 2  | A key does not make side effects happen exactly once: the lock is a lease, so what must not happen twice is also enforced in the system that records it | Known limitations of the lock |
+| 3  | A `key_ttl` longer than the time within which clients may retry: later, a request with the same key may run the endpoint again | Choosing `key_ttl` |
+| 4  | Not every retry gets the first response: 5xx responses are not cached by default, and exceptions, streaming and file responses never are; when no response was cached, be prepared for a retry to repeat the operation and its side effects | Limitations |
+| 5  | Without `key_scope`, requests with the same key share one lock and one cached response, whoever sends them: the signature check stays on, with every header that says who is asking or that the response depends on | Limitations |
+| 6  | `key_scope` returns an authenticated, stable identity that is never given to someone else, and raises when there is none | Isolating keys per user or tenant (`key_scope`) |
+| 7  | Authentication and authorization in a dependency or a middleware: the endpoint does not run for a replayed or a shared response, and a scope does not authorize | Isolating keys per user or tenant (`key_scope`) |
+| 8  | 0.2.x never serves the same requests at the same time as a later version; the upgrade notes come first when upgrading from before 0.4.1 with header names that are not all lowercase, and before `key_scope` is set, changed or removed | Limitations |
+| 9  | `maxmemory-policy noeviction` on the Redis that idemptx uses, with memory to spare and an alert | Redis Compatibility |
+| 10 | In production, the Redis client has a connect timeout, a read timeout and a limit on its retries, chosen so that a failing command ends, with all its retries, well within `lock_ttl / 3`; the clients of the examples have redis-py's defaults | Redis Compatibility, and a sentence each in Quick Start and Async Redis Backend |
+| 11 | No Redis Cluster, Redis Sentinel, TLS, hiredis parser or client-side caching; no braces in `prefix` | Redis Compatibility |
+| 12 | `InMemoryBackend` is for tests only, never for several processes or production | In-memory Backend (for testing only) |
+| 13 | `@coalesce` is neither a cache nor a way to deduplicate writes: it does not keep a write from happening twice, and a read can miss a write that overlaps it, so a request that must read what was just written is not coalesced | Coalescing concurrent requests without an Idempotency-Key |
+| 14 | The key of `@coalesce` keeps everything that changes the response: no header or query parameter that responses depend on is left out, an identity that is not in the headers goes in with `key_scope`, and `public=True` is only for responses that are the same for everyone, error responses included | Coalescing concurrent requests without an Idempotency-Key |
+| 15 | Across processes, `namespace` tells apart what idemptx cannot see: the application, its data source, the deployment, the version of the response format | Coalescing concurrent requests without an Idempotency-Key |
+
 ## README translations
 
 `README.md` is the authoritative README, and the only one PyPI shows. Its translations sit next to it as

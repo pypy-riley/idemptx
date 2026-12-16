@@ -68,18 +68,37 @@ async def create_order(request: Request):
 > ⚠️ Your endpoint needs a parameter annotated as `Request`. Any name works (e.g. `req: Request`).
 
 Clients send an `Idempotency-Key` header with a new, random value for each operation, such as a UUID v4, and the same
-key with the same request every time they retry that operation. See *Isolation between users* under Limitations for
-why the key must not be predictable.
+key with the same request every time they retry that operation. See *Isolation between users* in
+[Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) for why the key must not be
+predictable.
+
+The client above is created with redis-py's defaults. In production, set its connect timeout, its read timeout and a
+limit on its retries yourself: see [Redis Compatibility](#-redis-compatibility).
 
 ---
 
 ## 💡 Examples
 
-[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) is a payment API that runs
-with Redis in Docker Compose, with the settings this README recommends for payments. Start it with
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) is a payment API that runs with
+Redis in Docker Compose, with the settings that the documentation recommends for payments. Start it with
 `docker compose up --build`, then run its demo, `python3 client.py`: the demo retries a payment, reuses its key for a
-different payment, retries a payment that is still in progress and sends one without a key, and prints each response
-and how often each payment was charged. The example's README explains each response and each setting.
+different payment, retries a payment that is still in progress and sends one without a key, and prints each response and
+how often each payment was charged. The example's README explains each response and each setting.
+
+---
+
+## 📚 Documentation
+
+This README is an overview. The details are in the pages of
+[`docs/`](https://github.com/pypy-riley/idemptx/blob/main/docs/README.md), which are in English only:
+
+| Page | What it covers |
+|---|---|
+| [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md) | Every option of `@idempotent`, choosing `key_ttl`, the lock, storage failures, logging |
+| [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) | Keeping the keys of different users or tenants apart |
+| [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md) | `@coalesce`: sharing one run between concurrent identical requests |
+| [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md) | Supported versions, ACL permissions, client timeouts and retries, memory and eviction |
+| [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) | What is cached and replayed, isolation between users, what the lock does not guarantee |
 
 ---
 
@@ -120,8 +139,6 @@ set `RequestInProgressException.default_retry_after` (in seconds).
 
 ## 🔧 Advanced Usage
 
-See [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md).
-
 ```python
 @idempotent(
     storage_backend=redis_backend,
@@ -139,217 +156,112 @@ See [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanc
 
 The example lists every option in the order of `idempotent()`'s parameters. The last one, `key_scope`, can only be
 passed by name; `user_scope` stands for a function such as the one in
-[Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope).
+[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md).
+
+`storage_backend` is required. The other options, each with its default (the example above sets some of them to other
+values):
+
+| Option | Default | What it controls |
+|---|---|---|
+| `key_ttl` | `3600` | The time to live of a cached response, in seconds. |
+| `required` | `True` | Whether a request must have an `Idempotency-Key`. With `False`, `@idempotent` takes no lock and caches no response for a request without one. |
+| `wait_timeout` | `0` | How long a request waits, at most, for another request that holds the lock for its key, in seconds. `0` does not wait. |
+| `validate_signature` | `True` | Whether a hash of the request (its method, path, query parameters, body and `signature_headers`) is compared with the one stored for its key. |
+| `signature_headers` | `('authorization', 'cookie')` | The request headers that the hash includes. |
+| `cache_status_codes` | `range(100, 500)` | The status codes whose responses are eligible for caching. The default excludes 5xx. |
+| `lock_ttl` | `30` | The lifetime of the lock that a request holds on its key, in seconds. The request tries to refresh it, so the endpoint may run longer than `lock_ttl`. |
+| `on_cache_error` | `'hold_lock'` | What a request does with its lock when storing its response was not confirmed: `'hold_lock'` tries to keep it until `lock_ttl` expires, `'release_lock'` tries to release it at once. |
+| `key_scope` | `None` | A function that returns the scope of a request, such as the ID of the authenticated user or tenant. With `None`, requests have no scope. |
+
+[Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md) describes each option in full.
 
 ### Choosing `key_ttl`
 
-See [Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl).
-
-A retry gets the stored response only while it is cached, for `key_ttl` seconds after the first request stored it.
-A request sent later with the same `Idempotency-Key` runs the endpoint again, as a new request. Choose a `key_ttl`
-longer than the time within which your clients may send a request again:
-
-- The default, 1 hour, covers a client's automatic retries, and a request sent again after a short outage, e.g. by a
-  client that lost its connection for a few minutes.
-- For operations that must not run twice, such as payments and orders, use 24 hours, and reserve Redis memory for it
-  as shown below. For comparison, Stripe's API v1 removes idempotency keys once they are at least 24 hours old
-  ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), and the idempotency utility of Powertools
-  for AWS Lambda keeps its records for 1 hour by default
-  ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
-
-**Memory.** Redis holds every response cached in the last `key_ttl` seconds, so they take about:
-
-```text
-memory ≈ responses cached per second × memory per response × key_ttl
-```
+`key_ttl` is the time to live of a cached response. A request that reuses the `Idempotency-Key` once the response is no
+longer cached may run the endpoint again, so choose a `key_ttl` longer than the time within which your clients may send
+a request again. The default is 1 hour; for operations that must not run twice, such as payments and orders, 24 hours is
+recommended.
+[Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl) gives the
+reasons, and estimates the Redis memory that a `key_ttl` takes.
 
 ### Isolating keys per user or tenant (`key_scope`)
 
-See [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md).
+Without `key_scope`, requests with the same method, path and `Idempotency-Key` share one lock and one cached response,
+whoever sends them. `key_scope` takes a function that returns the scope of a request, a string such as `user-v1:<id>`
+for the authenticated user: requests with different scopes never share a lock or a cached response.
 
-What to keep in mind:
+- **Return an authenticated, stable identity.** Derive the scope from what your authentication verified, never from
+  something that the client can set as it likes, and use an ID that is the same for every retry and is never given to
+  someone else. If a request has no identity, raise: don't fall back to a shared value.
+- **Authenticate and authorize each request in a dependency or a middleware**, not in the endpoint's body: the endpoint
+  does not run for a request that gets a replayed response, nor for one that gets a response shared by `@coalesce`. A
+  scope only groups requests; it does not authorize them.
 
-- **The endpoint does not run for a replay**, so neither does a check in its body. Authenticate and authorize each
-  request in a dependency or a middleware, which run for replays too. Otherwise a request whose permissions have been
-  reduced since, e.g. one with a token that may no longer make payments and `signature_headers=()`, still receives the
-  response stored for its scope.
-- **Use an authenticated identity, and a stable one.** The scope decides whose responses a request can receive.
-  Derive it from what your authentication verified, never from a header or a parameter that the client can set as it
-  likes (a tenant header is fine once your application has checked that the user belongs to that tenant). Don't use the
-  token, an email address or a display name, which change or can be reused: use stable IDs that are never given to
-  someone else.
-- **Fail rather than share.** If a request has no identity, raise. Don't format `None` or an empty ID into the string
-  (`f'user-v1:{None}'` is a valid scope, the same for every such request), and don't fall back to a shared value such
-  as `'anonymous'`.
-
-**`signature_headers` with `key_scope`.** Within a scope, the signature check still applies, so keep the default,
-`('authorization', 'cookie')`, unless you have a reason to change it. With the default, a retry sent with a renewed
-access token gets a `422`, as without `key_scope`. If the scope is the authenticated user, you can leave
-`authorization` out, `signature_headers=('cookie',)`, so that such a retry gets the stored response instead, but only
-if a response may go to every token and session of that user: the retry receives it exactly as it was stored, its body
-and `Set-Cookie` headers included, so a session with fewer permissions, or on another device, would receive what the
-first one got. Leave `cookie` out only on the same condition, and keep any other header that your responses depend on.
-
-**Turning `key_scope` on, changing it or turning it off.** When upgrading from 0.3.x or 0.4.0 to 0.4.1 with `key_scope`
-unset and other options unchanged, requests whose header names are all lowercase keep their storage keys and signatures:
-processes with and without the upgrade share locks and stored responses for such requests, so you can upgrade them one
-at a time. Before 0.4.1, idemptx found the `Idempotency-Key` and the headers in `signature_headers` under lowercase
-names only: if a server or a middleware gives your application names in another case, read [Upgrading from
-0.4.0](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040) before you upgrade. An upgrade
-from 0.2.x is different: 0.3.0 and later do not read the responses and locks that 0.2.x stored, so follow the [upgrade
-steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x) before
-deploying. Setting `key_scope` on an endpoint, changing what it returns or removing it changes the keys of that
-endpoint's requests: an attempt sent before the change and its retry after it no longer share a lock or a stored
-response, so the retry runs the endpoint again, even while the first attempt is still running. idemptx never looks a
-request up under both keys (no dual reads): it cannot check both atomically, and a response stored without a scope does
-not record whose it was. Waiting for `lock_ttl` or `key_ttl` to pass does not make the change safe either: a request
-keeps its lock for as long as it runs, and a client may retry later than `key_ttl`. So:
-
-- Change every process that serves the endpoint together, or route requests so that all attempts of an operation reach
-  processes with the same setting: processes with different settings do not see each other's locks.
-- Make the change while no request of the endpoint is in progress, or keep sending the requests of operations started
-  before the change to processes with the old setting, for as long as clients may retry them.
-- Protect what must not happen twice in the system that records it as well, as described under
-  [Known limitations of the lock](#known-limitations-of-the-lock), so that a retry that runs the endpoint again cannot
-  repeat its side effect: record a unique ID of the operation in the same database transaction, or give a payment
-  provider that supports idempotency keys an ID of the operation. Pass it the `Idempotency-Key` as it is only if the
-  provider keeps keys apart by the same identity as your scope, e.g. each tenant has a provider account of its own:
-  through an account that several tenants share, two tenants that send the same key would get one operation's result.
-  Otherwise, pass an ID that differs between tenants and between operations and stays the same for every attempt,
-  such as `json.dumps([tenant_id, idempotency_key])` or the ID of an order that the client sends with each attempt.
-- Operations started before the change keep their downstream ID: if what you pass to the provider changes with the
-  setting, keep passing the earlier ID for the retries of those operations, whether you turn `key_scope` on or turn it
-  off again.
+[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) has
+an example, every rule for the function, and what to do before you turn `key_scope` on, change it or turn it off.
 
 ### Lock and concurrency
 
-See [Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency).
+A request takes a lock on its key before it runs the endpoint, and tries to refresh it periodically while the endpoint
+runs, so the endpoint may run longer than `lock_ttl`.
+[Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency)
+describes what happens when the lock expires, when a request is cancelled and when its client disconnects. The lock is a
+lease, not a guarantee that the endpoint's side effects happen exactly once: see
+[Known limitations of the lock](#known-limitations-of-the-lock).
 
 ### Storage failures
 
-See [Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures).
+When a call to the storage backend raises, idemptx treats its outcome as unknown, not as failed: the command may have
+run before its reply was lost. When storing a response is not confirmed, the client may still get the response, and
+`on_cache_error` only controls what the request tries to do with its lock, if it still holds it.
+[Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures) describes
+each case.
 
 ### Logging
 
-See [Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging).
+idemptx reports what needs attention, such as a lock it found lost, a cache write it could not confirm or an invalid
+scope, as warnings and errors of the `idemptx` logger and the loggers below it:
+[Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging) has a minimal setup for an
+application that does not configure logging.
 
 ---
 
 ## 🤝 Coalescing concurrent requests without an Idempotency-Key
 
-See [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md).
+With `@coalesce()`, concurrent identical `GET` and `HEAD` requests without an `Idempotency-Key` can share one run of the
+endpoint: while one of them runs it, others with the same key can wait for it and get a copy of its response, instead of
+running the endpoint again. It is meant for an endpoint that is slow or expensive to run, such as a report or a call to
+another service, when many clients ask for the same thing at the same time. It is opt-in, per route.
 
-### What it does, and what it does not
+- **It is neither a cache nor a way to deduplicate writes.** It cannot keep a write, such as a payment, from happening
+  twice: for retries of a write, use `@idempotent`.
+- **It is best effort.** A waiting request may run the endpoint itself if the response cannot be shared, the run it
+  waited for raised an exception, or its `wait_timeout` expires. None of these cases produces an error of its own from
+  `@coalesce`.
+- **It works within each event loop**, that is within each worker process, usually. With a Redis `storage_backend` whose
+  server runs Lua scripts, coalescing can extend across workers and pods: see
+  [Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods).
+- **A read can miss a write that overlaps it.** To read what a client has just written, send a request that is not
+  coalesced.
+- **Keep in the key everything that changes the response.** By default, the key includes every request header and the
+  query string. Don't leave out a header (`ignore_headers`) or a query parameter (`key_func`) that your responses depend
+  on, credentials in the query included; put an identity that is not in the headers into the key with `key_scope`; and
+  use `public=True` only for responses that are the same for everyone, error responses included.
+- **Across processes, `namespace` must tell apart what idemptx cannot see**: the application, its data source, the
+  region and environment of the deployment, and the version of the response format.
 
-See [What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not).
+[Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md)
+has the rest, section by section:
 
-`@coalesce()` makes concurrent identical `GET` and `HEAD` requests without an `Idempotency-Key` share one run of the
-endpoint: while one of them runs it, the others with the same key wait, and each gets a copy of its response, instead of
-running the endpoint again. It helps an endpoint that is slow or expensive to run, such as a report or a call to another
-service, when many clients ask for the same thing at the same time. It is opt-in, per route.
-
-- **It is not idempotency.** Nothing is cached: a request that arrives once the response has been handed out runs the
-  endpoint again. It cannot keep a write, such as a payment, from happening twice; use `@idempotent` for that.
-- **It is best effort.** When a response cannot be shared, the endpoint raises, a request's `wait_timeout` runs out or
-  `max_in_flight` keys are coalesced already, the request runs the endpoint itself. `@coalesce` never answers with an
-  error of its own.
-- **Requests are coalesced within each event loop**, that is within each worker process, usually: a request that arrives
-  at another worker runs the endpoint there. With a Redis `storage_backend` whose server runs Lua scripts, they are also
-  coalesced across workers and pods: see [Across workers and pods](#across-workers-and-pods).
-
+- <a name="what-it-does-and-what-it-does-not"></a>[What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not)
 - <a name="example"></a>[Example](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#example)
-
-### Which requests are the same
-
-See [Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same).
-
-**`ignore_headers`** leaves headers out of the key, such as tracing headers that differ on every request and would keep
-any two requests apart: `traceparent`, `tracestate`, `baggage`, `x-request-id`, `x-amzn-trace-id`, `cf-ray`,
-`x-cloud-trace-context`, `sentry-trace`. Leave out only headers that your responses do not depend on. `authorization`,
-`proxy-authorization`, `cookie`, `host` and `x-api-key` cannot be left out (`ValueError` when the decorator is applied).
-
-**`key_scope`** takes a function with the same contract as `@idempotent(key_scope=...)`, described under
-[Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope): requests with different
-scopes never share a response. The scope partitions requests; it does not authorize them. Authenticate and authorize in a dependency,
-and have `key_scope` read the identity that the dependency verified. It is called once for each request that may be
-coalesced, after `key_func`; an `HTTPException` that it raises reaches the client as it is, and anything else it raises
-or returns that is not a valid scope makes the request fail with a `500`, as with `@idempotent`. The headers stay in the
-key with a scope: users of one tenant whose credentials differ still do not share a response.
-
-**`key_func`** takes a function of the `Request`, sync or async like `key_scope`, whose result stands for the raw query
-string in the key, e.g. the query parameters sorted, without tracking parameters such as `utm_source`. It replaces the
-query and nothing else: the method, the path, the headers, the scope and the body stay in the key. If it returns `None`,
-the request runs the endpoint itself. It must return a string of at most 4,096 bytes in UTF-8 that is not blank, or
-`None`; its errors are handled as those of `key_scope`. If credentials travel in the query (`?api_key=...`), the result
-must keep them.
-
-**`public=True`** declares that the response does not depend on who asks: the key holds only the `Host`, `Accept`,
-`Accept-Encoding` and `Accept-Language` headers, so requests from different users and with different credentials share
-it. Two protections come with it: a `3xx` response, whose `Location` may differ between users, and a response with
-`Cache-Control: private` (a warning is logged once per endpoint) are never shared. It cannot be combined with
-`key_scope`, nor with `ignore_headers` unless that is empty (`TypeError`). Use it only for responses that are the same
-for everyone, such as a public catalog.
-
-**Identity that is not in the headers.** A client certificate (mTLS), the client's address, an identity header that a
-proxy adds and that you left out with `ignore_headers`, or a token in the query that `key_func` drops: requests that
-differ only there have the same key and share a response. Put such an identity in the scope with `key_scope`. idemptx
-cannot tell every way an application identifies its clients. Anonymous requests that are the same in every respect are
-coalesced, as intended.
-
+- <a name="which-requests-are-the-same"></a>[Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same)
 - <a name="which-responses-are-shared"></a>[Which responses are shared](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-responses-are-shared)
 - <a name="waiting-deadlines-and-cancellation"></a>[Waiting, deadlines and cancellation](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#waiting-deadlines-and-cancellation)
 - <a name="with-idempotent"></a>[With `@idempotent`](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#with-idempotent)
-
-### Freshness and scope
-
-See [Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope).
-
-A group of requests closes when the response of its run is handed out: a request that arrives from then on starts a new
-run. So a response is at most one run of the endpoint old. A request that arrives while an identical one runs gets that
-one's response, even if a write happened in between: this is what coalescing means. To read what a client has just
-written, send a request that is not coalesced, e.g. have `key_func` return `None` for it.
-
-Without a Redis `storage_backend`, or with one whose server runs no Lua scripts, requests are coalesced per event loop.
-With several workers, each worker runs the endpoint once for each group of concurrent requests that reaches it.
-
-With one that runs them, a group of requests in several processes closes in Redis, in one script, before any of them
-gets the response: a request that arrives from then on, in any process, starts a new run. The run publishes its response
-in Redis only once it closed, after handing it out, for 2 seconds, and only if requests of other processes joined it
-before it closed: only those get it. If closing the run fails, or takes longer than 100 ms in all (every round trip of
-it included, two more when Redis has lost the script), the response is handed out all the same and nothing is published:
-the requests of other processes that waited for the run, and a request that joins it in Redis before Redis knows that it
-closed, go on to a new run. This holds as long as Redis keeps its data: if its state goes back in time, because its
-clock was set back while it lost the counter of a group's runs, it was restored from an older snapshot, or a failover
-lost writes it had acknowledged, a run that was handed out already can be started again in Redis, and a request that
-joins it gets that response. Keep the clock of the Redis server from stepping back (have NTP slew it), and do not
-restore the Redis that coalescing uses from an old snapshot. While Redis fails, each worker coalesces its own requests
-only, and two workers may each run the endpoint for the same group of requests.
-
+- <a name="freshness-and-scope"></a>[Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope)
 - <a name="limitations-of-coalescing"></a>[Limitations of coalescing](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#limitations-of-coalescing)
-
-### Across workers and pods
-
-See [Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods).
-
-**What to put in `namespace`.** idemptx tells routes apart by their path as declared (`/{x:int}` and `/{x:str}` are two
-routes), the module and qualified name of the endpoint, and the route's response model (a generic one, such as
-`Page[Item]` with Pydantic 2, by its model and the module and name of each argument) and settings. It cannot see the
-rest of what makes two responses differ: the logical app, its data source, the region and environment of the deployment,
-the version of the response format. Put those in `namespace` (at most 1,024 bytes in UTF-8; it goes into the Redis keys
-hashed), and change it when old and new processes of a rolling deploy must not share responses. Two apps that one
-factory builds with the same routes need a namespace each if they read different data:
-
-```python
-def create_app(region: str) -> FastAPI:
-    app = FastAPI()
-
-    @app.get('/products')
-    @coalesce(storage_backend=redis_backend, namespace=f'catalog/{region}/prod/v3')
-    async def products(request: Request) -> list[Product]:
-        return await list_products(region)
-
-    return app
-```
+- <a name="across-workers-and-pods"></a>[Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods)
 
 ---
 
@@ -363,11 +275,12 @@ async_client = aioredis.Redis(host='localhost', port=6379, db=0)
 async_backend = AsyncRedisBackend(async_client)
 ```
 
+This client is created with redis-py's defaults as well: see [Redis Compatibility](#-redis-compatibility) for what to
+set in production.
+
 ---
 
 ## 🧩 Redis Compatibility
-
-See [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md).
 
 | Supported             | Tested in CI                                                                |
 |-----------------------|-----------------------------------------------------------------------------|
@@ -376,84 +289,26 @@ See [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/r
 | Backends              | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
 | Client settings       | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
 
-idemptx uses the client you pass in as it is: it never changes its protocol, retries, timeouts or pool. What
-follows is what those settings mean for it.
+idemptx does not configure the client that you pass in: its protocol, retries, timeouts and pool are up to you. So the
+following is yours to set up:
 
-- **Retries and timeouts** depend on the redis-py version and on how the client is created (sync and async alike;
-  the timeouts are `socket_connect_timeout` and `socket_timeout`):
-
-  | redis-py  | Retries, `Redis(...)`                 | Retries, `Redis.from_url(...)` | Connect and read timeout |
-  |-----------|---------------------------------------|--------------------------------|--------------------------|
-  | 4.5.5–5.x | none (1 with `retry_on_timeout=True`) | none                           | none (wait forever)      |
-  | 6.x, 7.x  | 3                                     | none                           | none (wait forever)      |
-  | 8.x       | 10                                    | none                           | 5 s                      |
-
-  A request refreshes its lock every `lock_ttl / 3` seconds (10 s with the default `lock_ttl=30`). Choose
-  `socket_timeout` so that a command, with all its retries, ends well within that: otherwise a stalled connection can
-  hold up the refreshes until the lock expires, and a retry with the same key then runs the endpoint a second time.
-  Retries also make a call to an unreachable Redis take longer before it fails, and `wait_timeout` does not cut a
-  call short. Rather than rely on defaults that change between versions, set `retry` and `socket_timeout` on the
-  client yourself.
-
-  Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
-  without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
-  failure (see *Storage failures*): the request gets a `500` before the endpoint runs, so nothing runs twice, but
-  every process answers a few requests with `500` until its connections are replaced. In a test, this happened with
-  the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with `Redis(...)`) and with
-  `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself. Retrying on
-  `ConnectionError` and `TimeoutError` avoided it with every redis-py version tested, e.g. twice, 20 to 100 ms apart:
-
-  ```python
-  import redis
-  import redis.asyncio as aioredis
-  from redis.asyncio.retry import Retry as AsyncRetry
-  from redis.backoff import ExponentialBackoff
-  from redis.retry import Retry
-
-  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
-
-  client = redis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  async_client = aioredis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  ```
-
-  The async client needs the `Retry` of `redis.asyncio.retry`, the sync client the one of `redis.retry`, and
-  `Redis.from_url(...)` takes the same arguments. Keep `retry_on_error`: with redis-py 4.x, `retry` alone did not
-  prevent the failure. Set `socket_connect_timeout` as well: redis-py 8 waits up to 5 s to connect otherwise.
-
-- **Memory limit and eviction**: every key idemptx stores has a TTL (`key_ttl` for a cached response, `lock_ttl` for
-  a lock), so once Redis reaches `maxmemory`, any `maxmemory-policy` but `noeviction` can evict them, the `volatile-*`
-  policies included. An evicted response lets a retry run the endpoint again. An evicted lock lets a retry run it
-  while the first request is still running it; the first request logs `Lost idempotency lock ...` if its endpoint is
-  still running at its next refresh. In a test with Redis 7.4 and 8.12 filled past `maxmemory`, every evicting policy
-  evicted stored responses, and all but `allkeys-lfu` and `volatile-lfu` also evicted the lock of a request whose
-  endpoint was running, so that a retry ran the endpoint a second time.
-
-  So use `maxmemory-policy noeviction` on the Redis that idemptx uses, ideally a Redis of its own: the policy applies
-  to the whole server, so it cannot be shared with a cache that relies on eviction. Set `maxmemory` with room to spare
-  above the estimate in [Choosing `key_ttl`](#choosing-key_ttl), and alert well before `used_memory` (in
-  `INFO memory`) reaches it; `evicted_keys` (in `INFO stats`) must stay at 0. Redis defaults to `noeviction`, but a
-  server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
-  ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
-  check `CONFIG GET maxmemory-policy`, or your service's settings.
+- **Timeouts and retries.** Set `socket_connect_timeout`, `socket_timeout` and a `retry` with a limited number of
+  retries on the client yourself, and choose them so that a command that fails ends, with all its retries, well within
+  `lock_ttl / 3` (10 s with the default `lock_ttl`): redis-py's defaults differ between versions, and with some of them
+  a command can wait forever. The clients in *Quick Start* and *Async Redis Backend* use those defaults.
+- **Memory.** Use `maxmemory-policy noeviction` on the Redis that idemptx uses: any other policy can evict locks and
+  cached responses once Redis reaches `maxmemory`. Set `maxmemory` with room to spare and alert well before memory runs
+  out: with `noeviction`, a Redis that is full refuses new locks and responses instead.
 - **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and client-side
-  caching, for `@coalesce` as for `@idempotent`. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback of the
-  lock does not work, and the lock scripts need a request's cache entry and lock in the same slot: keys put the
-  idempotency key in a `{...}` hash tag for that, which a `prefix` containing `{` or `}` breaks. Keep braces out of
-  `prefix`.
+  caching. Keep `{` and `}` out of the backend's `prefix`.
+
+Redis stores response bodies and headers, which can include `Set-Cookie`, so restrict access to Redis.
+[Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md) has the details of
+each point, an example of such a client and the ACL permissions that idemptx needs;
+[Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl) estimates
+the memory to reserve; and
+[Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock)
+has the contract for a storage backend of your own.
 
 ---
 
@@ -489,30 +344,34 @@ before `validate_signature` was turned off.
 
 ## ❗️Limitations
 
-See [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md).
+- **Not every retry gets the first response.** 5xx responses are not cached by default, and a raised exception, a
+  `StreamingResponse` or a `FileResponse` is never cached, whatever `cache_status_codes` says. If no response was
+  cached, be prepared for a retry to repeat the operation and its side effects.
+- **Without `key_scope`, requests with the same method, path and `Idempotency-Key` share one lock and one cached
+  response, whoever sends them.** Keep the signature check on (`validate_signature=True`, the default), and list in
+  `signature_headers` every header that says who is asking or that the response depends on: the default has only
+  `authorization` and `cookie`.
+- **An upgrade, or a change to `key_scope`, can change storage keys or signatures.** 0.2.x must not serve the same
+  requests at the same time as a later version: follow the
+  [upgrade steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x). If
+  a server or a middleware gives your application header names that are not all lowercase, read
+  [Upgrading from 0.4.0](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040) before you
+  upgrade from a version before 0.4.1. And before you set `key_scope` on an endpoint, change what it returns or remove
+  it, read
+  [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md).
 
-- **What is replayed**: the exact body bytes, status code and headers, in their original order (repeated headers such as several `Set-Cookie` included). Only `Content-Length` is not stored: it is recomputed from the body and comes after the stored headers. `StreamingResponse` and `FileResponse` are never cached: they are passed through and a warning is logged once per endpoint, so retries run the endpoint again. Raised exceptions (e.g. `HTTPException`) are not cached either.
-- **Status codes**: 5xx responses are not cached by default, so a retry runs again. Use `cache_status_codes` to choose what is cached, e.g. `cache_status_codes=range(200, 300)` or `range(100, 600)` to cache everything. A retry after a response that was not cached, or after the endpoint raised an exception, runs the endpoint again, and so repeats whatever the first attempt did before it failed, e.g. a charge whose confirmation was lost: pass the `Idempotency-Key` on to the service that makes such a change if it supports idempotency keys, or deduplicate where the change is recorded. With `key_scope`, pass the key on as it is only if that service keeps keys apart by the same identity as the scope (see *Turning `key_scope` on, changing it or turning it off*).
-- **Request signature**: the method, path, query parameters (sorted by name), the raw body and the headers listed in `signature_headers` (default: `('authorization', 'cookie')`). Other headers (`User-Agent`, tracing IDs, ...) may change between retries. With `validate_signature=False` no signature is computed and new responses get no `X-Idempotency-Signature`.
-- **Isolation between users**: without `key_scope`, the cache key is only the method, the path and the `Idempotency-Key`; it does not include the user. What keeps one user from getting another user's cached response (body and `Set-Cookie` included, replayed as is) when both send the same key is then the signature check, which only works if the credentials are in `signature_headers`. With `key_scope`, requests with different scopes never share a cached response, and what follows applies only to requests with the same scope (see [Isolating keys per user or tenant (`key_scope`)](#isolating-keys-per-user-or-tenant-key_scope)):
-  - `Cookie` is in the default so that cookie-based sessions are isolated the same way as `Authorization`: another user reusing the key gets `ConflictRequestException` (a 422 with `install_exception_handlers`) instead of the first user's response.
-  - The cost: a retry whose `Cookie` header changed (for example because the first response set a new cookie, or a tracking cookie changed) also gets `ConflictRequestException` (422). You can narrow the list, e.g. `signature_headers=('authorization',)`, but then you must make sure an `Idempotency-Key` is never shared between users (e.g. clients generate random keys and do not reuse them), or that different users always have different scopes with `key_scope`.
-  - `Authorization` has the same cost: a client that renews its access token between two attempts of a request, as OAuth and JWT clients do when a token expires, sends the retry with another `Authorization` header, and that retry also gets `ConflictRequestException` (422), although it comes from the same user. To avoid it, send every attempt of a request with the same token while it is valid, e.g. by renewing a token that is about to expire before the first attempt rather than between attempts. Leaving `authorization` out of `signature_headers` avoids it as well, but then, as with `Cookie`, you must make sure an `Idempotency-Key` is never shared between users. With `key_scope` set to the authenticated user, different users never share a key, and you can leave `authorization` out if a stored response may go to every token and session of the same user: the retry receives it exactly as it was stored, `Set-Cookie` included, whatever the permissions of its own token or session (see *`signature_headers` with `key_scope`*).
-  - If clients authenticate with another header (an API key, a tenant header, ...), add it to `signature_headers`. Without `key_scope`, an empty list or `validate_signature=False` gives no isolation at all.
-  - Clients should generate a random, unpredictable key for each operation, such as a UUID v4. A key that can be predicted, such as an order number, can also be used by another client, with the same method and path. With the default `wait_timeout=0`, the second of two requests with the same key gets `409` while the first runs. Once the first one's response is stored, and until it expires (`key_ttl`), the second gets `422` if their signatures differ and `validate_signature` is on (the default); otherwise the first one's response is replayed to it. In neither case does the second request run. So another client that uses the key first keeps the request it was meant for from running, and one that uses it later can receive that request's response if their signatures match, as when a key is shared between users. With `key_scope`, only a client with the same scope can do this: a client with another scope that uses the key runs a request of its own.
-  - For isolation that does not depend on the signature, set `key_scope` to an identity that your application authenticates, such as the user or the tenant: requests with different scopes then never share a lock or a cached response, even with an empty `signature_headers` or `validate_signature=False`.
-- **Upgrading from 0.2.x**: 0.3.0 does not read the responses and locks that 0.2.x stored, so the two must not serve the same requests at the same time. Follow the [upgrade steps in the changelog](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
+[Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) has the rest.
 
 ### Known limitations of the lock
 
-See [Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock).
-
-The lock is a lease: it lives for `lock_ttl` unless the request that holds it refreshes it in time. idemptx starts the
-endpoint only while its request's lease is valid, but a lease cannot make the endpoint's side effects happen exactly
-once. If something must never happen twice (charging a card, shipping an order), enforce it also in the system that
-stores that side effect, for example with a unique constraint on the idempotency key (with `key_scope`, on the key
-together with the identity in the scope, such as the tenant ID) in the same database transaction, or with fencing
-tokens checked by that system.
+An `Idempotency-Key` does not make an endpoint's side effects happen exactly once. The lock is a lease: it lives for
+`lock_ttl` unless the request that holds it refreshes it in time, and it can be lost while the endpoint runs (when Redis
+restarts, fails over or evicts it, or when the process or its connection stalls). A retry can then run the endpoint
+again, even while the first request is still running. If something must never happen twice (charging a card, shipping an
+order), enforce it also in the system that records it, for example with a unique constraint on the ID of the operation
+in the same database transaction.
+[Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock)
+lists the cases.
 
 ---
 

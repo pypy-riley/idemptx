@@ -37,7 +37,7 @@ passed by name; `user_scope` stands for a function such as the one in
   signature. With the default, a request that reuses a key with other credentials (another user's token or session
   cookie) gets a 422 instead of the first response, unless `key_scope` gives the two requests different scopes: the
   second one then runs as a new request. Users who send the same credentials, such as an API key that a team shares,
-  have the same signature. Read *Isolation between users* under Limitations below before narrowing it, and add any
+  have the same signature. Read [*Isolation between users*](limitations.md) under Limitations before narrowing it, and add any
   other header your clients authenticate with. It must be a sequence of names, not a single string.
 - `cache_status_codes` (default `range(100, 500)`, i.e. everything but 5xx): Status codes whose responses are cached
   and replayed. A response with another status is still returned, but not cached, so a retry with the same key runs

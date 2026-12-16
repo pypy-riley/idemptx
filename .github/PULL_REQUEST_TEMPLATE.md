@@ -31,7 +31,9 @@
 - [ ] The documentation matches the change (`docs/`, README.md, CONTRIBUTING.md, docstrings): the details of a
       contract are in its page of `docs/`, and `README.md` changed too where something it says no longer holds or
       users must be warned before they read `docs/`. If `README.md` changed, every `README.<language>.md` translates
-      the change and names the new hash in its first line, and `make check-translations` passes.
+      the change and names the new hash in its first line, and `make check-translations` passes. A change to a
+      summary of `README.md` adds no guarantee that holds only under conditions, and keeps each warning that
+      "Summaries and warnings of the README" in CONTRIBUTING.md lists, in every translation too.
 - [ ] A change to behavior, defaults, response headers or the public API passes `make example`, and updates the
       payments example (its code, its README, the expectations in `client.py`) where they no longer hold.
 - [ ] A change that adds, removes or renames a job of `.github/workflows/ci.yml`, or changes a job's matrix, says so

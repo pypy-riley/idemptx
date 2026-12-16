@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:99a3327da256cacaf1d00981b993e1ff63156f43c1f6f01b82809d2416695571 -->
+<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -67,13 +67,29 @@ async def create_order(request: Request):
 
 > ⚠️ Su endpoint necesita un parámetro anotado como `Request`. Cualquier nombre sirve (p. ej., `req: Request`).
 
-Los clientes envían en el encabezado `Idempotency-Key` un valor nuevo y aleatorio para cada operación, como un UUID v4, y la misma clave con la misma solicitud cada vez que reintentan esa operación. Consulte *Aislamiento entre usuarios* en Limitaciones para saber por qué la clave no debe ser predecible.
+Los clientes envían en el encabezado `Idempotency-Key` un valor nuevo y aleatorio para cada operación, como un UUID v4, y la misma clave con la misma solicitud cada vez que reintentan esa operación. Consulte *Isolation between users* en [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) (en inglés) para saber por qué la clave no debe ser predecible.
+
+El cliente anterior se crea con los valores por defecto de redis-py. En producción, configure usted mismo su tiempo de espera de conexión, su tiempo de espera de lectura y un límite para sus reintentos: consulte [Compatibilidad con Redis](#-compatibilidad-con-redis).
 
 ---
 
 ## 💡 Ejemplos
 
-[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) es una API de pagos que se ejecuta con Redis en Docker Compose, con la configuración que este documento recomienda para pagos. Iníciela con `docker compose up --build` y luego ejecute su demostración, `python3 client.py`: la demostración reintenta un pago, reutiliza su clave de idempotencia para un pago distinto, reintenta un pago que todavía está en curso y envía uno sin clave, y muestra cada respuesta y cuántas veces se cobró cada pago. El README del ejemplo explica cada respuesta y cada ajuste.
+[`examples/payments`](https://github.com/pypy-riley/idemptx/tree/main/examples/payments) es una API de pagos que se ejecuta con Redis en Docker Compose, con la configuración que la documentación recomienda para pagos. Iníciela con `docker compose up --build` y luego ejecute su demostración, `python3 client.py`: la demostración reintenta un pago, reutiliza su clave de idempotencia para un pago distinto, reintenta un pago que todavía está en curso y envía uno sin clave, y muestra cada respuesta y cuántas veces se cobró cada pago. El README del ejemplo explica cada respuesta y cada ajuste.
+
+---
+
+## 📚 Documentación
+
+Este README es una visión general. Los detalles están en las páginas de [`docs/`](https://github.com/pypy-riley/idemptx/blob/main/docs/README.md) (en inglés), disponibles solo en inglés:
+
+| Página | Qué cubre |
+|---|---|
+| [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md) (en inglés) | Todas las opciones de `@idempotent`, cómo elegir `key_ttl`, el bloqueo, los fallos del almacenamiento, el registro |
+| [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) (en inglés) | Mantener separadas las claves de usuarios o inquilinos distintos |
+| [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md) (en inglés) | `@coalesce`: compartir una sola ejecución entre solicitudes concurrentes idénticas |
+| [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md) (en inglés) | Versiones compatibles, permisos de ACL, tiempos de espera y reintentos del cliente, memoria y desalojo |
+| [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) (en inglés) | Qué se almacena en caché y se reproduce, el aislamiento entre usuarios, lo que el bloqueo no garantiza |
 
 ---
 
@@ -101,8 +117,6 @@ Un manejador que usted mismo registre para una de estas excepciones tiene priori
 
 ## 🔧 Uso avanzado
 
-Consulte [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md) (en inglés).
-
 ```python
 @idempotent(
     storage_backend=redis_backend,
@@ -118,119 +132,73 @@ Consulte [Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/a
 )
 ```
 
-El ejemplo enumera todas las opciones en el orden de los parámetros de `idempotent()`. La última, `key_scope`, solo se puede pasar por nombre; `user_scope` representa una función como la de [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope).
+El ejemplo enumera todas las opciones en el orden de los parámetros de `idempotent()`. La última, `key_scope`, solo se puede pasar por nombre; `user_scope` representa una función como la de [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) (en inglés).
+
+`storage_backend` es obligatorio. Las demás opciones, cada una con su valor por defecto (el ejemplo anterior da otros valores a algunas de ellas):
+
+| Opción | Valor por defecto | Qué controla |
+|---|---|---|
+| `key_ttl` | `3600` | El tiempo de vida de una respuesta en caché, en segundos. |
+| `required` | `True` | Si una solicitud debe tener una `Idempotency-Key`. Con `False`, `@idempotent` no adquiere ningún bloqueo para una solicitud que no la tiene, ni almacena su respuesta en caché. |
+| `wait_timeout` | `0` | Cuánto espera una solicitud, como máximo, a otra solicitud que tiene el bloqueo de su clave, en segundos. `0` no espera. |
+| `validate_signature` | `True` | Si se compara un hash de la solicitud (su método, ruta, parámetros de consulta, cuerpo y `signature_headers`) con el almacenado para su clave. |
+| `signature_headers` | `('authorization', 'cookie')` | Los encabezados de la solicitud que incluye el hash. |
+| `cache_status_codes` | `range(100, 500)` | Los códigos de estado cuyas respuestas pueden almacenarse en caché. El valor por defecto excluye los 5xx. |
+| `lock_ttl` | `30` | La duración del bloqueo que una solicitud tiene sobre su clave, en segundos. La solicitud intenta renovarlo, de modo que el endpoint puede ejecutarse durante más tiempo que `lock_ttl`. |
+| `on_cache_error` | `'hold_lock'` | Qué hace una solicitud con su bloqueo cuando no se confirmó que su respuesta se almacenara: `'hold_lock'` intenta conservarlo hasta que expire `lock_ttl`, `'release_lock'` intenta liberarlo de inmediato. |
+| `key_scope` | `None` | Una función que devuelve el ámbito de una solicitud, como el ID del usuario o del inquilino autenticado. Con `None`, las solicitudes no tienen ámbito. |
+
+[Advanced Usage](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md) (en inglés) describe cada opción por completo.
 
 ### Cómo elegir `key_ttl`
 
-Consulte [Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl) (en inglés).
-
-Un reintento obtiene la respuesta almacenada solo mientras está en caché, durante `key_ttl` segundos después de que la primera solicitud la almacenara. Una solicitud enviada más tarde con la misma `Idempotency-Key` vuelve a ejecutar el endpoint, como una solicitud nueva. Elija un `key_ttl` más largo que el tiempo dentro del cual sus clientes pueden volver a enviar una solicitud:
-
-- El valor por defecto, 1 hora, cubre los reintentos automáticos de un cliente y una solicitud enviada de nuevo tras una interrupción breve, p. ej., por un cliente que perdió la conexión durante unos minutos.
-- Para operaciones que no deben ejecutarse dos veces, como pagos y pedidos, use 24 horas y reserve memoria de Redis para ello como se muestra más abajo. A modo de comparación, la API v1 de Stripe elimina las claves de idempotencia cuando tienen al menos 24 horas de antigüedad ([Idempotent requests](https://docs.stripe.com/api/idempotent_requests)), y la utilidad de idempotencia de Powertools for AWS Lambda conserva sus registros durante 1 hora por defecto ([Adjusting expiration window](https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/#adjusting-expiration-window)).
-
-**Memoria.** Redis guarda cada respuesta almacenada en caché en los últimos `key_ttl` segundos, por lo que ocupan aproximadamente:
-
-```text
-memory ≈ responses cached per second × memory per response × key_ttl
-```
+`key_ttl` es el tiempo de vida de una respuesta en caché. Una solicitud que reutiliza la `Idempotency-Key` cuando la respuesta ya no está en caché puede volver a ejecutar el endpoint, así que elija un `key_ttl` más largo que el tiempo dentro del cual sus clientes pueden volver a enviar una solicitud. El valor por defecto es 1 hora; para las operaciones que no deben ejecutarse dos veces, como pagos y pedidos, se recomiendan 24 horas. [Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl) (en inglés) explica los motivos y estima la memoria de Redis que ocupa un `key_ttl`.
 
 ### Aislar las claves por usuario o inquilino (`key_scope`)
 
-Consulte [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) (en inglés).
+Sin `key_scope`, las solicitudes con el mismo método, la misma ruta y la misma `Idempotency-Key` comparten un bloqueo y una respuesta en caché, las envíe quien las envíe. `key_scope` recibe una función que devuelve el ámbito de una solicitud, una cadena como `user-v1:<id>` para el usuario autenticado: las solicitudes con ámbitos distintos nunca comparten un bloqueo ni una respuesta en caché.
 
-Lo que debe tener en cuenta:
+- **Devuelva una identidad autenticada y estable.** Derive el ámbito de lo que su autenticación verificó, nunca de algo que el cliente pueda fijar a su antojo, y use un ID que sea el mismo en cada reintento y que nunca se asigne a otra persona. Si una solicitud no tiene identidad, lance una excepción: no recurra a un valor compartido.
+- **Autentique y autorice cada solicitud en una dependencia o en un middleware**, no en el cuerpo del endpoint: el endpoint no se ejecuta para una solicitud que recibe una respuesta reproducida, ni para una que recibe una respuesta compartida por `@coalesce`. Un ámbito solo agrupa solicitudes; no las autoriza.
 
-- **El endpoint no se ejecuta en una reproducción**, así que tampoco una comprobación que esté en su cuerpo. Autentique y autorice cada solicitud en una dependencia o en un middleware, que también se ejecutan en las reproducciones. De lo contrario, una solicitud cuyos permisos se hayan reducido desde entonces, p. ej., una con un token que ya no puede hacer pagos y `signature_headers=()`, sigue recibiendo la respuesta almacenada para su ámbito.
-- **Use una identidad autenticada y estable.** El ámbito decide de quién son las respuestas que puede recibir una solicitud. Derívelo de lo que su autenticación verificó, nunca de un encabezado o un parámetro que el cliente pueda fijar a su antojo (un encabezado de inquilino sirve una vez que su aplicación ha comprobado que el usuario pertenece a ese inquilino). No use el token, una dirección de correo electrónico ni un nombre visible, que cambian o se pueden reutilizar: use ID estables que nunca se asignen a otra persona.
-- **Mejor fallar que compartir.** Si una solicitud no tiene identidad, lance una excepción. No incluya `None` ni un ID vacío en la cadena (`f'user-v1:{None}'` es un ámbito válido, el mismo para todas esas solicitudes), y no recurra a un valor compartido como `'anonymous'`.
-
-**`signature_headers` con `key_scope`.** Dentro de un ámbito, la comprobación de la firma sigue aplicándose, así que mantenga el valor por defecto, `('authorization', 'cookie')`, salvo que tenga un motivo para cambiarlo. Con el valor por defecto, un reintento enviado con un token de acceso renovado recibe un `422`, como sin `key_scope`. Si el ámbito es el usuario autenticado, puede omitir `authorization`, `signature_headers=('cookie',)`, para que ese reintento reciba en su lugar la respuesta almacenada, pero solo si una respuesta puede ir a todos los tokens y sesiones de ese usuario: el reintento la recibe exactamente como se almacenó, con su cuerpo y sus encabezados `Set-Cookie` incluidos, de modo que una sesión con menos permisos, o en otro dispositivo, recibiría lo que recibió la primera. Omita `cookie` solo con la misma condición, y mantenga cualquier otro encabezado del que dependan sus respuestas.
-
-**Activar `key_scope`, cambiarlo o desactivarlo.** Al actualizar de 0.3.x o 0.4.0 a 0.4.1 sin definir `key_scope` y sin cambiar otras opciones, las solicitudes cuyos nombres de encabezado están todos en minúsculas conservan sus claves de almacenamiento y sus firmas: los procesos con y sin la actualización comparten bloqueos y respuestas almacenadas para esas solicitudes, así que puede actualizarlos de uno en uno. Antes de 0.4.1, idemptx buscaba el `Idempotency-Key` y los encabezados de `signature_headers` solo con nombres en minúsculas: si un servidor o un middleware le da a su aplicación nombres con otra combinación de mayúsculas y minúsculas, lea [la actualización desde 0.4.0 en el registro de cambios](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040) antes de actualizar. Actualizar desde 0.2.x es distinto: 0.3.0 y las versiones posteriores no leen las respuestas ni los bloqueos que almacenó 0.2.x, así que siga los [pasos de actualización del registro de cambios](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x) antes de desplegar. Definir `key_scope` en un endpoint, cambiar lo que devuelve o quitarlo cambia las claves de las solicitudes de ese endpoint: un intento enviado antes del cambio y su reintento después de él ya no comparten un bloqueo ni una respuesta almacenada, de modo que el reintento ejecuta el endpoint de nuevo, incluso mientras el primer intento todavía se está ejecutando. idemptx nunca busca una solicitud bajo ambas claves (no hay lecturas dobles): no puede comprobar ambas de forma atómica, y una respuesta almacenada sin ámbito no registra de quién era. Esperar a que pasen `lock_ttl` o `key_ttl` tampoco hace que el cambio sea seguro: una solicitud conserva su bloqueo mientras se ejecuta, y un cliente puede reintentar más tarde que `key_ttl`. Por lo tanto:
-
-- Cambie a la vez todos los procesos que sirven el endpoint, o enrute las solicitudes de modo que todos los intentos de una operación lleguen a procesos con la misma configuración: los procesos con configuraciones distintas no ven los bloqueos de los demás.
-- Haga el cambio cuando no haya ninguna solicitud del endpoint en curso, o siga enviando las solicitudes de las operaciones iniciadas antes del cambio a procesos con la configuración anterior, mientras los clientes puedan reintentarlas.
-- Proteja lo que no debe ocurrir dos veces también en el sistema que lo registra, como se describe en [Limitaciones conocidas del bloqueo](#limitaciones-conocidas-del-bloqueo), para que un reintento que ejecute el endpoint de nuevo no pueda repetir su efecto secundario: registre un ID único de la operación en la misma transacción de base de datos, o dé un ID de la operación a un proveedor de pagos que admita claves de idempotencia. Transmítale la `Idempotency-Key` tal cual solo si el proveedor separa las claves según la misma identidad que su ámbito, p. ej., si cada inquilino tiene su propia cuenta en el proveedor: a través de una cuenta que comparten varios inquilinos, dos inquilinos que envíen la misma clave recibirían el resultado de una sola operación. Si no, transmita un ID que difiera entre inquilinos y entre operaciones y que sea el mismo en cada intento, como `json.dumps([tenant_id, idempotency_key])` o el ID de un pedido que el cliente envía con cada intento.
-- Las operaciones iniciadas antes del cambio conservan su ID en el sistema posterior: si lo que transmite al proveedor cambia con la configuración, siga transmitiendo el ID anterior en los reintentos de esas operaciones, tanto si activa `key_scope` como si vuelve a desactivarlo.
+[Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) (en inglés) tiene un ejemplo, todas las reglas de la función y lo que hay que hacer antes de activar `key_scope`, cambiarlo o desactivarlo.
 
 ### Bloqueo y concurrencia
 
-Consulte [Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency) (en inglés).
+Una solicitud adquiere un bloqueo sobre su clave antes de ejecutar el endpoint e intenta renovarlo periódicamente mientras el endpoint se ejecuta, de modo que el endpoint puede ejecutarse durante más tiempo que `lock_ttl`. [Lock and concurrency](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#lock-and-concurrency) (en inglés) describe lo que ocurre cuando el bloqueo expira, cuando una solicitud se cancela y cuando su cliente se desconecta. El bloqueo es una concesión temporal, no una garantía de que los efectos secundarios del endpoint ocurran exactamente una vez: consulte [Limitaciones conocidas del bloqueo](#limitaciones-conocidas-del-bloqueo).
 
 ### Fallos del almacenamiento
 
-Consulte [Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures) (en inglés).
+Cuando una llamada al backend de almacenamiento lanza una excepción, idemptx considera su resultado desconocido, no fallido: el comando puede haberse ejecutado antes de que se perdiera su respuesta. Cuando no se confirma que una respuesta se almacenó, el cliente aún puede recibirla, y `on_cache_error` solo controla lo que la solicitud intenta hacer con su bloqueo, si todavía lo tiene. [Storage failures](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#storage-failures) (en inglés) describe cada caso.
 
 ### Registro
 
-Consulte [Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging) (en inglés).
+idemptx informa de lo que requiere atención, como un bloqueo cuya pérdida detectó, una escritura en caché que no pudo confirmar o un ámbito no válido, mediante advertencias y errores del logger `idemptx` y de los loggers que dependen de él: [Logging](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#logging) (en inglés) tiene una configuración mínima para una aplicación que no configura el registro.
 
 ---
 
 ## 🤝 Agrupar solicitudes concurrentes sin Idempotency-Key
 
-Consulte [Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md) (en inglés).
+Con `@coalesce()`, las solicitudes `GET` y `HEAD` idénticas y concurrentes sin `Idempotency-Key` pueden compartir una sola ejecución del endpoint: mientras una de ellas lo ejecuta, otras con la misma clave pueden esperarla y recibir una copia de su respuesta, en lugar de volver a ejecutar el endpoint. Está pensado para un endpoint lento o costoso de ejecutar, como un informe o una llamada a otro servicio, cuando muchos clientes piden lo mismo al mismo tiempo. Se activa expresamente, ruta por ruta.
 
-### Qué hace y qué no hace
+- **No es una caché ni una forma de deduplicar escrituras.** No puede impedir que una escritura, como un pago, ocurra dos veces: para los reintentos de una escritura, use `@idempotent`.
+- **Funciona en la medida de lo posible (best effort).** Una solicitud en espera puede acabar ejecutando el endpoint por su cuenta si la respuesta no se puede compartir, si la ejecución que esperaba lanzó una excepción o si se agota su `wait_timeout`. En ninguno de estos casos `@coalesce` produce un error propio.
+- **Funciona dentro de cada bucle de eventos**, es decir, por lo general, dentro de cada proceso de trabajo (worker). Con un `storage_backend` de Redis cuyo servidor ejecute scripts de Lua, la agrupación puede extenderse a varios procesos de trabajo y pods: consulte [Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods) (en inglés).
+- **Una lectura puede no ver una escritura que se solapa con ella.** Para leer lo que un cliente acaba de escribir, envíe una solicitud que no se agrupe.
+- **Mantenga en la clave todo lo que cambia la respuesta.** Por defecto, la clave incluye todos los encabezados de la solicitud y la cadena de consulta. No excluya un encabezado (`ignore_headers`) ni un parámetro de consulta (`key_func`) del que dependan sus respuestas, incluidas las credenciales que viajen en la consulta; ponga en la clave, con `key_scope`, una identidad que no esté en los encabezados; y use `public=True` solo para respuestas que sean iguales para todos, incluidas las respuestas de error.
+- **Entre procesos, `namespace` debe distinguir lo que idemptx no puede ver**: la aplicación, su fuente de datos, la región y el entorno del despliegue, y la versión del formato de la respuesta.
 
-Consulte [What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not) (en inglés).
+[Coalescing concurrent requests without an Idempotency-Key](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md) (en inglés) tiene el resto, sección por sección:
 
-`@coalesce()` hace que las solicitudes `GET` y `HEAD` idénticas y concurrentes sin `Idempotency-Key` compartan una sola ejecución del endpoint: mientras una de ellas lo ejecuta, las demás con la misma clave esperan, y cada una recibe una copia de su respuesta, en lugar de volver a ejecutar el endpoint. Es útil para un endpoint lento o costoso de ejecutar, como un informe o una llamada a otro servicio, cuando muchos clientes piden lo mismo al mismo tiempo. Se activa expresamente, ruta por ruta.
-
-- **No es idempotencia.** No se almacena nada en caché: una solicitud que llega una vez entregada la respuesta vuelve a ejecutar el endpoint. No puede impedir que una escritura, como un pago, ocurra dos veces; para eso, use `@idempotent`.
-- **Funciona en la medida de lo posible (best effort).** Cuando una respuesta no se puede compartir, el endpoint lanza una excepción, se agota el `wait_timeout` de una solicitud o ya se están agrupando `max_in_flight` claves, la solicitud ejecuta el endpoint por su cuenta. `@coalesce` nunca responde con un error propio.
-- **Las solicitudes se agrupan dentro de cada bucle de eventos**, es decir, por lo general, dentro de cada proceso de trabajo (worker): una solicitud que llega a otro proceso de trabajo ejecuta el endpoint allí. Con un `storage_backend` de Redis cuyo servidor ejecute scripts de Lua, también se agrupan entre procesos de trabajo y pods: consulte [Entre procesos de trabajo y pods](#entre-procesos-de-trabajo-y-pods).
-
+- <a name="qué-hace-y-qué-no-hace"></a>[What it does, and what it does not](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#what-it-does-and-what-it-does-not) (en inglés)
 - <a name="ejemplo"></a>[Example](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#example) (en inglés)
-
-### Qué solicitudes son iguales
-
-Consulte [Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same) (en inglés).
-
-**`ignore_headers`** deja encabezados fuera de la clave, como los encabezados de trazas, que difieren en cada solicitud e impedirían agrupar dos solicitudes cualesquiera: `traceparent`, `tracestate`, `baggage`, `x-request-id`, `x-amzn-trace-id`, `cf-ray`, `x-cloud-trace-context`, `sentry-trace`. Deje fuera solo los encabezados de los que no dependen sus respuestas. `authorization`, `proxy-authorization`, `cookie`, `host` y `x-api-key` no se pueden dejar fuera (`ValueError` al aplicar el decorador).
-
-**`key_scope`** recibe una función con el mismo contrato que `@idempotent(key_scope=...)`, descrito en [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope): las solicitudes con ámbitos distintos nunca comparten una respuesta. El ámbito divide las solicitudes; no las autoriza. Autentique y autorice en una dependencia, y haga que `key_scope` lea la identidad que esa dependencia verificó. Se llama una vez para cada solicitud que puede agruparse, después de `key_func`; una `HTTPException` que lance llega al cliente tal cual, y cualquier otra cosa que lance, o que devuelva y que no sea un ámbito válido, hace que la solicitud falle con un `500`, como con `@idempotent`. Con un ámbito, los encabezados siguen en la clave: los usuarios de un mismo inquilino cuyas credenciales difieren siguen sin compartir una respuesta.
-
-**`key_func`** recibe una función de la `Request`, síncrona o asíncrona como `key_scope`, cuyo resultado sustituye en la clave a la cadena de consulta sin procesar, p. ej., los parámetros de consulta ordenados, sin parámetros de seguimiento como `utm_source`. Sustituye la consulta y nada más: el método, la ruta, los encabezados, el ámbito y el cuerpo siguen en la clave. Si devuelve `None`, la solicitud ejecuta el endpoint por su cuenta. Debe devolver una cadena que no esté en blanco y que ocupe como máximo 4096 bytes en UTF-8, o `None`; sus errores se tratan como los de `key_scope`. Si las credenciales viajan en la consulta (`?api_key=...`), el resultado debe conservarlas.
-
-**`public=True`** declara que la respuesta no depende de quién la pide: de los encabezados, la clave solo contiene `Host`, `Accept`, `Accept-Encoding` y `Accept-Language`, de modo que las solicitudes de distintos usuarios y con credenciales distintas comparten la respuesta. Incluye dos protecciones: una respuesta `3xx`, cuyo `Location` puede diferir entre usuarios, y una respuesta con `Cache-Control: private` (se registra una advertencia una vez por endpoint) nunca se comparten. No se puede combinar con `key_scope`, ni con `ignore_headers` salvo que esté vacío (`TypeError`). Úselo solo para respuestas que son iguales para todos, como un catálogo público.
-
-**Identidad que no está en los encabezados.** Un certificado de cliente (mTLS), la dirección del cliente, un encabezado de identidad que añade un proxy y que usted dejó fuera con `ignore_headers`, o un token en la consulta que `key_func` descarta: las solicitudes que solo difieren en eso tienen la misma clave y comparten una respuesta. Incluya esa identidad en el ámbito con `key_scope`. idemptx no puede conocer todas las formas en que una aplicación identifica a sus clientes. Las solicitudes anónimas que son iguales en todos los aspectos se agrupan, como se pretende.
-
+- <a name="qué-solicitudes-son-iguales"></a>[Which requests are the same](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-requests-are-the-same) (en inglés)
 - <a name="qué-respuestas-se-comparten"></a>[Which responses are shared](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#which-responses-are-shared) (en inglés)
 - <a name="espera-plazos-y-cancelación"></a>[Waiting, deadlines and cancellation](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#waiting-deadlines-and-cancellation) (en inglés)
 - <a name="con-idempotent"></a>[With `@idempotent`](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#with-idempotent) (en inglés)
-
-### Frescura y alcance
-
-Consulte [Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope) (en inglés).
-
-Un grupo de solicitudes se cierra cuando se entrega la respuesta de su ejecución: una solicitud que llega a partir de entonces inicia una ejecución nueva. Así, una respuesta tiene como máximo la antigüedad de una ejecución del endpoint. Una solicitud que llega mientras se ejecuta una idéntica recibe la respuesta de esa, aunque entretanto haya habido una escritura: eso es lo que significa agrupar. Para leer lo que un cliente acaba de escribir, envíe una solicitud que no se agrupe, p. ej., haciendo que `key_func` devuelva `None` para ella.
-
-Sin un `storage_backend` de Redis, o con uno cuyo servidor no ejecuta scripts de Lua, las solicitudes se agrupan por bucle de eventos. Con varios procesos de trabajo, cada uno ejecuta el endpoint una vez por cada grupo de solicitudes concurrentes que le llega.
-
-Con uno que los ejecute, un grupo de solicitudes repartido entre varios procesos se cierra en Redis, en un solo script, antes de que cualquiera de ellas reciba la respuesta: una solicitud que llega a partir de entonces, en cualquier proceso, inicia una ejecución nueva. La ejecución publica su respuesta en Redis solo una vez cerrada, después de entregarla, durante 2 segundos, y solo si solicitudes de otros procesos se unieron a ella antes de que se cerrara: solo esas la reciben. Si cerrar la ejecución falla, o tarda más de 100 ms en total (contando cada uno de sus viajes de ida y vuelta, dos más cuando Redis ha perdido el script), la respuesta se entrega igualmente y no se publica nada: las solicitudes de otros procesos que esperaban la ejecución, y una solicitud que se une a ella en Redis antes de que Redis sepa que se cerró, pasan a una ejecución nueva. Esto se cumple mientras Redis conserve sus datos: si su estado retrocede en el tiempo, porque se atrasó su reloj mientras perdía el contador de ejecuciones de un grupo, porque se restauró desde una instantánea (snapshot) más antigua o porque una conmutación por error perdió escrituras que ya había confirmado, una ejecución que ya se entregó puede volver a iniciarse en Redis, y una solicitud que se une a ella recibe esa respuesta. Evite que el reloj del servidor Redis salte hacia atrás (haga que NTP lo ajuste gradualmente, con *slew*) y no restaure desde una instantánea antigua el Redis que usa la agrupación. Mientras Redis falla, cada proceso de trabajo agrupa solo sus propias solicitudes, y dos procesos de trabajo pueden ejecutar cada uno el endpoint para el mismo grupo de solicitudes.
-
+- <a name="frescura-y-alcance"></a>[Freshness and scope](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#freshness-and-scope) (en inglés)
 - <a name="limitaciones-de-la-agrupación"></a>[Limitations of coalescing](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#limitations-of-coalescing) (en inglés)
-
-### Entre procesos de trabajo y pods
-
-Consulte [Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods) (en inglés).
-
-**Qué poner en `namespace`.** idemptx distingue las rutas por su ruta tal como se declaró (`/{x:int}` y `/{x:str}` son dos rutas), el módulo y el nombre calificado (qualified name) del endpoint, y el modelo de respuesta (uno genérico, como `Page[Item]` con Pydantic 2, por su modelo y el módulo y el nombre de cada argumento) y la configuración de la ruta. No ve el resto de lo que hace que dos respuestas difieran: la aplicación lógica, su fuente de datos, la región y el entorno del despliegue, la versión del formato de respuesta. Ponga todo eso en `namespace` (como máximo 1024 bytes en UTF-8; entra en las claves de Redis como hash), y cámbielo cuando los procesos antiguos y nuevos de un despliegue gradual (rolling deploy) no deban compartir respuestas. Dos aplicaciones que una misma fábrica crea con las mismas rutas necesitan cada una su propio espacio de nombres (namespace) si leen datos distintos:
-
-```python
-def create_app(region: str) -> FastAPI:
-    app = FastAPI()
-
-    @app.get('/products')
-    @coalesce(storage_backend=redis_backend, namespace=f'catalog/{region}/prod/v3')
-    async def products(request: Request) -> list[Product]:
-        return await list_products(region)
-
-    return app
-```
+- <a name="entre-procesos-de-trabajo-y-pods"></a>[Across workers and pods](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#across-workers-and-pods) (en inglés)
 
 ---
 
@@ -244,11 +212,11 @@ async_client = aioredis.Redis(host='localhost', port=6379, db=0)
 async_backend = AsyncRedisBackend(async_client)
 ```
 
+Este cliente también se crea con los valores por defecto de redis-py: consulte [Compatibilidad con Redis](#-compatibilidad-con-redis) para saber qué configurar en producción.
+
 ---
 
 ## 🧩 Compatibilidad con Redis
-
-Consulte [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md) (en inglés).
 
 | Compatible | Probado en CI |
 |---|---|
@@ -257,53 +225,13 @@ Consulte [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/d
 | Backends | `RedisBackend` (síncrono) y `AsyncRedisBackend` (`redis.asyncio`) |
 | Configuración del cliente | RESP2 y RESP3 (`protocol=2` / `3`), `decode_responses` activado o desactivado |
 
-idemptx usa el cliente que usted le pasa tal como está: nunca cambia su protocolo, sus reintentos, sus tiempos de espera ni su pool. Lo que sigue explica qué significan esos ajustes para idemptx.
+idemptx no configura el cliente que usted le pasa: su protocolo, sus reintentos, sus tiempos de espera y su pool dependen de usted. Por eso, lo siguiente le corresponde configurarlo a usted:
 
-- **Los reintentos y los tiempos de espera** dependen de la versión de redis-py y de cómo se cree el cliente (tanto síncrono como asíncrono; los tiempos de espera son `socket_connect_timeout` y `socket_timeout`):
+- **Tiempos de espera y reintentos.** Configure usted mismo en el cliente `socket_connect_timeout`, `socket_timeout` y un `retry` con un número limitado de reintentos, y elija sus valores de modo que un comando que falla termine, con todos sus reintentos, con holgura dentro de `lock_ttl / 3` (10 s con el `lock_ttl` por defecto): los valores por defecto de redis-py cambian entre versiones, y con algunos de ellos un comando puede esperar indefinidamente. Los clientes de *Inicio rápido* y *Backend asíncrono de Redis* usan esos valores por defecto.
+- **Memoria.** Use `maxmemory-policy noeviction` en el Redis que usa idemptx: cualquier otra política puede desalojar bloqueos y respuestas en caché una vez que Redis alcanza `maxmemory`. Configure `maxmemory` con margen de sobra y emita una alerta mucho antes de que la memoria se agote: con `noeviction`, un Redis lleno rechaza en su lugar los bloqueos y las respuestas nuevos.
+- **Sin pruebas ni soporte**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), el parser hiredis y el almacenamiento en caché del lado del cliente. No use `{` ni `}` en el `prefix` del backend.
 
-  | redis-py | Reintentos, `Redis(...)` | Reintentos, `Redis.from_url(...)` | Tiempo de espera de conexión y de lectura |
-  |---|---|---|---|
-  | 4.5.5–5.x | ninguno (1 con `retry_on_timeout=True`) | ninguno | ninguno (espera indefinidamente) |
-  | 6.x, 7.x | 3 | ninguno | ninguno (espera indefinidamente) |
-  | 8.x | 10 | ninguno | 5 s |
-
-  Una solicitud renueva su bloqueo cada `lock_ttl / 3` segundos (10 s con el valor por defecto `lock_ttl=30`). Elija `socket_timeout` de modo que un comando, con todos sus reintentos, termine con holgura dentro de ese plazo: de lo contrario, una conexión atascada puede retrasar las renovaciones hasta que el bloqueo expire, y entonces un reintento con la misma clave ejecuta el endpoint por segunda vez. Los reintentos también hacen que una llamada a un Redis inaccesible tarde más en fallar, y `wait_timeout` no interrumpe una llamada. En lugar de depender de valores por defecto que cambian entre versiones, configure usted mismo `retry` y `socket_timeout` en el cliente.
-
-  Los reintentos también importan cuando Redis se reinicia o hace una conmutación por error: en ese momento se cierran las conexiones del pool del cliente y, sin reintentos, el primer comando en cada una de ellas puede fallar con `ConnectionError`. Para idemptx es un fallo del almacenamiento (véase *Fallos del almacenamiento*): la solicitud obtiene un `500` antes de que se ejecute el endpoint, así que nada se ejecuta dos veces, pero cada proceso responde a unas cuantas solicitudes con `500` hasta que se reemplazan sus conexiones. En una prueba, esto ocurrió con el cliente asíncrono de redis-py 4.5.5, 4.6 y 5.3 (5.3 solo cuando se crea con `Redis(...)`) y con `redis.asyncio.Redis.from_url(...)` de redis-py 8.1; el cliente síncrono se reconectó por sí solo. Reintentar ante `ConnectionError` y `TimeoutError` lo evitó con todas las versiones de redis-py probadas, p. ej., dos veces, con 20 a 100 ms de separación:
-
-  ```python
-  import redis
-  import redis.asyncio as aioredis
-  from redis.asyncio.retry import Retry as AsyncRetry
-  from redis.backoff import ExponentialBackoff
-  from redis.retry import Retry
-
-  RETRY_ON: list[type[Exception]] = [redis.ConnectionError, redis.TimeoutError]
-
-  client = redis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  async_client = aioredis.Redis(
-      host='localhost',
-      port=6379,
-      socket_connect_timeout=1,
-      socket_timeout=1,
-      retry=AsyncRetry(ExponentialBackoff(cap=0.1, base=0.02), 2),
-      retry_on_error=RETRY_ON,
-  )
-  ```
-
-  El cliente asíncrono necesita el `Retry` de `redis.asyncio.retry`, y el cliente síncrono, el de `redis.retry`; `Redis.from_url(...)` acepta los mismos argumentos. Mantenga `retry_on_error`: con redis-py 4.x, `retry` por sí solo no evitó el fallo. Configure también `socket_connect_timeout`: de lo contrario, redis-py 8 espera hasta 5 s para conectar.
-
-- **Límite de memoria y desalojo**: cada clave que almacena idemptx tiene un TTL (`key_ttl` para una respuesta en caché, `lock_ttl` para un bloqueo), de modo que, una vez que Redis alcanza `maxmemory`, cualquier `maxmemory-policy` salvo `noeviction` puede desalojarlas, incluidas las políticas `volatile-*`. Una respuesta desalojada permite que un reintento vuelva a ejecutar el endpoint. Un bloqueo desalojado permite que un reintento lo ejecute mientras la primera solicitud todavía lo está ejecutando; la primera solicitud registra `Lost idempotency lock ...` si su endpoint sigue ejecutándose en su siguiente renovación. En una prueba con Redis 7.4 y 8.12 llenos por encima de `maxmemory`, todas las políticas que desalojan desalojaron respuestas almacenadas, y todas salvo `allkeys-lfu` y `volatile-lfu` desalojaron también el bloqueo de una solicitud cuyo endpoint se estaba ejecutando, de modo que un reintento ejecutó el endpoint por segunda vez.
-
-  Por lo tanto, use `maxmemory-policy noeviction` en el Redis que usa idemptx, idealmente un Redis solo para él: la política se aplica a todo el servidor, así que no puede compartirse con una caché que dependa del desalojo. Configure `maxmemory` con margen de sobra por encima de la estimación de [Cómo elegir `key_ttl`](#cómo-elegir-key_ttl), y emita una alerta mucho antes de que `used_memory` (en `INFO memory`) lo alcance; `evicted_keys` (en `INFO stats`) debe mantenerse en 0. Redis usa `noeviction` por defecto, pero un servidor configurado como caché puede no hacerlo, y el grupo de parámetros por defecto de Amazon ElastiCache usa `volatile-lru` ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)): compruebe `CONFIG GET maxmemory-policy` o la configuración de su servicio.
-- **Sin pruebas ni soporte**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), el parser hiredis y el almacenamiento en caché del lado del cliente, tanto para `@coalesce` como para `@idempotent`. En Redis Cluster en particular, el mecanismo alternativo `WATCH`/`MULTI` del bloqueo no funciona, y los scripts de bloqueo necesitan que la entrada de caché y el bloqueo de una solicitud estén en la misma ranura (slot): para ello, las claves ponen la clave de idempotencia en una etiqueta hash (hash tag) `{...}`, lo que deja de funcionar con un `prefix` que contenga `{` o `}`. No use llaves en `prefix`.
+Redis almacena cuerpos y encabezados de respuestas, que pueden incluir `Set-Cookie`, así que restrinja el acceso a Redis. [Redis Compatibility](https://github.com/pypy-riley/idemptx/blob/main/docs/redis-compatibility.md) (en inglés) tiene los detalles de cada punto, un ejemplo de un cliente así y los permisos de ACL que necesita idemptx; [Choosing `key_ttl`](https://github.com/pypy-riley/idemptx/blob/main/docs/advanced-usage.md#choosing-key_ttl) (en inglés) estima la memoria que hay que reservar; y [Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock) (en inglés) tiene el contrato que debe cumplir un backend de almacenamiento propio.
 
 ---
 
@@ -338,25 +266,15 @@ Una respuesta reproducida lleva los encabezados con los que se almacenó, por lo
 
 ## ❗️Limitaciones
 
-Consulte [Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) (en inglés).
+- **No todos los reintentos reciben la primera respuesta.** Las respuestas 5xx no se almacenan en caché por defecto, y una excepción lanzada, un `StreamingResponse` o un `FileResponse` nunca se almacenan en caché, diga lo que diga `cache_status_codes`. Si no se almacenó ninguna respuesta en caché, esté preparado para que un reintento repita la operación y sus efectos secundarios.
+- **Sin `key_scope`, las solicitudes con el mismo método, la misma ruta y la misma `Idempotency-Key` comparten un bloqueo y una respuesta en caché, las envíe quien las envíe.** Mantenga activada la comprobación de la firma (`validate_signature=True`, el valor por defecto) e incluya en `signature_headers` todos los encabezados que indiquen quién hace la solicitud o de los que dependa la respuesta: el valor por defecto solo tiene `authorization` y `cookie`.
+- **Una actualización, o un cambio en `key_scope`, puede cambiar las claves de almacenamiento o las firmas.** 0.2.x no debe atender las mismas solicitudes al mismo tiempo que una versión posterior: siga los [pasos de actualización del registro de cambios](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x). Si un servidor o un middleware entrega a su aplicación nombres de encabezado que no están todos en minúsculas, lea [la actualización desde 0.4.0 en el registro de cambios](https://github.com/pypy-riley/idemptx/blob/v0.4.1/CHANGELOG.md#upgrading-from-040) antes de actualizar desde una versión anterior a 0.4.1. Y antes de configurar `key_scope` en un endpoint, cambiar lo que devuelve o quitarlo, lea [Isolating keys per user or tenant (`key_scope`)](https://github.com/pypy-riley/idemptx/blob/main/docs/key-scope.md) (en inglés).
 
-- **Qué se reproduce**: los bytes exactos del cuerpo, el código de estado y los encabezados, en su orden original (incluidos los encabezados repetidos, como varios `Set-Cookie`). Solo `Content-Length` no se almacena: se vuelve a calcular a partir del cuerpo y va después de los encabezados almacenados. `StreamingResponse` y `FileResponse` nunca se almacenan en caché: se dejan pasar y se registra una advertencia una vez por endpoint, de modo que los reintentos vuelven a ejecutar el endpoint. Las excepciones lanzadas (p. ej., `HTTPException`) tampoco se almacenan en caché.
-- **Códigos de estado**: las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento se ejecuta de nuevo. Use `cache_status_codes` para elegir qué se almacena en caché, p. ej., `cache_status_codes=range(200, 300)`, o `range(100, 600)` para almacenarlo todo. Un reintento tras una respuesta que no se almacenó en caché, o tras una excepción lanzada por el endpoint, vuelve a ejecutar el endpoint y repite así lo que el primer intento hizo antes de fallar, p. ej., un cobro cuya confirmación se perdió: pase el `Idempotency-Key` al servicio que realiza ese cambio, si admite claves de idempotencia, o elimine los duplicados donde se registra el cambio. Con `key_scope`, pase la clave tal cual solo si ese servicio separa las claves según la misma identidad que el ámbito (consulte *Activar `key_scope`, cambiarlo o desactivarlo*).
-- **Firma de la solicitud**: el método, la ruta, los parámetros de consulta (ordenados por nombre), el cuerpo sin procesar y los encabezados enumerados en `signature_headers` (por defecto: `('authorization', 'cookie')`). Otros encabezados (`User-Agent`, IDs de trazas, ...) pueden cambiar entre reintentos. Con `validate_signature=False` no se calcula ninguna firma y las respuestas nuevas no llevan `X-Idempotency-Signature`.
-- **Aislamiento entre usuarios**: sin `key_scope`, la clave de caché es solo el método, la ruta y la `Idempotency-Key`; no incluye al usuario. Lo que impide entonces que un usuario reciba la respuesta en caché de otro usuario (con el cuerpo y `Set-Cookie` incluidos, reproducidos tal cual) cuando ambos envían la misma clave es la comprobación de la firma, que solo funciona si las credenciales están en `signature_headers`. Con `key_scope`, las solicitudes con ámbitos distintos nunca comparten una respuesta en caché, y lo que sigue se aplica solo a las solicitudes con el mismo ámbito (consulte [Aislar las claves por usuario o inquilino (`key_scope`)](#aislar-las-claves-por-usuario-o-inquilino-key_scope)):
-  - `Cookie` está en el valor por defecto para que las sesiones basadas en cookies queden aisladas del mismo modo que con `Authorization`: otro usuario que reutilice la clave recibe `ConflictRequestException` (un 422 con `install_exception_handlers`) en lugar de la respuesta del primer usuario.
-  - El precio: un reintento cuyo encabezado `Cookie` haya cambiado (por ejemplo, porque la primera respuesta estableció una cookie nueva, o porque cambió una cookie de seguimiento) también recibe `ConflictRequestException` (422). Puede reducir la lista, p. ej., `signature_headers=('authorization',)`, pero entonces debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios (p. ej., que los clientes generen claves aleatorias y no las reutilicen), o de que distintos usuarios tengan siempre ámbitos distintos con `key_scope`.
-  - `Authorization` tiene el mismo precio: un cliente que renueva su token de acceso entre dos intentos de una solicitud, como hacen los clientes de OAuth y JWT cuando un token expira, envía el reintento con otro encabezado `Authorization`, y ese reintento también recibe `ConflictRequestException` (422), aunque venga del mismo usuario. Para evitarlo, envíe todos los intentos de una solicitud con el mismo token mientras sea válido, p. ej., renovando un token que está a punto de expirar antes del primer intento y no entre intentos. Quitar `authorization` de `signature_headers` también lo evita, pero entonces, como con `Cookie`, debe asegurarse de que una `Idempotency-Key` nunca se comparta entre usuarios. Con `key_scope` definido como el usuario autenticado, distintos usuarios nunca comparten una clave, y puede omitir `authorization` si una respuesta almacenada puede ir a todos los tokens y sesiones del mismo usuario: el reintento la recibe exactamente como se almacenó, `Set-Cookie` incluido, sean cuales sean los permisos de su propio token o sesión (consulte *`signature_headers` con `key_scope`*).
-  - Si los clientes se autentican con otro encabezado (una clave de API, un encabezado de inquilino, ...), añádalo a `signature_headers`. Sin `key_scope`, una lista vacía o `validate_signature=False` no ofrecen ningún aislamiento.
-  - Los clientes deben generar una clave aleatoria e impredecible para cada operación, como un UUID v4. Otro cliente también puede usar una clave que se pueda predecir, como un número de pedido, con el mismo método y la misma ruta. Con el valor por defecto `wait_timeout=0`, la segunda de dos solicitudes con la misma clave recibe `409` mientras se ejecuta la primera. Una vez almacenada la respuesta de la primera, y hasta que expire (`key_ttl`), la segunda recibe `422` si sus firmas difieren y `validate_signature` está activado (el valor por defecto); si no, se le reproduce la respuesta de la primera. En ninguno de los dos casos se ejecuta la segunda solicitud. Así, otro cliente que use la clave primero impide que se ejecute la solicitud a la que estaba destinada, y uno que la use después puede recibir la respuesta de esa solicitud si sus firmas coinciden, como cuando una clave se comparte entre usuarios. Con `key_scope`, solo un cliente con el mismo ámbito puede hacer esto: un cliente con otro ámbito que use la clave ejecuta una solicitud propia.
-  - Para un aislamiento que no dependa de la firma, defina `key_scope` como una identidad que su aplicación autentica, como el usuario o el inquilino: las solicitudes con ámbitos distintos nunca comparten entonces un bloqueo ni una respuesta en caché, ni siquiera con un `signature_headers` vacío o `validate_signature=False`.
-- **Actualización desde 0.2.x**: 0.3.0 no lee las respuestas ni los bloqueos que almacenó 0.2.x, por lo que ambas versiones no deben atender las mismas solicitudes al mismo tiempo. Siga los [pasos de actualización del registro de cambios](https://github.com/pypy-riley/idemptx/blob/main/CHANGELOG.md#upgrading-from-02x).
+[Limitations](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md) (en inglés) tiene el resto.
 
 ### Limitaciones conocidas del bloqueo
 
-Consulte [Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock) (en inglés).
-
-El bloqueo es una concesión temporal: dura `lock_ttl` a menos que la solicitud que lo tiene lo renueve a tiempo. idemptx inicia el endpoint solo mientras la concesión de su solicitud es válida, pero una concesión no puede hacer que los efectos secundarios del endpoint ocurran exactamente una vez. Si algo nunca debe ocurrir dos veces (cobrar una tarjeta, enviar un pedido), garantícelo también en el sistema que almacena ese efecto secundario, por ejemplo con una restricción de unicidad sobre la clave de idempotencia (con `key_scope`, sobre la clave junto con la identidad del ámbito, como el ID del inquilino) en la misma transacción de base de datos, o con fencing tokens que compruebe ese sistema.
+Una `Idempotency-Key` no hace que los efectos secundarios de un endpoint ocurran exactamente una vez. El bloqueo es una concesión temporal: dura `lock_ttl` a menos que la solicitud que lo tiene lo renueve a tiempo, y puede perderse mientras el endpoint se ejecuta (cuando Redis se reinicia, conmuta por error o lo desaloja, o cuando el proceso o su conexión se atascan). Un reintento puede entonces volver a ejecutar el endpoint, incluso mientras la primera solicitud sigue ejecutándose. Si algo nunca debe ocurrir dos veces (cobrar una tarjeta, enviar un pedido), garantícelo también en el sistema que lo registra, por ejemplo con una restricción de unicidad sobre el ID de la operación en la misma transacción de base de datos. [Known limitations of the lock](https://github.com/pypy-riley/idemptx/blob/main/docs/limitations.md#known-limitations-of-the-lock) (en inglés) enumera los casos.
 
 ---
 

@@ -4,7 +4,7 @@
 
 Without `key_scope`, a request is stored under its method, its path and its `Idempotency-Key`, so the requests of two
 users who send the same key share one lock and one cached response: only the signature check keeps the second user
-from receiving the first one's response (see *Isolation between users* under Limitations). With `key_scope`, each
+from receiving the first one's response (see [*Isolation between users*](limitations.md) under Limitations). With `key_scope`, each
 request is also stored under its scope, a string that a function of yours returns for it, such as the ID of the
 authenticated user or tenant. Requests with different scopes never share a lock or a cached response, whatever their
 signatures: each user or tenant runs the endpoint once for each of its keys, and gets its own responses.

@@ -30,7 +30,7 @@ follows is what those settings mean for it.
   operation over from the `WATCH`. It starts it over as well when the connection fails during the transaction (a
   connection error or a timeout, which redis-py raises `WatchError` for while watching). These connection problems count
   together, three restarts at most: the fourth makes the operation raise `redis.ConnectionError`, a storage failure (see
-  *Storage failures*). A watched key that changed, or a `WatchError` that a response callback of the application raised,
+  [*Storage failures*](advanced-usage.md#storage-failures)). A watched key that changed, or a `WatchError` that a response callback of the application raised,
   does not count: it starts the operation over as often as it happens, as before. That `redis.ConnectionError` does not
   mean that nothing was written: each `MULTI` ... `EXEC` sent before may have run, under its own `WATCH` and on the
   connection of that `WATCH`, and only its reply been lost (up to four, one per `WATCH`, when every reply is lost), so
@@ -90,7 +90,7 @@ follows is what those settings mean for it.
   `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
 - **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections (`max_connections`; earlier
   versions have no limit), and a command that needs one more fails at once with `MaxConnectionsError`, a storage
-  failure for idemptx (see *Storage failures*). `AsyncRedisBackend` does not limit how many requests use the client
+  failure for idemptx (see [*Storage failures*](advanced-usage.md#storage-failures)). `AsyncRedisBackend` does not limit how many requests use the client
   at the same time (`RedisBackend` runs its calls in at most 40 worker threads per event loop). If more than 100
   commands can be in flight on one client, your application's own included, raise `max_connections`, or use a
   `BlockingConnectionPool` so that extra commands wait for a connection, with a `timeout` so they do not wait
@@ -119,7 +119,7 @@ follows is what those settings mean for it.
 
   Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
   without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
-  failure (see *Storage failures*): the request gets a `500` before the endpoint runs, so nothing runs twice, but
+  failure (see [*Storage failures*](advanced-usage.md#storage-failures)): the request gets a `500` before the endpoint runs, so nothing runs twice, but
   every process answers a few requests with `500` until its connections are replaced. In a test, this happened with
   the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with `Redis(...)`) and with
   `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself. Retrying on
@@ -186,7 +186,7 @@ follows is what those settings mean for it.
     still holds its lock: Redis refuses its `SET NX` too, so it gets `500` instead of `409`.
   - Stored responses are still replayed.
   - A request whose endpoint is already running keeps its lock (refreshing it still works), but storing its response
-    fails. That is a storage failure (see *Storage failures* above): the client still gets the response, the error is
+    fails. That is a storage failure (see [*Storage failures*](advanced-usage.md#storage-failures)): the client still gets the response, the error is
     logged (`Could not confirm storing the response ...`) and `on_cache_error` applies, so a retry that comes once the
     lock has expired and Redis has room again runs the endpoint again.
 
@@ -199,7 +199,7 @@ follows is what those settings mean for it.
   check `CONFIG GET maxmemory-policy`, or your service's settings.
 - **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well, and nothing else: no transaction, and no
   fallback on a server without Lua scripting, where it coalesces within each worker only (a warning is logged once; see
-  *Across workers and pods*). It uses only keys under the backend's `prefix`, and runs `EVALSHA`, `SCRIPT LOAD`
+  [*Across workers and pods*](coalescing.md#across-workers-and-pods)). It uses only keys under the backend's `prefix`, and runs `EVALSHA`, `SCRIPT LOAD`
   (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`, `DEL`, `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`,
   `PTTL` and `TIME`: a Redis user for it also needs `+type +strlen +pttl +time`, besides those above. It needs no
   `INCR`, nor `WATCH`, `MULTI` or `EXEC`. A refused command makes the operation fail, which coalescing handles as any

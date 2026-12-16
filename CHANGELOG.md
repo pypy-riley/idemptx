@@ -18,11 +18,14 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   has *Redis Compatibility*; and [docs/limitations.md](docs/limitations.md) has *Limitations* and *Known limitations of
   the lock*. Where an earlier entry of this changelog names one of these sections as part of the README, the section is
   now on its page. For each section, the README keeps its heading, or its anchor in front of a link with the section's
-  name, so that links to the sections of the README keep working, and it links to the section's page. It also keeps,
-  word for word, what matters before idemptx runs in production: how users are kept apart, what `key_scope` must
-  return, what `@coalesce` shares, which Redis client and server settings matter, and what the lock does not
-  guarantee. The translations of the README cover the README only: the pages of `docs/` are in English, and each
-  translation marks its links to them as English. The source distribution includes the pages of `docs/`.
+  name, so that links to the sections of the README keep working, and it links to the section's page. In place of the
+  text that moved, it has a summary of each section, a table of the options of `@idempotent` with their defaults, a
+  new section, *Documentation*, that lists the pages, and, as short sentences, what matters before idemptx runs in
+  production: how users are kept apart, what `key_scope` must return, what `@coalesce` shares, which Redis client and
+  server settings matter, and what the lock does not guarantee. The translations of the README cover the README only:
+  the pages of `docs/` are in English, and each translation marks its links to them as English. The source
+  distribution includes the pages of `docs/`, and the package's documentation link, which PyPI shows, now leads to
+  them instead of the README.
 
 ## [0.5.1] - 2026-12-16
 

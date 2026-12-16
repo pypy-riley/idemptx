@@ -342,6 +342,11 @@ CONTRIBUTING.md has the rules.
   link of `README.md` to one of its own sections names a heading, never such an `<a name>`: PyPI removes the `name`.
 - `tests/test_locking.py` and `tests/test_coalescing_redis.py` read the ACL permissions from
   `docs/redis-compatibility.md` and compare them with the ones they test: change the two together.
+- `README.md` summarizes: it makes no guarantee that holds only under conditions, and it keeps the warnings that
+  "Summaries and warnings of the README" in CONTRIBUTING.md lists, 15 at most, each in the section named there, in
+  every translation too. Its option table has the defaults of `idempotent()`'s signature, which
+  `tests/test_readme_options.py` compares, in `README.md` and in each translation: a change to a default changes the
+  tables in the same pull request.
 
 ## README translations
 
