@@ -13,10 +13,11 @@ class StorageBackend(ABC):
     must never be readable or deletable through the cache methods, and vice versa.
 
     Locks are owned: ``acquire_lock`` stores the caller's ``token`` and
-    ``release_lock`` / ``refresh_lock`` / ``commit_result`` only act when the
-    stored token matches, so a request whose lock expired can never release or
-    extend a lock that another request acquired afterwards, nor overwrite the
-    response that request stored.
+    ``release_lock`` / ``refresh_lock`` only act when the stored token matches,
+    so a request whose lock expired can never release or extend a lock that
+    another request acquired afterwards. ``commit_result`` acts then too, and also
+    when nobody holds the lock and no response is stored, checked in one atomic
+    step, so it never overwrites the response that another request stored.
 
     Report success only once the storage confirmed it: idemptx runs the endpoint, and
     ends the request, on what these methods return. ``True`` means that the storage said

@@ -9,8 +9,8 @@ class InMemoryBackend(StorageBackend):
     """
     In-memory implementation of the StorageBackend interface.
 
-    This backend is useful for local development, testing, or single-instance deployments.
-    It is not recommended for production use in distributed or multi-worker environments.
+    This backend is for tests and local development only, not for production: the responses and locks are in the memory
+    of this object, so other processes do not see them.
 
     Expiry uses ``time.monotonic()``, so wall-clock adjustments do not shorten or extend TTLs.
     Expired entries are dropped when they are read and, every ``sweep_interval`` seconds,

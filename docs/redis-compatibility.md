@@ -21,10 +21,11 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)), or leave the connection unusable (4.4.4 and
   4.5.4, on the `WATCH`/`MULTI` fallback of the lock described below).
 - **Lua scripting**: lock operations run as Lua scripts (`EVALSHA`, and `SCRIPT LOAD` when the server
-  answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). Only a server that does not know these commands at
-  all gets the fallback, for the lock only: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC`
-  transactions run instead. An ACL that denies them (`NOPERM`) is not worked around: the operation raises. *ACL
-  permissions* below lists what a Redis user needs. `@coalesce` has no fallback: see its item below.
+  answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). A server that answers one of these with an error that has
+  `unknown command` in it, whichever command that names, is taken not to know them and gets the fallback, for the lock
+  only: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC` transactions run instead. An ACL that denies them
+  (`NOPERM`) is not worked around: the operation raises. *ACL permissions* below lists what a Redis user needs.
+  `@coalesce` has no fallback: see its item below.
 
   The fallback sends the reads and commands of each transaction on the connection that its `WATCH` was sent on, or not
   at all. When that connection has to connect again in between (the application called `disconnect()` on the client's
@@ -50,9 +51,9 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   those of the application's connect callbacks, the `UNWATCH` that ends the transaction, and the client's retry policy
   once the connection is back in the pool. A `connection_class` of your own must connect through `connect` and
   `connect_check_health` only, as redis-py's connections do, and let these and `retry` be set on its objects. If they
-  cannot be set, the operation raises `TypeError` before anything of the transaction is sent; a request may hold its
-  lock by then (taken with `SET NX`, which needs no transaction) and fail when it confirms or releases it, and the lock
-  then stays until its `lock_ttl` ends, as for any storage failure.
+  cannot be set, the operation raises `TypeError` right after its `WATCH`, before it reads or writes anything; a request
+  may hold its lock by then (taken with `SET NX`, which needs no transaction) and fail when it confirms or releases it,
+  and the lock then stays until its `lock_ttl` ends, as for any storage failure.
 
   Changing the client's retry policy during a transaction is not supported: call `set_retry()` on the client when no
   lock operation is in progress. `set_retry()` sets the policy on the connections in use too, so that one called during
@@ -188,11 +189,13 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
 
   Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
   without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
-  failure (see [*Storage failures*](advanced-usage.md#storage-failures)): the request gets a `500` before the endpoint runs, so nothing runs twice, but
-  every process answers a few requests with `500` until its connections are replaced. In a test, this happened with
-  the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with `Redis(...)`) and with
-  `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself. Retrying on
-  `ConnectionError` and `TimeoutError` avoided it with every redis-py version tested, e.g. twice, 20 to 100 ms apart:
+  failure (see [*Storage failures*](advanced-usage.md#storage-failures)): a request whose endpoint has not started gets
+  a `500` and does not run it, so every process may answer a few requests with `500` until its connections are replaced.
+  One whose endpoint is already running may fail to store its response, and a retry may then run the endpoint again. In
+  a test, the `500`s happened with the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with
+  `Redis(...)`) and with `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself.
+  Retrying on `ConnectionError` and `TimeoutError` avoided them with every redis-py version tested, e.g. twice, 20 to
+  100 ms apart:
 
   ```python
   import redis

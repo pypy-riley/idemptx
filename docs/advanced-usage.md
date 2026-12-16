@@ -25,9 +25,10 @@ passed by name; `user_scope` stands for a function such as the one in
   [Choosing `key_ttl`](#choosing-key_ttl).
 - `wait_timeout` (default `0`): When another request holds the lock for the same key, wait up to this many seconds
   (checked every 0.1 s): its cached response is replayed as soon as it appears, and if that request releases the key
-  without caching one (it failed, or its response is not cached), this request takes over the key and runs the
-  endpoint. `0` answers immediately with `RequestInProgressException` (409), and so does a wait that ends while the
-  other request still holds the lock.
+  without caching one (it failed, or its response is not cached), this request can take over the key and run the
+  endpoint (it gives up once it has lost the lock three times before the endpoint started: see
+  [Lock and concurrency](#lock-and-concurrency)). `0` answers immediately with `RequestInProgressException` (409), and
+  so does a wait that ends while the other request still holds the lock.
 - `validate_signature` (default `True`): Compare a hash of the request with the one stored for the key, and raise
   `ConflictRequestException` (422) when they differ. The hash covers the method, the path, the query parameters sorted
   by name, the raw body bytes and the headers listed in `signature_headers`. With `False`, no hash is computed and any
@@ -122,9 +123,9 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
 - The lock belongs to the request that took it: a request whose lock expired cannot release or refresh the lock of
   the request that took over the key, and never overwrites the response that request stores.
 - If the lock turns out to have expired before the endpoint started, the endpoint does not run: the request replays
-  a stored response or, until its `wait_timeout` has passed, claims the key again, and otherwise answers with
-  `RequestInProgressException` (409). This is checked again when a plain `def` endpoint gets its worker thread,
-  since it may have waited for one.
+  a stored response or, until its `wait_timeout` has passed, claims the key again, up to three times in all, and
+  otherwise answers with `RequestInProgressException` (409). This is checked again when a plain `def` endpoint gets
+  its worker thread, since it may have waited for one.
 - If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error`
   applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
   released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request

@@ -4,16 +4,16 @@
 
 ## What it does, and what it does not
 
-`@coalesce()` makes concurrent identical `GET` and `HEAD` requests without an `Idempotency-Key` share one run of the
-endpoint: while one of them runs it, the others with the same key wait, and each gets a copy of its response, instead of
+`@coalesce()` lets concurrent identical `GET` and `HEAD` requests without an `Idempotency-Key` share one run of the
+endpoint: while one of them runs it, others with the same key can wait for it and get a copy of its response, instead of
 running the endpoint again. It helps an endpoint that is slow or expensive to run, such as a report or a call to another
 service, when many clients ask for the same thing at the same time. It is opt-in, per route.
 
 - **It is not idempotency.** Nothing is cached: a request that arrives once the response has been handed out runs the
   endpoint again. It cannot keep a write, such as a payment, from happening twice; use `@idempotent` for that.
-- **It is best effort.** When a response cannot be shared, the endpoint raises, a request's `wait_timeout` runs out or
-  `max_in_flight` keys are coalesced already, the request runs the endpoint itself. `@coalesce` never answers with an
-  error of its own.
+- **It is best effort.** A request may run the endpoint itself: when the response cannot be shared, when the endpoint
+  raises, when its own `wait_timeout` runs out, or when it has a new key while `max_in_flight` keys are coalesced
+  already. `@coalesce` never answers with an error of its own.
 - **Requests are coalesced within each event loop**, that is within each worker process, usually: a request that arrives
   at another worker runs the endpoint there. With a Redis `storage_backend` whose server runs Lua scripts, they are also
   coalesced across workers and pods: see [Across workers and pods](#across-workers-and-pods).
@@ -58,7 +58,8 @@ Only `GET` and `HEAD` requests are coalesced, and among them not those that:
 - call the endpoint outside its route.
 
 These run the endpoint as they would without the decorator. Neither `key_func` nor `key_scope` is called for them,
-except when it is the body that keeps a request apart: the body is read after both are called. Two requests that may be
+except when only reading the body, which comes after both, shows that it is too large or was read as a stream: the
+headers alone show a `Transfer-Encoding`, or a `Content-Length` that is too large or invalid. Two requests that may be
 coalesced are the same when they have the same key: the method (`GET` and `HEAD` apart), the URL's scheme, root path,
 path and raw path, the raw query string, every request header with its values in their order, the scope that `key_scope`
 returns, and the body, within the same application and route. So by default, requests with different credentials
@@ -101,8 +102,9 @@ coalesced, as intended.
 ## Which responses are shared
 
 The request that runs the endpoint gets its own response, as without the decorator. The others get a copy of it only if
-it passes every check below; otherwise each of them runs the endpoint itself, all at once. A response is checked only
-when requests wait for it: one that nobody waited for is sent as it is, without a warning.
+it passes every check below; otherwise each of them in the same event loop runs the endpoint itself, all at once, and
+those of other processes do so too, or go on to a new run (see [Across workers and pods](#across-workers-and-pods)). A
+response is checked only when requests wait for it: one that nobody waited for is sent as it is, without a warning.
 
 | Response                                                                               | Shared                     |
 |----------------------------------------------------------------------------------------|----------------------------|
@@ -116,21 +118,21 @@ when requests wait for it: one that nobody waited for is sent as it is, without 
 | `Vary: *`, or a `Vary` that names more than 16 headers                                 | No                         |
 | More than 64 header lines                                                              | No                         |
 | A repeated or invalid `Content-Length`, or for `GET` one that is not the body's length | No                         |
-| Body and headers larger than `max_response_bytes` (default: 256 KiB)                   | No                         |
+| Body and headers larger than `max_response_bytes` (an integer > 0; default: 256 KiB)   | No                         |
 | An exception, `HTTPException` included                                                 | Never                      |
 
-A warning is logged once per endpoint and reason. `Vary` and `Content-Length` are checked only if the response has
-them; a `Content-Length` of more than 18 digits counts as invalid. A response class that only overrides `render` is
-shared. Each request gets a `Response` of its own with the same status code, headers and body, so middleware handles
-each response as usual; a `HEAD` response keeps its `Content-Length`. Background tasks that the endpoint adds through
-an injected `BackgroundTasks` run once, with its run; those that each request's own dependencies add run for that
-request. If the response has a `Vary` header that names headers left out of the key (with `ignore_headers` or
-`public=True`), a request whose values of those headers differ from those of the request that ran the endpoint does not
-get it, and runs the endpoint itself.
+A warning is logged once per endpoint and reason, for the first reason found only. `Vary` and `Content-Length` are
+checked only if the response has them; a `Content-Length` of more than 18 digits counts as invalid. A response class
+that only overrides `render` is shared. Each request gets a `Response` of its own with the same status code, headers and
+body, so middleware handles each response as usual; a `HEAD` response keeps its `Content-Length`. Background tasks that
+the endpoint adds through an injected `BackgroundTasks` run once, with its run; those that each request's own
+dependencies add run for that request. If the response has a `Vary` header that names headers left out of the key (with
+`ignore_headers` or `public=True`), a request whose values of those headers differ from those of the request that ran
+the endpoint does not get it, and runs the endpoint itself.
 
-An exception is never shared: each request that waited runs the endpoint itself, and gets its own exception if it fails
-again. To keep a failing upstream service from being called by every waiting request, catch its error in the endpoint
-and return the error response yourself: a `503` is shared by default.
+An exception is never shared: the requests that waited go on as above, and one that runs the endpoint itself gets its
+own exception if it fails again. To keep a failing upstream service from being called by every waiting request, catch
+its error in the endpoint and return the error response yourself: a `503` is shared by default.
 
 ```python
 @app.get('/rates')
@@ -144,12 +146,12 @@ async def rates(request: Request) -> Response:
 
 ## Waiting, deadlines and cancellation
 
-- **`wait_timeout`** (default `None`, no limit) is how long each request waits for the response of another one, counted
-  from when it joins the requests with its key. Each request has its own deadline. A request whose deadline passes runs
-  the endpoint itself, and its response goes to no one else. Running out of time makes no error of its own, such as a
-  `503`: the request gets what its own run returns. The deadline only limits waiting: it never stops an endpoint that
-  runs. It is checked again when the response is handed out, so a request whose deadline passed just before runs the
-  endpoint itself rather than get it.
+- **`wait_timeout`** (default `None`, no limit; otherwise a finite number of seconds > 0) is how long each request waits
+  for the response of another one, counted from when it joins the requests with its key. Each request has its own
+  deadline. A request whose deadline passes runs the endpoint itself, and its response goes to no one else. Running out
+  of time makes no error of its own, such as a `503`: the request gets what its own run returns. The deadline only
+  limits waiting: it never stops an endpoint that runs. It is checked again when the response is handed out, so a
+  request whose deadline passed just before runs the endpoint itself rather than get it.
 - **The request that runs the endpoint may be cancelled**, by the server or by an anyio cancel scope (a timeout
   middleware, or `BaseHTTPMiddleware` giving up on `call_next`). An `async def` endpoint is then interrupted as without
   the decorator, and the next waiting request runs it, with its own dependencies. This happens at most three times once
@@ -162,10 +164,10 @@ async def rates(request: Request) -> Response:
   they run the endpoint themselves), and only then ends. With a Redis `storage_backend`, the response goes to the
   requests of its worker only: see *When Redis fails or is slow*. A request whose deadline passes while it waits for a
   worker thread, before the endpoint started, does not start it: it hands the run on and runs the endpoint itself.
-- **`max_in_flight`** (default `1024`, per endpoint and event loop) is how many different keys may be coalesced at once,
-  a group of requests that is still handing its response out included. A request with another key then runs the endpoint
-  by itself; requests with a key that is coalesced already always wait. It does not limit how many requests wait for one
-  key.
+- **`max_in_flight`** (default `1024`, per endpoint and event loop; an integer > 0, or `None` for no limit) is how many
+  different keys may be coalesced at once, a group of requests that is still handing its response out included. A
+  request with another key then runs the endpoint by itself; requests with a key that is coalesced already always wait.
+  It does not limit how many requests wait for one key.
 
 ## With `@idempotent`
 
@@ -207,11 +209,11 @@ async def orders(request: Request) -> list[Order]:
 | Across processes, while Redis works  | The same, unless Redis's data goes back in time (see below)             |
 | Across processes, when Redis fails   | The same within each worker; across workers, as without Redis           |
 | On a Redis that runs no Lua scripts  | The same within each worker; across workers, as without Redis           |
-| A write while an identical read runs | The response of that read, which may have read before the write         |
+| A write while an identical read runs | It may get that read's response, which may be from before the write     |
 
 A group of requests closes when the response of its run is handed out: a request that arrives from then on starts a new
-run. So a response is at most one run of the endpoint old. A request that arrives while an identical one runs gets that
-one's response, even if a write happened in between: this is what coalescing means. To read what a client has just
+run. So a response is at most one run of the endpoint old. A request that arrives while an identical one runs may get
+that one's response, even if a write happened in between: this is what coalescing means. To read what a client has just
 written, send a request that is not coalesced, e.g. have `key_func` return `None` for it.
 
 Without a Redis `storage_backend`, or with one whose server runs no Lua scripts, requests are coalesced per event loop.
@@ -270,9 +272,10 @@ pods that use the same Redis database, the same `prefix` of the backend, the sam
 request that runs the endpoint closes the run in Redis, so that no other request joins it, hands its response out, then
 publishes it in Redis, and each process whose requests joined the run before it closed hands it out to them, after
 checking it against its own settings, as it checks a response of its own. A response that cannot be shared, or an
-exception, reaches the other processes as a sign to run the endpoint themselves. `namespace` is required with
-`storage_backend`, and allowed only with it. An `InMemoryBackend` coalesces within each event loop only, as without
-`storage_backend`.
+exception, reaches those processes as a sign to run the endpoint themselves. If neither a response nor that sign reaches
+them, as when the run could not be closed in Redis, their requests go on to a new run, which they may share (see
+*Freshness and scope*). `namespace` is required with `storage_backend`, and allowed only with it. An `InMemoryBackend`
+coalesces within each event loop only, as without `storage_backend`.
 
 **Lua scripts.** Each step in Redis is a Lua script, which Redis runs with no other command in between: coalescing
 across processes has no other way to Redis. A server that answers that it does not know `EVALSHA` or `SCRIPT` (one
@@ -286,9 +289,9 @@ its own whether the same backend runs scripts, and neither finding changes the o
 routes), the module and qualified name of the endpoint, and the route's response model (a generic one, such as
 `Page[Item]` with Pydantic 2, by its model and the module and name of each argument) and settings. It cannot see the
 rest of what makes two responses differ: the logical app, its data source, the region and environment of the deployment,
-the version of the response format. Put those in `namespace` (at most 1,024 bytes in UTF-8; it goes into the Redis keys
-hashed), and change it when old and new processes of a rolling deploy must not share responses. Two apps that one
-factory builds with the same routes need a namespace each if they read different data:
+the version of the response format. Put those in `namespace` (a string that is not blank, of at most 1,024 bytes in
+UTF-8; it goes into the Redis keys hashed), and change it when old and new processes of a rolling deploy must not share
+responses. Two apps that one factory builds with the same routes need a namespace each if they read different data:
 
 ```python
 def create_app(region: str) -> FastAPI:
@@ -329,13 +332,13 @@ part in a run, from its claim to the last response handed out, must hold the sam
 class behind a name while other processes still run the old one, as in a rolling deploy, change `namespace` with it (see
 above).
 
-|               | `@idempotent`                             | `@coalesce` with Redis                                |
-|---------------|-------------------------------------------|-------------------------------------------------------|
-| Purpose       | One run per key, replayed to its retries  | One run shared by concurrent identical requests       |
-| Redis fails   | The request gets a `500`                  | Coalesced within each worker, no error                |
-| Redis is slow | The request waits for it                  | Up to 100 ms an operation, then as a failure          |
-| Redis holds   | The response (`key_ttl`) and a lock       | A claim (3 s, renewed), a counter, the response (2 s) |
-| Promise       | No second run for a key while Redis works | Best effort (see *Freshness and scope*)               |
+|               | `@idempotent`                                       | `@coalesce` with Redis                                |
+|---------------|-----------------------------------------------------|-------------------------------------------------------|
+| Purpose       | One run per key, replayed to its retries            | One run shared by concurrent identical requests       |
+| Redis fails   | A `500` if the endpoint has not started             | Coalesced within each worker, no error                |
+| Redis is slow | The request waits for it                            | Up to 100 ms an operation, then as a failure          |
+| Redis holds   | The response (`key_ttl`) and a lock                 | A claim (3 s, renewed), a counter, the response (2 s) |
+| Promise       | No second run while Redis has the lock or response  | Best effort (see *Freshness and scope*)               |
 
 **When Redis fails or is slow.** Coalescing fails open: a Redis error, or an operation that takes longer than 100 ms,
 never makes a request fail, and the request is coalesced within its worker instead. Each operation has its own 100 ms,
@@ -386,11 +389,11 @@ own.
 **When it pays off.** A request that nobody else joins costs two Redis round trips (a claim, and the step that closes
 the run, which it waits for before it gets its response), and one more each second while its endpoint runs; a run that
 other processes joined costs one more, the publish of its response, which the requests of its own process do not wait
-for, but those of the other processes do: they get it at their first poll after it; two more for each script that Redis
-has to load again, after a restart or a `SCRIPT FLUSH`. A request that waits for a run in another process polls every 10
-ms for half a second, then every 50 ms up to 5 seconds, then every 100 ms. An endpoint that takes 50 to 100 ms or more
-is where to start measuring, not a threshold: compare the latency with and without, and the share of requests that got
-the shared response in the `DEBUG` log.
+for, but those of the other processes that joined it do: they get it at their first poll after it; two more for each
+script that Redis has to load again, after a restart or a `SCRIPT FLUSH`. A group of requests that waits for a run in
+another process polls about every 10 ms for half a second, then about every 50 ms up to 5 seconds, then about every 100
+ms. An endpoint that takes 50 to 100 ms or more is where to start measuring, not a threshold: compare the latency with
+and without, and the share of requests that got the shared response in the `DEBUG` log.
 
 **One slow pod slows down the others.** Requests that join a run in another pod wait for that pod. Give the endpoint
 deadlines of its own for what it calls, since one that never returns keeps its claim alive and the other processes

@@ -761,8 +761,8 @@ def coalesce(
     ] = None,
 ) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]:
     """
-    FastAPI decorator that coalesces concurrent identical requests: while one of them runs the endpoint, the others wait
-    for its response and each get a copy of it, instead of running the endpoint again.
+    FastAPI decorator that coalesces concurrent identical requests: while one of them runs the endpoint, others can wait
+    for its response and get a copy of it, instead of running the endpoint again.
 
     Only GET and HEAD requests without an ``Idempotency-Key`` header are coalesced, and among them neither those with a
     ``Range`` or conditional header (``If-Match``, ``If-None-Match``, ``If-Modified-Since``, ``If-Unmodified-Since``,
@@ -807,9 +807,10 @@ def coalesce(
     it then shares. The adapter reads the backend's client and prefix only, and calls none of its methods.
 
     This is not idempotency: it never keeps a response for a request that arrives once it was handed out, which then
-    runs the endpoint again, and it cannot keep a write from happening twice. It is best effort: when a response cannot
-    be shared, the endpoint raises, the request's ``wait_timeout`` runs out or ``max_in_flight`` keys are coalesced
-    already, a request runs the endpoint itself; @coalesce itself never answers with an error.
+    runs the endpoint again, and it cannot keep a write from happening twice. It is best effort: a request may run the
+    endpoint itself when the response cannot be shared, when the endpoint raises, when its own ``wait_timeout`` runs
+    out, or when it has a new key while ``max_in_flight`` keys are coalesced already; @coalesce itself never answers
+    with an error.
 
     Two requests are identical when they have the same method, route, path, raw query string (or what ``key_func``
     returns instead), headers (all of them, but ``ignore_headers``; with ``public=True``, only ``Host``, ``Accept``,
@@ -823,9 +824,10 @@ def coalesce(
     there is one, must not hold ``*`` nor name more than 16 headers; a ``Content-Length``, if there is one, must be a
     single number of at most 18 digits and, but for HEAD, the length of the body. A request whose values of the headers
     that ``Vary`` names, and that the key leaves out, differ from those of the request that ran the endpoint does not
-    get it. An exception is never shared: each request that waited runs the endpoint itself. A response is checked only
-    when requests wait for it; a reason not to share it that comes from the endpoint's code (a streaming response, a
-    cookie, ...) is logged as a warning, once per endpoint and reason.
+    get it. An exception is never shared. When nothing is shared, each request that waited in the same event loop runs
+    the endpoint itself, and those of other processes do so too, or go on to a new run if no word of it reached them. A
+    response is checked only when requests wait for it; the first reason found not to share it, if it comes from the
+    endpoint's code (a streaming response, a cookie, ...), is logged as a warning, once per endpoint and reason.
 
     The decorated function is a coroutine function with the endpoint's parameters, whether the endpoint is
     ``async def`` or plain ``def``, and returns the ``Response`` sent to the client, rendered from the endpoint's return

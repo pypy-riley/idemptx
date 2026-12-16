@@ -66,7 +66,9 @@ raises `TypeError` when it is applied. Any other parameter is refused, whatever 
 it would stay the same for every request, and so would the scope. The same goes for a function behind `functools.wraps`,
 a bound method and its `__call__`, and the `__call__` of an object: idemptx follows the call to the function that runs
 and reads its parameters from its code, without reading or evaluating annotations or running any other code of yours,
-such as a `property` or a `__repr__`. It refuses what it cannot follow: a function or another callable object written in
+such as a `property` or a `__repr__`. If one of these has an `inspect.Signature` as its `__signature__`, that must take
+the `Request` alone too, and a `__signature__` that can be called is refused, without calling it.
+idemptx also refuses what it cannot follow: a function or another callable object written in
 C, such as `len`, an `lru_cache` wrapper, or `operator.call` and `Context.run`, which would pass the `Request` on to
 code that idemptx cannot check (`operator.attrgetter`, `itemgetter` and `methodcaller` aside, which take the `Request`
 alone); a `__call__` that a `property` computes; a subclass of `partial` that overrides `__call__`; a `partial` set as a
