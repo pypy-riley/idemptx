@@ -23,7 +23,7 @@ from idemptx.exceptions import install_exception_handlers
 
 from tests.redis_compat import aclose_client, close_client
 
-# Set IDEMPTX_TEST_REDIS_URL (e.g. redis://localhost:6379/0) to also run every backend test against a real
+# Set IDEMPTX_TEST_REDIS_URL (e.g. redis://127.0.0.1:6379/0) to also run every backend test against a real
 # Redis server. Each test gets its own key prefix, and its keys are deleted afterwards. Use a Redis meant for
 # testing only, not a shared one: some tests in test_locking.py change the whole server (SCRIPT FLUSH, ACL users).
 REDIS_URL = os.environ.get('IDEMPTX_TEST_REDIS_URL')

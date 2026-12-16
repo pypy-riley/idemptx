@@ -21,7 +21,7 @@ Tests use an in-memory backend and fakeredis. To also run every backend test aga
 `IDEMPTX_TEST_REDIS_URL` at one; each test uses its own key prefix and deletes its keys afterwards:
 
 ```bash
-IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
+IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 make test
 ```
 
 Use a Redis server meant for testing: besides their own keys, a few tests briefly change state of the whole server
@@ -30,6 +30,22 @@ tests in `tests/test_locking.py` start a throwaway `redis-server` if one is inst
 cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, at the start, when
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
+
+Give each test run its own Redis server when several run at the same time: the `SCRIPT FLUSH` of one run empties the
+script cache that the others use. Connect to it by its numeric address, `127.0.0.1` rather than `localhost`, on a port
+outside the range from which the system picks the local ports of outgoing connections. Otherwise a connection may
+connect to itself where nothing listens, such as `::1` with a server that only listens on `127.0.0.1`, and a test then
+fails without anything being wrong with the code (see *What is at the other end must be Redis* in
+[docs/redis-compatibility.md](docs/redis-compatibility.md)). On Docker Desktop for Mac, opening too many new connections
+within a short time can make a published port unreachable for a while (`Connection closed by server`): wait a little
+before you run the tests again, or use a Redis that is not reached through a forwarded port, such as a `redis-server`
+installed on the machine.
+
+`tests/test_redis_replies.py` lists, for each command whose reply the Redis backends read, the values that they accept
+from redis-py (what its own response callback makes of Redis's reply, and that reply as it is, of exactly the built-in
+type) and others that must raise `redis.InvalidResponse`: a command that a backend starts to use, or a value that it
+starts to accept, goes into these tables. Its `EchoServer`, a TCP server on 127.0.0.1 that sends back each byte it
+receives, stands for a connection that connected to itself, without depending on which port the system picks.
 
 The `WATCH`/`MULTI` fallback of the lock, which runs on a server without Lua scripting, is tested on fakeredis (which
 runs no scripts without `lupa`, and keeps the `WATCH` of each connection as Redis does) and on a real Redis, with the
@@ -101,7 +117,7 @@ them over those with pip, in the same environment:
 make install
 poetry run python -m pip install --upgrade --upgrade-strategy eager 'redis==4.5.5' 'fastapi==0.110.1' 'pydantic>=2,<3'
 poetry run python -m pip check
-IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
+IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 make test
 ```
 
 - For the newest versions allowed, use `'redis>=4.5.5,<9'` and `'fastapi>=0.110.1'` (on Python 3.11+ they are
@@ -109,7 +125,7 @@ IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 make test
   pydantic-core, ...) up as well.
 - Don't run `poetry install` or `poetry sync` afterwards: they put Poetry's versions back. `make install` is how you
   return to them.
-- For another Redis server version, run it in Docker, e.g. `docker run --rm -p 6379:6379 redis:7-alpine`.
+- For another Redis server version, run it in Docker, e.g. `docker run --rm -p 127.0.0.1:6379:6379 redis:7-alpine`.
 
 The **Test (lowest versions)** job of CI tests one combination of old versions: the lowest redis-py and FastAPI that
 idemptx supports, Starlette 0.37.2, the one FastAPI 0.110.1 requires, and anyio 3.7.1, the last anyio 3, as the
@@ -123,7 +139,7 @@ poetry run python -m pip install 'redis==4.5.5' 'fastapi==0.110.1' 'starlette==0
 poetry run python -m pip check
 poetry run python -I -c "import importlib.metadata as md; print([md.version(n) for n in ('redis', 'fastapi', 'starlette', 'anyio')])"
 docker run --rm -d --name idemptx-redis7 -p 127.0.0.1:6379:6379 redis:7-alpine
-IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test-cov
+IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test-cov
 docker stop idemptx-redis7
 ```
 

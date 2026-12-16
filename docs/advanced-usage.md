@@ -149,9 +149,17 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
 
 This is what happens when the storage backend raises (e.g. Redis is unreachable). A call that raised may still have
 taken effect: the connection can break after Redis ran the command but before its reply arrived. So idemptx treats
-the outcome of such a call as unknown, not as failed:
+the outcome of such a call as unknown, not as failed.
 
-- If reading the cache or taking the lock fails, the exception propagates (a `500`) and the endpoint does not run.
+`RedisBackend` and `AsyncRedisBackend` also raise, `redis.InvalidResponse`, when redis-py returns a value that it does
+not return for a reply of Redis to the command sent, e.g. because something else is at the other end of the connection.
+Such a value counts neither as a lock held or a response stored, nor as a lock that another request holds. The backends
+only see what redis-py returns: they cannot tell an invalid reply that redis-py turned into a valid value, or the reply
+to another command that happens to look right. See *What is at the other end must be Redis* under
+[Redis Compatibility](redis-compatibility.md#-redis-compatibility).
+
+- If reading the cache, taking the lock, or confirming it right before the endpoint starts fails, the exception
+  propagates (a `500`) and the endpoint does not run.
   When taking the lock fails, the request also tries to release it with its own token, in case the backend took it
   before the error; this cannot release a lock that another request holds.
 - If storing the response fails, the error is logged with its traceback and the client still gets the response with
@@ -163,8 +171,12 @@ the outcome of such a call as unknown, not as failed:
 - A response that is not cached anyway (its status is not in `cache_status_codes`, or it is a streaming or file
   response) is never written to the backend, and the lock is released normally. The same goes for a return value that
   cannot be serialized (e.g. it fails `response_model` validation), whose error propagates as the endpoint's would.
-- If refreshing the lock fails, the error is logged and the refresh is retried. If releasing the lock fails, the
-  error is logged and the response is returned as usual; a lock that is still held expires after `lock_ttl`.
+- If refreshing the lock while the endpoint runs fails, the error is logged (`Failed to refresh idempotency lock ...`),
+  and the request tries again `lock_ttl / 3` seconds later if it still needs the lock then: the refreshes stop when the
+  request ends. Until one succeeds, the request counts on the lock only for what its last successful refresh left. If
+  none succeeds before the lock expires, a retry can run the endpoint at the same time.
+- If releasing the lock fails, the error is logged and the response is returned as usual; a lock that is still held
+  expires after `lock_ttl`.
 - A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). If it was cancelled
   while its endpoint ran, it first waits at most 5 seconds for serializing and storing the endpoint's response, so at
   most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the

@@ -27,6 +27,52 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   distribution includes the pages of `docs/`, and the package's documentation link, which PyPI shows, now leads to
   them instead of the README.
 
+### Fixed
+
+- `RedisBackend` and `AsyncRedisBackend` mostly looked only at whether what redis-py returned was true. When something
+  other than Redis was at the other end of a connection and redis-py could read what it sent, they could take it for a
+  success, or for a lock that another request holds. This was found with a TCP connection that had connected to itself:
+  it reads back each command it sends, so that redis-py takes the command, an array, for the reply. It can happen to a
+  client that connects to an address of its own machine, on a port in the range from which the system picks the local
+  ports of outgoing connections (by default 32768 to 60999 on Linux, 49152 to 65535 on macOS), while nothing listens on
+  one of the addresses it tries: `redis://localhost:56379` with a Redis, a container port or a tunnel that listens on
+  `127.0.0.1` only, for example, since `localhost` usually stands for `::1` as well. A Redis on another host, or on port
+  6379 with the default ranges, is not affected.
+  - On such a connection, the Lua scripts that refresh the lock, release it and store the response reported success
+    although nothing had reached Redis, and taking the lock reported that another request held it. When the client's
+    pool held such a connection next to ones to Redis, the endpoint could run twice for the same `Idempotency-Key`: a
+    response could be lost without anything in the log, so that a retry ran the endpoint again once the lock had
+    expired; a lock could expire while the endpoint ran, although the request kept refreshing it, so that a retry ran
+    the endpoint at the same time; and a request that had lost its lock could still start the endpoint.
+  - What redis-py returns to these backends is now checked before it counts. When it is neither what redis-py's own
+    callback makes of a reply of Redis to that command nor that reply as it is, the operation raises
+    `redis.InvalidResponse`, which is handled as any other storage failure (see *Storage failures* in
+    [docs/advanced-usage.md](docs/advanced-usage.md#storage-failures)): the endpoint does not start when reading the
+    cache, taking the lock or confirming it fails in this way; a refresh that does is logged, and does not count as one;
+    and a response whose storing does is logged as unconfirmed, and `on_cache_error` applies. If no refresh succeeds
+    before the lock expires, or the response was not stored, a retry can still run the endpoint again, as with any
+    storage failure. The check cannot tell an invalid reply that redis-py itself turned into a valid value, or the reply
+    to another command that happens to look right.
+  - If your client may be affected, avoid such connections, before you upgrade and afterwards: connect to the numeric
+    address on which Redis or the tunnel listens (`127.0.0.1` instead of `localhost`), on a port outside that range
+    where you can choose it, and set `health_check_interval` on the client, with which redis-py finds some of these
+    connections, though not all. Then restart the processes, or create the client's connection pool again: idemptx does
+    not remove a connection from the pool. See *What is at the other end must be Redis* in
+    [docs/redis-compatibility.md](docs/redis-compatibility.md).
+  - **Before you upgrade, check the response callbacks that your application sets on the client that it gives to
+    idemptx** (`set_response_callback()`). Some that worked with 0.5.1 now make the operation raise
+    `redis.InvalidResponse`, those that make:
+    - a bool of the reply to `SET`, which turns the `None` for a lock that is taken (`NX`) into `False`;
+    - a bool of the reply to `EVALSHA`, `DEL` or `EXISTS`;
+    - the integer `1` of a `WATCH` or a `SET` that succeeded;
+    - a `bytearray` of the reply to `GET`;
+    - a value of a subclass of a built-in type, such as an `int` or a `str` of your own, of the reply to any command of
+      these backends.
+
+    Remove these conversions from the client that idemptx uses, or give idemptx a client of its own. A callback may
+    return what redis-py's own callback returns, or the reply as Redis sent it, so the `0` and `1` of `PEXPIRE` still
+    work. [docs/redis-compatibility.md](docs/redis-compatibility.md) lists the accepted values (*Response callbacks*).
+
 ## [0.5.1] - 2026-12-16
 
 ### Fixed

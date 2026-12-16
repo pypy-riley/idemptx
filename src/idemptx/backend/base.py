@@ -17,6 +17,14 @@ class StorageBackend(ABC):
     stored token matches, so a request whose lock expired can never release or
     extend a lock that another request acquired afterwards, nor overwrite the
     response that request stored.
+
+    Report success only once the storage confirmed it: idemptx runs the endpoint, and
+    ends the request, on what these methods return. ``True`` means that the storage said
+    that it did what the method is for, and ``False``, or None from ``get``, that it said
+    that it did not, or found nothing. When the storage fails, gives no answer, or gives
+    one that it cannot have given to that call, raise: idemptx handles any exception as a
+    storage failure, whose outcome is unknown. Never turn an answer that you did not
+    check into a bool.
     """
 
     @abstractmethod
@@ -37,7 +45,7 @@ class StorageBackend(ABC):
         ttl: Annotated[float, 'Time-to-live for the cached value (in seconds)'],
     ) -> None:
         """
-        Store a response value in the cache with expiration.
+        Store a response value in the cache with expiration. Returns only once the storage confirmed it, else raises.
 
         :param key: The cache key to store the data under
         :param value: Dictionary with response data, status code, headers, etc.
@@ -135,7 +143,8 @@ class AsyncStorageBackend(ABC):
 
     This interface defines async versions of the required methods for
     storing and retrieving cached responses and locks in idempotent API handling.
-    See ``StorageBackend`` for the namespace and lock ownership contract.
+    See ``StorageBackend`` for the namespace and lock ownership contract, and for
+    when to return a result and when to raise.
     """
 
     @abstractmethod
@@ -151,7 +160,7 @@ class AsyncStorageBackend(ABC):
     @abstractmethod
     async def set(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float) -> None:
         """
-        Asynchronously store a response in the cache with TTL.
+        Asynchronously store a response in the cache with TTL. Returns only once the storage confirmed it, else raises.
 
         :param key: The cache key to store the data under
         :param value: Dictionary with response data, status code, headers, etc.

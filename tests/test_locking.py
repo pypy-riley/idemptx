@@ -258,7 +258,7 @@ def redis_server_url():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    client = redis.Redis(port=port)
+    client = redis.Redis(host='127.0.0.1', port=port)
     deadline = time.monotonic() + STEP_TIMEOUT
     try:
         while True:

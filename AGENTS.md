@@ -111,7 +111,7 @@ server (`SCRIPT FLUSH`, temporary ACL users), which no key prefix keeps from oth
 answer, instead of testing less:
 
 ```bash
-IDEMPTX_TEST_REDIS_URL=redis://localhost:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test
+IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test
 ```
 
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
@@ -173,6 +173,21 @@ request headers, must neither leave the request without its key nor leave its cr
 is the value of the first line, and the signature has the value of each line, in their order, so that a request whose
 header names are all lowercase keeps the storage key and the signature of idemptx 0.4.0. `COMPATIBLE_REQUESTS` in
 `tests/test_request_headers.py` pins both: never change its expected values to make a change pass.
+
+The six methods of the Redis backends take a lock as held, extended or released, and a response as stored, only on a
+value that redis-py returns when Redis did so, never on one that is merely true: redis-py returns a list, the command
+itself, when a TCP connection that connected to itself sends it back. Every value that redis-py returns to them goes
+through the helpers of `src/idemptx/backend/redis.py` (`_value` for `GET`, `_ok` for `SET` and `WATCH`, `_flag` for the
+replies 1 and 0, `_exec_replies` and `_check_stored` for `EXEC`), which accept what redis-py's own response callback
+makes of Redis's reply, and that reply as it is, and raise `redis.InvalidResponse` for anything else. They accept a
+built-in type itself only (`_is_exactly`), never a subclass, whose `__eq__` and `__bool__` could turn a 0 of Redis into
+a success, and never make a bool of a reply. They cannot see what came over the connection: an invalid reply that
+redis-py turned into an accepted value, or the reply to another command that looks right, passes, and the documentation
+promises no more. Such an error starts nothing over, never turns scripting off, and never names the reply, a key or a
+token. `tests/test_redis_replies.py` has the table of the values of each command: a command that a backend starts to use
+needs its check and its entries there. `docs/redis-compatibility.md` lists the accepted values for applications that set
+response callbacks: change the two together. `@coalesce` checks the replies to its own scripts, some of them arrays, in
+`src/idemptx/backend/_coalescing.py`.
 
 On a server without Lua scripting, the lock's compare-and-set runs as a `WATCH`/`MULTI`/`EXEC` transaction
 (`_atomically` in `src/idemptx/backend/redis.py`). Its reads and commands go on the connection the `WATCH` was sent on,
