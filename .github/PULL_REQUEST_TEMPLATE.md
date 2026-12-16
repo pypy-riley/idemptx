@@ -28,9 +28,10 @@
 - [ ] A user-visible change (behavior, public API, options, dependencies, supported versions) has an entry under
       `## [Unreleased]` in `CHANGELOG.md`; a breaking change is also under "Breaking changes", with the steps users
       must take.
-- [ ] The documentation matches the change (README.md, CONTRIBUTING.md, docstrings). If `README.md` changed, every
-      `README.<language>.md` translates the change and names the new hash in its first line, and
-      `make check-translations` passes.
+- [ ] The documentation matches the change (`docs/`, README.md, CONTRIBUTING.md, docstrings): the details of a
+      contract are in its page of `docs/`, and `README.md` changed too where something it says no longer holds or
+      users must be warned before they read `docs/`. If `README.md` changed, every `README.<language>.md` translates
+      the change and names the new hash in its first line, and `make check-translations` passes.
 - [ ] A change to behavior, defaults, response headers or the public API passes `make example`, and updates the
       payments example (its code, its README, the expectations in `client.py`) where they no longer hold.
 - [ ] A change that adds, removes or renames a job of `.github/workflows/ci.yml`, or changes a job's matrix, says so

@@ -67,11 +67,17 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
   the checkout, so `make example`, which CI runs, tests the two together: a change to behavior, defaults, headers or
   the public API may need the example, its README and the expectations in `client.py` updated as well. Neither the
   wheel nor the sdist includes `examples/`.
+- `docs/`: the documentation that `README.md` links to, in English only: `advanced-usage.md` (every option of
+  `@idempotent`, `key_ttl`, the lock, storage failures, logging), `key-scope.md`, `coalescing.md`,
+  `redis-compatibility.md` and `limitations.md`, with `README.md` as their index; see [Documentation](#documentation).
+  The sdist includes these six pages, the wheel does not. `docs/readme-translations.md`, for those who translate the
+  README, is in neither.
 - Public API: the names in `__all__` of `src/idemptx/__init__.py` and `src/idemptx/backend/__init__.py`. The CI wheel
   smoke test imports some of them.
 - Supported redis-py versions: the `redis` range in `pyproject.toml` (`>=4.5.5,<9`). Changing it also means
-  changing the redis requirement the build job of `.github/workflows/ci.yml` expects in the wheel, and the README
-  (Installation, Redis Compatibility); CONTRIBUTING.md lists the steps for a new redis-py major.
+  changing the redis requirement the build job of `.github/workflows/ci.yml` expects in the wheel, the README
+  (Installation, Redis Compatibility) and `docs/redis-compatibility.md`; CONTRIBUTING.md lists the steps for a new
+  redis-py major.
 - The Python badge at the top of `README.md` is static, not read from PyPI: it lists the Python versions the test
   jobs of `ci.yml` run. When those change, change the badge too, as is in every `README.<language>.md` (badges are not
   translated), and update their hashes. The Coverage badge next to the CI badge reads Codecov and needs no update.
@@ -203,17 +209,17 @@ redis-py's; it is never taken for a new connection. The pipeline's `reset`, whic
 first puts back each attribute that still has the value it set, before the `UNWATCH` and before the connection goes back
 to the pool, so that the reset, the next user of the connection, PubSub, the handshake, the connect callbacks and the
 client's retry policy are redis-py's own; a value set since (a retry policy of `set_retry()`) stays. Changing the retry
-policy during a transaction is not supported (README): the guard still counts each refusal, may miss a connection that
-fails in the attempt in which the policy changed, and keeps the newer value, and a policy that retries every exception
-without end may keep the operation in redis-py's retries. Don't build it on redis-py's connect callbacks: a callback
-that removes itself as it runs makes redis-py skip the next one. Test a change to the fallback with the helpers of that
-section of `tests/test_locking.py` (`drop_connections_during_watch`, `interfere_with_watch_attempts`,
-`InterruptedReply`, `Borrower`, `client_retrying`, `set_retry_at_first_read` and `BoundedBackoff`, which makes a retry
-loop that does not end fail the test instead of hanging it), and with lost replies through the proxy of
-`tests/redis_fault_proxy.py` (`tests/test_locking_faults.py`), on the sync and async backends of fakeredis and of a real
-Redis, with and without a change to the lock or the stored response in between, with the client's default retry policy,
-with one that retries on `WatchError` or on any exception, and with one set during the transaction, and run them on the
-lowest and the highest redis-py of the supported range.
+policy during a transaction is not supported (`docs/redis-compatibility.md`): the guard still counts each refusal, may
+miss a connection that fails in the attempt in which the policy changed, and keeps the newer value, and a policy that
+retries every exception without end may keep the operation in redis-py's retries. Don't build it on redis-py's connect
+callbacks: a callback that removes itself as it runs makes redis-py skip the next one. Test a change to the fallback
+with the helpers of that section of `tests/test_locking.py` (`drop_connections_during_watch`,
+`interfere_with_watch_attempts`, `InterruptedReply`, `Borrower`, `client_retrying`, `set_retry_at_first_read` and
+`BoundedBackoff`, which makes a retry loop that does not end fail the test instead of hanging it), and with lost replies
+through the proxy of `tests/redis_fault_proxy.py` (`tests/test_locking_faults.py`), on the sync and async backends of
+fakeredis and of a real Redis, with and without a change to the lock or the stored response in between, with the
+client's default retry policy, with one that retries on `WatchError` or on any exception, and with one set during the
+transaction, and run them on the lowest and the highest redis-py of the supported range.
 
 ### Coalescing
 
@@ -317,11 +323,32 @@ that prove them under concurrency:
   your own.
 - `poetry.lock` is git-ignored; don't commit it.
 
+## Documentation
+
+`README.md` is the overview: what idemptx does, how to install and start, the error responses, and a section for each
+topic that links to its page in `docs/`, where the details are. `docs/README.md` lists the pages. "Documentation" in
+CONTRIBUTING.md has the rules.
+
+- The details of a contract go into its page of `docs/` first. Update `README.md` too, and with it every translation,
+  whenever something it says no longer holds, or when users must be warned of something before they read `docs/`. A
+  paragraph that is in `README.md` and in a page of `docs/` word for word changes in both.
+- `docs/` is in English only: a change to `docs/` alone changes neither a translation nor its hash.
+- `README.md` links to `docs/` with `https://github.com/pypy-riley/idemptx/blob/main/docs/<page>.md#<anchor>`, never
+  with a relative link, which breaks on PyPI. The pages of `docs/` link to each other, to `README.md`, to
+  `CHANGELOG.md` and to `src/` with relative links, which also hold in the sdist.
+- Don't rename a page of `docs/` or a heading in it, and don't remove an anchor that a README had: other sites link
+  to them. A section that moved to `docs/` keeps its anchor in each README: its heading stays, with a link to the page
+  under it, or a list item `- <a name="<anchor>"></a>[<title>](<link to the section in docs/>)` takes its place. A
+  link of `README.md` to one of its own sections names a heading, never such an `<a name>`: PyPI removes the `name`.
+- `tests/test_locking.py` and `tests/test_coalescing_redis.py` read the ACL permissions from
+  `docs/redis-compatibility.md` and compare them with the ones they test: change the two together.
+
 ## README translations
 
 `README.md` is the authoritative README (PyPI shows it). Its translations are the `README.<language>.md` files next
 to it; "README translations" in CONTRIBUTING.md describes the process and
-[docs/readme-translations.md](docs/readme-translations.md) the rules and per-language glossaries.
+[docs/readme-translations.md](docs/readme-translations.md) the rules and per-language glossaries. Only `README.md` is
+translated: the other pages of `docs/` are in English only, and a translation marks each link to them as English.
 
 - A pull request that changes `README.md` must, in the same pull request, translate the changed parts into every
   `README.<language>.md` and then set the hash in each one's first line

@@ -8,29 +8,37 @@ is in [CONTRIBUTING.md](../CONTRIBUTING.md#readme-translations).
 
 - Translate from `README.md`, and translate each language on its own: don't derive one translation from another,
   e.g. Simplified Chinese from Traditional Chinese with a character converter. Their terms differ.
+- Translate `README.md` only. The other pages of `docs/` are in English only: don't add a `docs/<page>.<language>.md`.
 - Translate the prose only. Keep code blocks exactly as they are, comments included, so that what readers copy is the
   same in every language. Keep inline code as it is: option and parameter names, exceptions and classes, headers,
   commands, values and version ranges. Badges and the license line stay as they are.
 - Keep the structure of `README.md`: the same headings with the same emoji, and the same lists, tables and code
   blocks, in the same order.
 - Translate sentence by sentence and leave nothing out, least of all where correctness depends on it: the error
-  response table, *Storage failures*, *Redis Compatibility* (*ACL permissions* included), *Limitations* (the upgrade
-  from 0.2.x included) and *Known limitations of the lock*. Keep every condition, number and warning, and don't soften
-  what `README.md` says, such as that the lock does not make side effects happen exactly once, or that 0.2.x and 0.3.0
-  must not serve the same requests at the same time.
+  response table, and what `README.md` has under `key_scope`, coalescing, *Redis Compatibility*, *Limitations* (the
+  upgrade from 0.2.x included) and *Known limitations of the lock*. Keep every condition, number and warning, and
+  don't soften what `README.md` says, such as that the lock does not make side effects happen exactly once, or that
+  0.2.x and 0.3.0 must not serve the same requests at the same time.
 - Use the terms of the language's glossary below, the same way throughout. The first time a term appears, its English
   name may follow in parentheses, e.g. 冪等鍵（idempotency key）.
 - Translate headings. A link to a heading of the same README points to the anchor that GitHub makes from the translated
   heading: GitHub lowercases it, removes punctuation and emoji and turns each space into a hyphen, and keeps letters
   with accents or umlauts, Chinese characters, kana and Hangul, so `## 🧩 Redis 相容性` gets `#-redis-相容性`. Check
   every such link in GitHub's rendering of the file. Links to `CHANGELOG.md` keep pointing to the English changelog.
+- A link to a page of `docs/` keeps the URL it has in `README.md` and its text in English, as the reader finds that
+  title on the page, and is followed by the language's note that the page is in English, given in the language's
+  section below: `請參閱 [Logging](...)（英文）。`
+- Where `README.md` has `<a name="...">` in place of a heading, for a section that is now a page of `docs/`, keep in
+  its `name` the anchor that the translated heading had, so that links to the section of the translation still find
+  it: `- <a name="範例"></a>[Example](...)（英文）`.
 - Where `README.md` names another section in italics (*Storage failures*), name the translated heading or label. In
-  Chinese, Japanese and Korean, put it in the quotation marks of the language instead of italics.
+  Chinese, Japanese and Korean, put it in the quotation marks of the language instead of italics. A section that is
+  in `docs/` and not in the README keeps its English name, as a link to its page.
 - Write each paragraph and each list item on a single line: in Chinese and Japanese, a line break inside a paragraph
   shows as a space.
 - Start the file with the hash line, then the language links (the file's own language in bold, without a link), then
   a note, in the language, that the file is a translation of `README.md` and that `README.md` prevails where they
-  differ, with a link to it.
+  differ, with a link to it, and that the documentation in `docs/` is in English only.
 
 ## Languages
 
@@ -51,6 +59,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 - The reader is 你.
 - Bold labels end before the full-width punctuation that follows them (`**鎖與並行**：`, `**…執行**。`): GitHub does
   not render `**…。**` as bold when a Chinese character follows it.
+- After a link to a page of `docs/`: `（英文）`.
 
 | English | 繁體中文 |
 |---|---|
@@ -173,6 +182,7 @@ the English term in parentheses. A language may keep more terms in English, as i
   punctuation, as in Traditional Chinese.
 - The reader is 你.
 - Bold labels end before the full-width punctuation that follows them, as in Traditional Chinese.
+- After a link to a page of `docs/`: `（英文）`.
 
 | English | 简体中文 |
 |---|---|
@@ -296,6 +306,7 @@ the English term in parentheses. A language may keep more terms in English, as i
   in parentheses the first time.
 - Section names in italics, as in `README.md` (*Fallos del almacenamiento*).
 - Numbers keep the decimal point, as in code (`0.1 s`); *e.g.* is *p. ej.*
+- After a link to a page of `docs/`: `(en inglés)`.
 
 | English | Español |
 |---|---|
@@ -421,6 +432,7 @@ the English term in parentheses. A language may keep more terms in English, as i
   punctuation.
 - Bold labels end before the full-width punctuation that follows them, as in Chinese.
 - *response* (HTTP) is レスポンス and *reply* (Redis) is 応答, so that the two stay apart.
+- After a link to a page of `docs/`: `（英語）`.
 
 | English | 日本語 |
 |---|---|
@@ -546,6 +558,8 @@ the English term in parentheses. A language may keep more terms in English, as i
   `RequestInProgressException`(409)으로). Where that is unclear, add a noun (`install_exception_handlers(app)` 함수는).
 - Section names are quoted with ‘ ’ (아래 ‘스토리지 장애’).
 - *response* (HTTP) is 응답 and *reply* (Redis) is 회신, so that the two stay apart.
+- After a link to a page of `docs/`: `(영문)`, with no space before it; a particle that follows it is the one that
+  the link's text takes (`[Logging](...)(영문)을 참고하십시오.`).
 
 | English | 한국어 |
 |---|---|
@@ -672,6 +686,7 @@ the English term in parentheses. A language may keep more terms in English, as i
 - Section names in italics, as in `README.md` (*Storage-Ausfälle*).
 - Decimal comma in prose (`0,1 s`); code stays as it is. *e.g.* is *z. B.*
 - *response* (HTTP) is Response and *reply* (Redis) is Antwort, so that the two stay apart; *key* is Schlüssel.
+- After a link to a page of `docs/`: `(auf Englisch)`.
 
 | English | Deutsch |
 |---|---|

@@ -32,8 +32,8 @@ REDIS_URL = os.environ.get('REDIS_URL', 'redis://localhost:6379/0')
 # GET /ledger shows the charge in progress, normally arrives before the charge ends (see step 4 in README.md).
 PAYMENT_DELAY_SECONDS = 2.0
 
-# The client settings shown under "Redis Compatibility" in idemptx's README. The timeouts bound each connection attempt
-# and each reply, not a whole command: see "The code" in README.md before relying on them.
+# The client settings shown under "Retries and timeouts" in idemptx's docs/redis-compatibility.md. The timeouts bound
+# each connection attempt and each reply, not a whole command: see "The code" in README.md before relying on them.
 redis_client = aioredis.Redis.from_url(
     REDIS_URL,
     # Wait at most 1 s for each connection attempt, instead of forever (redis-py < 8) or 5 s (redis-py 8).
@@ -114,7 +114,8 @@ provider = FakePaymentProvider(delay=PAYMENT_DELAY_SECONDS)
 @app.post('/payments', status_code=201)
 @idempotent(
     storage_backend=idempotency_backend,
-    # Replay the response for 24 hours, the time README recommends for payments (the default is 1 hour).
+    # Replay the response for 24 hours, the time idemptx's docs/advanced-usage.md recommends for payments (the default
+    # is 1 hour).
     key_ttl=24 * 60 * 60,
     # Refuse a payment without an Idempotency-Key (400): without one, a retry would charge the customer again.
     required=True,
