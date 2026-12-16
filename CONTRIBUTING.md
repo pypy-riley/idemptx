@@ -150,10 +150,11 @@ does not), which is why a cancellation test can pass with one and fail with the 
 ### The payments example
 
 `examples/payments/` is a payment API that runs with Redis in Docker Compose, with a demo client, `client.py`, that
-needs only Python's standard library. Its README describes every response of the demo, and `client.py --check` exits
-with status 1 when a response differs from that. Its image installs idemptx from this checkout (the build context is
-the root of the repository; `examples/payments/Dockerfile.dockerignore` keeps the rest of it out), so the example
-always runs the idemptx it is next to. Neither the wheel nor the sdist includes `examples/`.
+needs only Python's standard library. Its README describes every response of the demo, and `client.py --check` checks
+the payment status codes, selected headers, replayed bodies and charge counts after the first replay and at the end, and
+exits with status 1 when one differs from that. Its image installs idemptx from this checkout (the build context is the
+root of the repository; `examples/payments/Dockerfile.dockerignore` keeps the rest of it out), so the example always
+runs the idemptx it is next to. Neither the wheel nor the sdist includes `examples/`.
 
 `make example` starts the app with `docker compose up --wait`, runs `client.py --check`, prints the app's logs if
 that fails, and removes the containers, network and volumes in any case. It needs Docker with Compose v2 and Python
@@ -538,8 +539,9 @@ Releases are published by `.github/workflows/release.yml` when a `v*` tag is pus
 
    In `CHANGELOG.md`, rename `## [Unreleased]` to `## [0.3.0] - YYYY-MM-DD` (the release date), add a new, empty
    `## [Unreleased]` above it, and update the links at the bottom: `[Unreleased]` compares the new tag with `HEAD`,
-   and `[0.3.0]` compares the previous tag with the new one. A release that starts a new release line (0.4.0, or its
-   first pre-release) also updates *Supported versions* in [SECURITY.md](SECURITY.md).
+   and `[0.3.0]` compares the previous tag with the new one. Update the version in
+   `.github/ISSUE_TEMPLATE/bug_report.yml` as well. A release that starts a new release line (0.4.0, or its first
+   pre-release) also updates *Supported versions* in [SECURITY.md](SECURITY.md).
 
 2. Tag the merged commit on `main` with `v` followed by exactly the version in `pyproject.toml`, and push the tag.
    Check it before pushing: a pushed `v*` tag cannot be deleted or moved without disabling a ruleset (see below).

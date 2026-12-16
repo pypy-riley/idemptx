@@ -44,9 +44,9 @@ check-links: check-env
 	}
 	poetry run python scripts/check_doc_links.py
 
-# Runs examples/payments with Docker Compose, checks every response of its demo (client.py --check), then removes its
-# containers, network and volumes, whether the check passed or not. Needs Docker with Compose v2 and Python 3.10+,
-# not `make install`. If port 8000 is taken: APP_PORT=8001 make example
+# Runs examples/payments with Docker Compose, checks the statuses, some headers, the replayed bodies and the charges of
+# its demo (client.py --check), then removes its containers, network and volumes, whether the check passed or not. Needs
+# Docker with Compose v2 and Python 3.10+, not `make install`. If port 8000 is taken: APP_PORT=8001 make example
 EXAMPLE_COMPOSE = docker compose -f examples/payments/compose.yaml
 example:
 	trap '$(EXAMPLE_COMPOSE) down -v' EXIT; trap 'exit 130' INT TERM; \

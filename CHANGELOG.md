@@ -26,6 +26,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   the pages of `docs/` are in English, and each translation marks its links to them as English. The source
   distribution includes the pages of `docs/`, and the package's documentation link, which PyPI shows, now leads to
   them instead of the README.
+- The pages of `docs/`, the docstrings and the payments example now state the conditions of some sentences that promised
+  more than idemptx does, such as when the requests that wait for a `@coalesce` run get its response, when a Redis
+  failure gives a `500`, and what keeps a payment from being charged twice. They also give the values that the options
+  of `@coalesce` accept. Nothing changes in how idemptx behaves.
 
 ### Fixed
 

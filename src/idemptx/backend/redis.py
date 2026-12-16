@@ -52,7 +52,7 @@ def _ttl_ms(ttl: float) -> int:
 
 
 def _is_scripting_unsupported(exc: redis.ResponseError) -> bool:
-    """True when the server rejected EVALSHA/SCRIPT as an unknown command (e.g. fakeredis without lupa)."""
+    """True when the error of a script call says "unknown command", as without EVALSHA (e.g. fakeredis without lupa)."""
     return 'unknown command' in str(exc).lower()
 
 
@@ -209,8 +209,8 @@ class _KeepWatchConnection:
     ``set_retry()``, say), which stays as it is. The pipeline's reset calls it first, before its ``UNWATCH`` and before
     the connection goes back to the pool, so that the reset, whoever uses the connection next, the connect callbacks,
     the handshake and the client's retry policy are left to redis-py. A connection whose connect methods or ``retry``
-    cannot be replaced on the object makes ``install()`` raise ``TypeError``, before anything of the transaction is
-    sent.
+    cannot be replaced on the object makes ``install()`` raise ``TypeError``, after the WATCH and before any read or
+    command of the transaction is sent.
     """
 
     def __init__(self, pipe: Any, retry_nothing: Callable[[Callable[[], None]], Retry | AsyncRetry]) -> None:

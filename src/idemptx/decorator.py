@@ -85,7 +85,7 @@ _WAIT_POLL_INTERVAL = 0.1
 _HEARTBEAT_DIVISOR = 3
 # A lease is trusted until lock_ttl * (1 - _LEASE_SAFETY_FRACTION) after its last acquire/refresh was sent.
 _LEASE_SAFETY_FRACTION = 0.1
-# How many times a request re-claims the key after finding its lease lost before the handler started.
+# How many times in all a request claims the key, when it finds its lease lost each time before the handler started.
 _MAX_CLAIM_ATTEMPTS = 3
 # Upper bound, in seconds, for how long a request waits for each of the steps that end it: storing the response of an
 # endpoint that ran to its end although the request was cancelled, then settling the lock (stop heartbeat, release or
