@@ -30,6 +30,21 @@ cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, a
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
 
+The `WATCH`/`MULTI` fallback of the lock, which runs on a server without Lua scripting, is tested on fakeredis (which
+runs no scripts without `lupa`, and keeps the `WATCH` of each connection as Redis does) and on a real Redis, with the
+backend's `_scripting_supported` set to `False`. `drop_connections_during_watch` in `tests/test_locking.py` drops every
+connection of the client's pool, those in use included, as an application calling `disconnect()` on the pool does:
+right after the first `WATCH`, or right before the first `MULTI` ... `EXEC` is sent. It can also change the lock or the
+stored response then, through another connection, as another request would. The events it returns show whether the
+operation read and compared again on the new connection. `interfere_with_watch_attempts` does such things at each
+attempt of a plan, and can also change a watched key without changing who owns the lock, or lose the reply to a
+`MULTI` ... `EXEC` that Redis ran; `InterruptedReply` makes reading the reply to `MULTI` ... `EXEC` fail, or wait until
+it is cancelled; and `Borrower` takes the connection the moment it goes back to the pool, as the next user of a pool of
+one connection would. `client_retrying` gives the client a retry policy, `set_retry_at_first_read` has the
+application set one with `set_retry()` while a transaction runs, and `BoundedBackoff` counts the retries and makes a
+retry loop that does not end fail the test instead of hanging it. `tests/test_locking_faults.py` loses the replies of a
+transaction, and closes its connection, through the proxy of `tests/redis_fault_proxy.py`, on a real Redis.
+
 `@coalesce` across processes runs Lua scripts only: its tests that reach Redis (`tests/test_coalescing_redis.py`,
 `tests/test_coalescing_two_level.py`, `tests/test_coalescing_faults.py`) run on a real server, that of
 `IDEMPTX_TEST_REDIS_URL` or one they start, and are skipped, saying why, without either. On fakeredis, which runs no

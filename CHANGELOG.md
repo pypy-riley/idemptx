@@ -9,6 +9,45 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Fixed
+
+- On a Redis server without Lua scripting, where the lock falls back to `WATCH`/`MULTI`/`EXEC` transactions, a
+  transaction could run without its `WATCH` when the connection that the `WATCH` was sent on was dropped before the
+  transaction was sent: by the application calling `disconnect()` on the client's connection pool while a request was
+  releasing, refreshing or storing under its lock, for example. redis-py connects again at the next command without
+  raising, and a `WATCH` holds on the connection it was sent on only. If another request also changed the lock or the
+  stored response in between (it took the key over once this request's lock had expired, or stored its own response),
+  releasing the lock could delete the other request's lock, refreshing it could extend that lock, and storing the
+  response could overwrite a newer one or delete the other request's lock; a retry could then run the endpoint while
+  the other request was still running it. The Lua scripts that a server with scripting runs, and taking a lock that
+  nobody holds, were not affected.
+  - From the `WATCH` until the transaction is over, idemptx now refuses to let its connection connect again, so that
+    nothing it refused is sent on a new connection, and starts the operation over from the `WATCH`, as it does when
+    the connection fails during the transaction (a connection error or a timeout). idemptx counts these connection
+    problems itself, together: three restarts at most, after which the operation raises `redis.ConnectionError` (a
+    storage failure). A watched key that changed, or a `WatchError` that a response callback of the application
+    raises, does not count, and starts the operation over as often as it happens, as before. A connection that failed
+    during every transaction used to make the operation start over without end, with the client's default retry
+    policy too. The `redis.ConnectionError` does not mean that nothing was written: each `MULTI` ... `EXEC` sent
+    before may have run, under its own `WATCH`, with only its reply lost.
+  - For the time of the transaction, the client's retry policy takes no part in it: from redis-py 5.0.2 on, a client
+    that retries on `WatchError`, or on any exception, sent `MULTI` ... `EXEC` again without the `WATCH` once `EXEC`
+    found a watched key changed. This also changes which errors redis-py turns into a `WatchError` during the
+    transaction, and so count as connection problems: a connection error or a timeout while watching, whatever errors
+    the client's policy lists. How other errors come out is up to redis-py.
+  - idemptx does both by setting `connect`, `connect_check_health` and `retry` on that connection object until the
+    pipeline resets, then putting back each that still has the value it set, so that the reset, whoever uses the
+    connection next, the application's connect callbacks and the client's retry policy outside the transaction are
+    left to redis-py. A `connection_class` of your own must connect through `connect` and `connect_check_health` only
+    and let these and `retry` be set on its objects (an operation raises `TypeError` if they cannot be set).
+  - Changing the client's retry policy during a transaction is not supported: call `set_retry()` when no lock
+    operation is in progress. One called during a transaction applies to the rest of it and stays. Each refusal still
+    counts, and as the new policy may run into several refusals before it gives control back, each of which counts,
+    the operation may give up after fewer restarts; but a connection that fails during the transaction in which the
+    policy changed may not count, so that the operation may start over more than three times: the limit holds only
+    while the client's settings stay as they are. A policy that retries every exception without end may keep the
+    operation in the client's own retries.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added

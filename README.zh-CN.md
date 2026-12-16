@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:88d76a5b0521a775d7375ff5e494345c96ae08c3ebaeefc2a62be3837fed600d -->
+<!-- source: README.md sha256:5465f5690550df8d84a6c557c3691a1e6659c1ebbb741ebf20f1da2fb8f16d2b -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -526,6 +526,12 @@ idemptx 会原样使用你传入的客户端：绝不会修改它的协议、重
 
 - **为什么是 4.5.5**：idemptx 在正常运行中就会取消进行中的 Redis 命令，例如请求结束时仍在等待回复的锁续期。在更早的 redis-py 版本中，取消异步命令可能导致同一连接上后续的命令读到它的回复，使某个请求拿到另一个请求的缓存响应（4.2.0 到 4.4.3 以及 4.5.0 到 4.5.3，[CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) 和 [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)），或者导致连接无法再使用（4.4.4 和 4.5.4，出现在下文所述、锁的 `WATCH`/`MULTI` 回退方案中）。
 - **Lua 脚本**：锁操作以 Lua 脚本执行（`EVALSHA`，以及在服务器返回 `NOSCRIPT` 时使用 `SCRIPT LOAD`，例如在 `SCRIPT FLUSH` 或重启之后）。只有完全不认识这些命令的服务器才会使用回退方案，并且只限于锁：记录一次警告，并改为执行等效的 `WATCH`/`MULTI`/`EXEC` 事务。拒绝这些命令的 ACL（`NOPERM`）不会被绕过：该操作会抛出异常。下文的“ACL 权限”列出了 Redis 用户需要的权限。`@coalesce` 没有回退方案：请参阅下文它的条目。
+
+  回退方案会在发送某个事务的 `WATCH` 的那个连接上发送该事务的读取和命令，否则就完全不发送。如果那个连接在此期间必须重新连接（例如应用对客户端的连接池调用了 `disconnect()`），idemptx 会拒绝，因此它拒绝的任何内容都不会在新连接上发送，并从 `WATCH` 开始重新执行该操作。如果连接在事务期间失败（连接错误或超时，redis-py 在监视期间会为此抛出 `WatchError`），idemptx 也会重新开始。这些连接问题合并计算，最多重新开始三次：第四次会让该操作抛出 `redis.ConnectionError`，这属于存储失败（参见“存储失败”）。被监视的键发生了变化，或应用的响应回调（response callback）抛出的 `WatchError`，都不计入：它们会让操作重新开始，发生多少次就重来多少次，和以前一样。这个 `redis.ConnectionError` 并不表示没有写入任何内容：之前发送的每一个 `MULTI` ... `EXEC`，都可能已经在它自己的 `WATCH` 之下、在那个 `WATCH` 的连接上执行，只是回复丢失了（每次回复都丢失时最多四个，每个 `WATCH` 一个），因此结果是未知的。
+
+  在事务进行期间，idemptx 会在其连接对象上设置 `connect`、`connect_check_health` 和 `retry`：连接会拒绝重新连接，客户端的重试策略也不参与，因此 redis-py 不会自行再次发送事务的任何命令（从 redis-py 5.0.2 起，对 `WatchError` 或任何异常进行重试的客户端，会在 `EXEC` 发现被监视的键已变化之后，在没有 `WATCH` 的情况下再次发送 `MULTI` ... `EXEC`）。这也会改变事务期间 redis-py 把哪些错误转换成 `WatchError`：监视期间的连接错误或超时都会被转换，无论客户端的策略列出了哪些错误，因此例如即使客户端只对 `TimeoutError` 重试，此时丢失回复也算一次连接问题，会让操作重新开始。其他错误如何传出取决于 redis-py：在 `MULTI` ... `EXEC` 执行之后，应用的响应回调抛出的 `ValueError` 只会传出一次，而事务也只生效一次。其余部分交由 redis-py 处理：设置新连接的命令、应用的连接回调（connect callback）发送的命令、结束事务的 `UNWATCH`，以及连接回到连接池之后客户端的重试策略。你自己的 `connection_class` 必须像 redis-py 的连接一样，只通过 `connect` 和 `connect_check_health` 连接，并允许在其对象上设置这些方法和 `retry`。如果无法设置，该操作会在发送事务的任何内容之前抛出 `TypeError`；此时请求可能已经持有它的锁（通过不需要事务的 `SET NX` 获取），并在确认或释放锁时失败，这时锁会一直保留到其 `lock_ttl` 到期，和任何存储失败一样。
+
+  不支持在事务进行期间更改客户端的重试策略：请在没有锁操作进行时，才对客户端调用 `set_retry()`。`set_retry()` 也会把策略设置到正在使用的连接上，因此在事务期间调用时，新策略会应用到事务剩下的步骤，并在事务结束后保留下来。每一次拒绝仍然会被计入，即使新策略把它转换成 `WatchError` 也一样，而这时被监视的键发生变化也可能被计入：新策略在把控制权交回之前，可能已经遇到好几次拒绝，每一次都会计入，因此操作可能更早放弃。不过，在策略变更的那个事务中，连接失败（连接错误或超时）可能不会被计入，因此操作可能重新开始超过三次：“最多重新开始三次”的上限，只在客户端设置保持不变期间成立。对任何异常都无限重试的新策略，可能让操作卡在客户端自己的重试中，idemptx 无法介入，这个设置对任何命令都是如此。
 - **ACL 权限**：idemptx 只使用以其 `prefix`（默认为 `idempotency:`）开头的键。它会执行 `GET`、`SET`、`DEL`、`PEXPIRE` 和 `EXISTS`，其中一部分在它的 Lua 脚本内执行（Redis 也会按用户的权限检查脚本所执行的命令），并通过 `EVALSHA` 和 `SCRIPT LOAD` 执行这些脚本。供 idemptx 使用的 Redis 用户需要以下权限，不需要其他权限（请换成你自己的密码，并在键模式中使用你的 `prefix`）：
 
   ```text

@@ -13,7 +13,12 @@
       the race with events or hooks rather than `sleep`. A change to how a request handles a cancellation is tested
       with the server's `Task.cancel()` and with an anyio cancel scope. The storage keys pinned in
       `tests/test_storage_keys.py`, and the storage keys and signatures pinned in `tests/test_request_headers.py`, pass
-      unchanged. A change to `@coalesce` keeps its invariants (AGENTS.md, "Coalescing"): no response for a request with
+      unchanged. The `WATCH`/`MULTI` fallback of the lock sends no read or command of a transaction on a connection
+      that had to connect again after its `WATCH`, gives up after a few connection problems (refusals, and
+      connections that failed during the transaction) whatever error comes out of them, but never for a watched key
+      that changed, lets the client's retry policy send none of them again, and gives the connection back as
+      redis-py has it, with a retry policy set during the transaction kept. A change to
+      `@coalesce` keeps its invariants (AGENTS.md, "Coalescing"): no response for a request with
       another key or that arrived once it was handed out, no shared exception or `Set-Cookie`, no coalescing of a
       request with an `Idempotency-Key`, one deadline per request; with Redis, no response across namespaces,
       prefixes, routes or Redis servers, and no request that fails because Redis does; and it is tested with
