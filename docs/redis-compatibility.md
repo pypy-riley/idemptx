@@ -189,13 +189,13 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
 
   Retries also matter when Redis restarts or fails over: the connections in the client's pool are closed then, and
   without retries the first command on each of them can fail with `ConnectionError`. For idemptx that is a storage
-  failure (see [*Storage failures*](advanced-usage.md#storage-failures)): a request whose endpoint has not started gets
-  a `500` and does not run it, so every process may answer a few requests with `500` until its connections are replaced.
-  One whose endpoint is already running may fail to store its response, and a retry may then run the endpoint again. In
-  a test, the `500`s happened with the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3 only when created with
-  `Redis(...)`) and with `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client reconnected by itself.
-  Retrying on `ConnectionError` and `TimeoutError` avoided them with every redis-py version tested, e.g. twice, 20 to
-  100 ms apart:
+  failure (see [*Storage failures*](advanced-usage.md#storage-failures)): with `@idempotent`, a request gets a `500` on
+  a cache read, lock acquisition or confirmation failure, so every process may answer a few requests with `500` until
+  its connections are replaced. One whose endpoint is already running may fail to store its response, and a retry may
+  then run the endpoint again. In a test, the `500`s happened with the async client of redis-py 4.5.5, 4.6 and 5.3 (5.3
+  only when created with `Redis(...)`) and with `redis.asyncio.Redis.from_url(...)` of redis-py 8.1; the sync client
+  reconnected by itself. Retrying on `ConnectionError` and `TimeoutError` avoided them with every redis-py version
+  tested, e.g. twice, 20 to 100 ms apart:
 
   ```python
   import redis

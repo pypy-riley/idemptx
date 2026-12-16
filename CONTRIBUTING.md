@@ -150,11 +150,11 @@ does not), which is why a cancellation test can pass with one and fail with the 
 ### The payments example
 
 `examples/payments/` is a payment API that runs with Redis in Docker Compose, with a demo client, `client.py`, that
-needs only Python's standard library. Its README describes every response of the demo, and `client.py --check` exits
-with status 1 when a status code, an `X-Idempotency-Status` or `Retry-After` header, the body of a replayed response or
-the number of charges differs from that; it does not check the rest. Its image installs idemptx from this checkout (the
-build context is the root of the repository; `examples/payments/Dockerfile.dockerignore` keeps the rest of it out), so
-the example always runs the idemptx it is next to. Neither the wheel nor the sdist includes `examples/`.
+needs only Python's standard library. Its README describes every response of the demo, and `client.py --check` checks
+the payment status codes, selected headers, replayed bodies and charge counts after the first replay and at the end, and
+exits with status 1 when one differs from that. Its image installs idemptx from this checkout (the build context is the
+root of the repository; `examples/payments/Dockerfile.dockerignore` keeps the rest of it out), so the example always
+runs the idemptx it is next to. Neither the wheel nor the sdist includes `examples/`.
 
 `make example` starts the app with `docker compose up --wait`, runs `client.py --check`, prints the app's logs if
 that fails, and removes the containers, network and volumes in any case. It needs Docker with Compose v2 and Python

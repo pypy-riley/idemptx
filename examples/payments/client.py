@@ -3,9 +3,9 @@ Walks through what idemptx does for the payments API in app.py, printing each re
 the provider charged the customer.
 
 Start the app first (`docker compose up --build`), then run `python3 client.py`. It needs only Python's standard
-library. With --check, it exits with status 1 if a status code, an X-Idempotency-Status or Retry-After header, the body
-of a replayed response or the number of charges is not what README.md describes, which is how `make example` and CI test
-the example.
+library. With --check, it checks the payment status codes, selected headers, replayed bodies and charge counts after
+the first replay and at the end, and exits with status 1 if one is not what README.md describes, which is how
+`make example` and CI test the example.
 """
 
 import argparse

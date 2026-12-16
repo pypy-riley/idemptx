@@ -1,12 +1,11 @@
 """
-A payment API that replays the response of a payment when the client retries it, instead of charging again.
+A payment API that replays the stored response of a payment to the client's retries.
 
-`POST /payments` charges the customer through a payment provider. `@idempotent` stores its response in Redis under the
-`Idempotency-Key` and replays it for retries with the same key, so that a retry of a payment that succeeded does not
-charge the customer a second time. That does not cover a charge whose outcome is unknown or a lost lock: see "What this
-example does not show" in README.md for what to add. The provider here is a fake that keeps its charges in memory and
-takes 2 seconds for each, so that a retry can arrive while the first request is still running; `GET /ledger` lists the
-charges it made.
+`POST /payments` charges the customer through a payment provider. While Redis still holds the payment's response (the
+TTL is 24 hours), an identical retry with the same `Idempotency-Key` replays it without another charge. To charge only
+once whatever happens, the payment provider or your database has to deduplicate the charges as well: see "What this
+example does not show" in README.md. The provider here is a fake that keeps its charges in memory and takes 2 seconds
+for each, so that a retry can arrive while the first request is still running; `GET /ledger` lists the charges it made.
 
 Run it with `docker compose up --build` and try it with `python3 client.py`: see README.md.
 """
@@ -42,8 +41,9 @@ redis_client = aioredis.Redis.from_url(
     socket_connect_timeout=1,
     # Wait at most 1 s for each reply from Redis, instead of forever (redis-py < 8) or 5 s (redis-py 8).
     socket_timeout=1,
-    # Retry twice, 20 to 100 ms apart: after a Redis restart or failover, the first command on each pooled connection
-    # fails, and without retries that request gets a 500. Each retry reconnects, which adds to the time a command takes.
+    # Retry twice, 20 to 100 ms apart: the first command on a pooled connection can fail after a Redis restart or
+    # failover. A failed cache read, lock acquisition or confirmation gives a 500. Each retry reconnects, which adds to
+    # the time a command takes.
     retry=Retry(ExponentialBackoff(cap=0.1, base=0.02), 2),
     # The errors to retry on; with redis-py 4.x, `retry` alone did not prevent those 500s.
     retry_on_error=[redis.ConnectionError, redis.TimeoutError],

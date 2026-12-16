@@ -63,11 +63,11 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
 - `src/idemptx/exceptions.py`: the exception hierarchy, each with its HTTP status code, and
   `install_exception_handlers`.
 - `examples/payments/`: a payment API that runs with Redis in Docker Compose, and a demo client (`client.py`) whose
-  `--check` fails when a status code, a header it checks, the body of a replayed response or the number of charges
-  differs from what the example's README describes. Its image installs idemptx from the checkout, so `make example`,
-  which CI runs, tests the two together: a change to behavior, defaults, headers or the public API may need the
-  example, its README and the expectations in `client.py` updated as well. Neither the wheel nor the sdist includes
-  `examples/`.
+  `--check` checks the payment status codes, selected headers, replayed bodies and charge counts after the first replay
+  and at the end, and fails when one differs from what the example's README describes. Its image installs idemptx from
+  the checkout, so `make example`, which CI runs, tests the two together: a change to behavior, defaults, headers or the
+  public API may need the example, its README and the expectations in `client.py` updated as well. Neither the wheel nor
+  the sdist includes `examples/`.
 - `docs/`: the documentation that `README.md` links to, in English only: `advanced-usage.md` (every option of
   `@idempotent`, `key_ttl`, the lock, storage failures, logging), `key-scope.md`, `coalescing.md`,
   `redis-compatibility.md` and `limitations.md`, with `README.md` as their index; see [Documentation](#documentation).
@@ -251,8 +251,8 @@ that prove them under concurrency:
   when it leaves the registry (`_Registry.seal`, `_retire`), and a request that arrives from then on starts another
   run. Only the request that drives a run closes it, once (`_retire`), and hands its role on (`_pass_drive`).
 - An exception is never shared, nor a response with `Set-Cookie`: each request that waited in the event loop runs the
-  endpoint itself, and so do those of another process once it polled the mark that says so; without it, they claim
-  again.
+  endpoint itself, and so do those of another process once it polled the mark that says so. Without that mark, they may
+  share another run, locally or across processes.
 - A request with an `Idempotency-Key` header, even an empty one, never goes through coalescing, whatever the case of
   the header's name: `@coalesce` reads the header lines of the ASGI scope without regard to case (`_header_lines`),
   not `request.headers`, which finds lowercase names only. With `@idempotent` above `@coalesce`, `@idempotent`, which

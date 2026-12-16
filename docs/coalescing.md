@@ -332,13 +332,13 @@ part in a run, from its claim to the last response handed out, must hold the sam
 class behind a name while other processes still run the old one, as in a rolling deploy, change `namespace` with it (see
 above).
 
-|               | `@idempotent`                                       | `@coalesce` with Redis                                |
-|---------------|-----------------------------------------------------|-------------------------------------------------------|
-| Purpose       | One run per key, replayed to its retries            | One run shared by concurrent identical requests       |
-| Redis fails   | A `500` if the endpoint has not started             | Coalesced within each worker, no error                |
-| Redis is slow | The request waits for it                            | Up to 100 ms an operation, then as a failure          |
-| Redis holds   | The response (`key_ttl`) and a lock                 | A claim (3 s, renewed), a counter, the response (2 s) |
-| Promise       | No second run while Redis has the lock or response  | Best effort (see *Freshness and scope*)               |
+|               | `@idempotent`                                                 | `@coalesce` with Redis                                |
+|---------------|---------------------------------------------------------------|-------------------------------------------------------|
+| Purpose       | One run per key, replayed to its retries                      | One run shared by concurrent identical requests       |
+| Redis fails   | `500` on cache read, lock acquisition or confirmation failure | Coalesced within each worker, no error                |
+| Redis is slow | The request waits for it                                      | Up to 100 ms an operation, then as a failure          |
+| Redis holds   | The response (`key_ttl`) and a lock                           | A claim (3 s, renewed), a counter, the response (2 s) |
+| Promise       | No second run while Redis has the lock or response            | Best effort (see *Freshness and scope*)               |
 
 **When Redis fails or is slow.** Coalescing fails open: a Redis error, or an operation that takes longer than 100 ms,
 never makes a request fail, and the request is coalesced within its worker instead. Each operation has its own 100 ms,
@@ -389,11 +389,12 @@ own.
 **When it pays off.** A request that nobody else joins costs two Redis round trips (a claim, and the step that closes
 the run, which it waits for before it gets its response), and one more each second while its endpoint runs; a run that
 other processes joined costs one more, the publish of its response, which the requests of its own process do not wait
-for, but those of the other processes that joined it do: they get it at their first poll after it; two more for each
-script that Redis has to load again, after a restart or a `SCRIPT FLUSH`. A group of requests that waits for a run in
-another process polls about every 10 ms for half a second, then about every 50 ms up to 5 seconds, then about every 100
-ms. An endpoint that takes 50 to 100 ms or more is where to start measuring, not a threshold: compare the latency with
-and without, and the share of requests that got the shared response in the `DEBUG` log.
+for; two more for each script that Redis has to load again, after a restart or a `SCRIPT FLUSH`. Other processes poll
+for the published result and can pass it to eligible requests on the first poll after publication. A group of requests
+that waits for a run in another process polls about every 10 ms for half a second, then about every 50 ms up to 5
+seconds, then about every 100 ms. An endpoint that takes 50 to 100 ms or more is where to start measuring, not a
+threshold: compare the latency with and without, and the share of requests that got the shared response in the `DEBUG`
+log.
 
 **One slow pod slows down the others.** Requests that join a run in another pod wait for that pod. Give the endpoint
 deadlines of its own for what it calls, since one that never returns keeps its claim alive and the other processes

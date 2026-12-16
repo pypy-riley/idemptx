@@ -1,8 +1,8 @@
 # Payments example
 
-A payment API built with FastAPI and idemptx: once `POST /payments` has stored the response of a payment under its
-`Idempotency-Key`, it replays that response to the client's retries for 24 hours, instead of charging the customer
-again. It runs with Redis in Docker, and a demo client shows what happens when a client retries a payment, reuses its
+A payment API built with FastAPI and idemptx: `POST /payments` charges the customer. While Redis still holds the
+payment's response (the TTL is 24 hours), an identical retry with the same `Idempotency-Key` replays it without another
+charge. It runs with Redis in Docker, and a demo client shows what happens when a client retries a payment, reuses its
 key for a different payment, retries while the payment is still in progress, or sends no key at all. To charge only once
 whatever happens, the payment provider or your database has to deduplicate the charges as well: see
 [What this example does not show](#what-this-example-does-not-show).
@@ -31,9 +31,10 @@ If port 8000 is taken on your machine, choose another one for both: `APP_PORT=80
 `APP_PORT=8001 python3 client.py`.
 
 From the root of the repository, `make example` does all of this in one command: it starts the app, runs the demo
-with `--check`, and removes the containers again. With `--check`, the demo exits with status 1 if a status code, an
-`X-Idempotency-Status` or `Retry-After` header, the body of a replayed response or the number of charges is not as
-described below. CI runs it for every pull request and release, so that these stay true to what idemptx does.
+with `--check`, and removes the containers again. With `--check`, the demo checks the payment status codes, the
+`X-Idempotency-Status` header (`new` or `hit`) on `201` and `Retry-After` on `409`, the replayed bodies, and the charge
+counts after the first replay and at the end, and exits with status 1 if one is not as described below. CI runs it for
+every pull request and release, so that these stay true to what idemptx does.
 
 You can also send requests yourself:
 

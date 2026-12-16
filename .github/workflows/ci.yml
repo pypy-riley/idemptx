@@ -95,8 +95,8 @@ jobs:
         with:
           python-version: '3.10'
       # Builds the app's image with the idemptx of this checkout, starts it with Redis, runs client.py --check, which
-      # fails if a status code, a header it checks, a replayed body or the number of charges is not what
-      # examples/payments/README.md describes, and removes the containers.
+      # checks the payment status codes, selected headers, replayed bodies and charge counts after the first replay and
+      # at the end (it fails if one is not what examples/payments/README.md describes), and removes the containers.
       - name: Run the example and check its demo
         run: make example
 

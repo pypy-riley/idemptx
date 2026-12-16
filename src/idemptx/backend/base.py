@@ -17,7 +17,7 @@ class StorageBackend(ABC):
     so a request whose lock expired can never release or extend a lock that
     another request acquired afterwards. ``commit_result`` acts then too, and also
     when nobody holds the lock and no response is stored, checked in one atomic
-    step, so it never overwrites the response that another request stored.
+    step.
 
     Report success only once the storage confirmed it: idemptx runs the endpoint, and
     ends the request, on what these methods return. ``True`` means that the storage said
