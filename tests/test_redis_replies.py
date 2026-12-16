@@ -290,7 +290,10 @@ async def test_reply_that_redis_cannot_have_given_raises(request, kind, name, re
         lock_not_deleted = name == 'commit-del' and reply == 0 and not isinstance(reply, bool | TrueInt)
         assert raised.value.args == (message_of(named, '1' if lock_not_deleted else EXPECTED[named]),)
         assert raised.value.__cause__ is None
-        assert raised.value.__context__ is None
+        # A CancelledError can be there when the task of the test still handles a read that was cancelled: redis-py 4.5.5
+        # cancels one before it sends a command, and on Python 3.10 the tasks of pytest-asyncio then go on inside the
+        # `except` that caught it, until they wait again. It holds nothing of the reply, nor a key or a token.
+        assert type(raised.value.__context__) in (type(None), asyncio.CancelledError)
         assert len(replaced) == 1
         in_transaction = operation in (release, refresh, commit) and not on_scripts
         assert watches == (['watch'] if in_transaction else [])
@@ -446,7 +449,8 @@ async def test_exec_reply_of_another_shape_raises(request, kind, operation, repl
         # The two of a commit that releases the lock: SET and DEL.
         assert raised.value.args == (message_of('EXEC', 'a list of 2' if operation is commit else 'a list of 1'),)
         assert raised.value.__cause__ is None
-        assert raised.value.__context__ is None
+        # A CancelledError as in test_reply_that_redis_cannot_have_given_raises: it holds nothing of the reply.
+        assert type(raised.value.__context__) in (type(None), asyncio.CancelledError)
 
         assert_connections_were_given_back(storage)
 
