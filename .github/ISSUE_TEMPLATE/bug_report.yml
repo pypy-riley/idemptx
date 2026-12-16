@@ -49,7 +49,7 @@ body:
       label: Redis server version and deployment
       description: >-
         The server version (`redis-cli INFO server` shows it as `redis_version`) and how it runs: a single server, with
-        replicas, behind Sentinel, a managed service (which one), ... Write "none" if you use `InMemoryBackend` only.
+        replicas, behind Sentinel, a managed service (which one), ... Write "none" if you do not use Redis.
       placeholder: Redis 7.4.1, a single server in Docker
     validations:
       required: true
@@ -62,6 +62,7 @@ body:
         - AsyncRedisBackend
         - InMemoryBackend
         - My own backend (a subclass of StorageBackend or AsyncStorageBackend)
+        - No backend (@coalesce without storage_backend)
     validations:
       required: true
   - type: textarea
@@ -69,8 +70,9 @@ body:
     attributes:
       label: Minimal reproduction
       description: >-
-        The smallest application that shows the bug, with the options passed to `@idempotent`, and the requests to send
-        to it (e.g. as `curl` commands or a test with `TestClient`).
+        The smallest application that shows the bug, with the options passed to `@idempotent` or `@coalesce` (and their
+        order, if the endpoint has both), and the requests to send to it (e.g. as `curl` commands or a test with
+        `TestClient`).
       render: python
     validations:
       required: true

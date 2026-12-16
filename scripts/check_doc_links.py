@@ -61,7 +61,7 @@ Known limits:
 - Only Markdown is read: no comments in the code, YAML or pyproject.toml. What the text of a link says is not.
 
 A problem is reported with the line where its paragraph, heading, list item or table cell starts, or that of the raw
-HTML. Usage, from any directory (needs cmarkgfm: `poetry install --with doc-links`):
+HTML. Usage, from the root of the repository (needs cmarkgfm: `poetry install --with doc-links`):
 
     make check-links
     poetry run python scripts/check_doc_links.py --root <another checkout>

@@ -32,9 +32,11 @@ Please include:
   python -c "import sys, importlib.metadata as md; print('Python', sys.version.split()[0]); [print(name, md.version(name)) for name in ('idemptx', 'fastapi', 'redis')]"
   ```
 
-- **Backend**: `RedisBackend`, `AsyncRedisBackend`, `InMemoryBackend` or your own, and with Redis, the server version
-  and how it runs (a single server, Sentinel, a managed service, ...).
-- **Configuration**: the options passed to `@idempotent`, `signature_headers` and `validate_signature` in particular.
+- **Backend**: `RedisBackend`, `AsyncRedisBackend`, `InMemoryBackend`, your own or none (`@coalesce` without
+  `storage_backend`), and with Redis, the server version and how it runs (a single server, Sentinel, a managed
+  service, ...).
+- **Configuration**: the options passed to `@idempotent` and to `@coalesce`, in particular those that say which requests
+  are the same: `key_scope`, `signature_headers`, `validate_signature`, `ignore_headers`, `key_func` and `public`.
 - **Steps to reproduce**: ideally a minimal application and the requests that show the problem.
 - **Impact**: what an attacker or another client can do, and under which conditions.
 

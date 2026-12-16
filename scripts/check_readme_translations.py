@@ -13,7 +13,7 @@ The check fails when a translation does not start with that line, or names a has
 It never changes a file: once a translation covers the changes made to README.md, update the hash in its first line
 by hand (see "README translations" in CONTRIBUTING.md).
 
-Usage, from any directory (only the standard library is needed):
+Usage, from the root of the repository (only the standard library is needed):
 
     python3 scripts/check_readme_translations.py               # check every README.*.md
     python3 scripts/check_readme_translations.py --print-hash  # print the hash of the current README.md
