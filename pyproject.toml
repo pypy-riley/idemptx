@@ -58,6 +58,15 @@ mypy = "~2.4"
 # assert_type in tests/typing: typing.assert_type needs Python 3.11.
 typing-extensions = ">=4.2"
 
+# `make check-links`: the parser of GitHub Flavored Markdown that GitHub and PyPI render a README with. Its wheels hold
+# compiled code, and it has none for the newest Python yet, so that `make install` leaves this group out: the Lint job
+# of CI installs it, with `poetry install --with doc-links`. No caret: its version is the date of the release.
+[tool.poetry.group.doc-links]
+optional = true
+
+[tool.poetry.group.doc-links.dependencies]
+cmarkgfm = ">=2025.10.22"
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"

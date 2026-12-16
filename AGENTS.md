@@ -87,8 +87,8 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
 
 ## Commands
 
-Requires Poetry. Use the `Makefile` targets; `test`, `test-cov`, `lint`, `typecheck` and `format` stop with "dev
-dependencies are not installed" until `make install` has run.
+Requires Poetry. Use the `Makefile` targets; `test`, `test-cov`, `lint`, `typecheck`, `format` and `check-links` stop
+with "dev dependencies are not installed" until `make install` has run.
 
 ```bash
 make install    # poetry install (runtime + dev dependencies)
@@ -98,6 +98,7 @@ make lint       # ruff check src tests scripts examples
 make typecheck  # mypy --strict on the type checking cases in tests/typing and on examples/
 make format     # ruff format src tests scripts examples
 make check-translations  # every README.<language>.md matches README.md (standard library only, no install needed)
+make check-links  # the links and anchors of every tracked *.md (needs cmarkgfm: poetry install --with doc-links)
 make example    # run examples/payments in Docker Compose and check its demo (needs Docker, no install needed)
 make build      # poetry build
 ```
@@ -339,7 +340,7 @@ CONTRIBUTING.md has the rules.
 - Don't rename a page of `docs/` or a heading in it, and don't remove an anchor that a README had: other sites link
   to them. A section that moved to `docs/` keeps its anchor in each README: its heading stays, with a link to the page
   under it, or a list item `- <a name="<anchor>"></a>[<title>](<link to the section in docs/>)` takes its place. A
-  link of `README.md` to one of its own sections names a heading, never such an `<a name>`: PyPI removes the `name`.
+  link of `README.md` that is only a `#fragment` names a heading, never such an `<a name>`: PyPI removes the `name`.
 - `tests/test_locking.py` and `tests/test_coalescing_redis.py` read the ACL permissions from
   `docs/redis-compatibility.md` and compare them with the ones they test: change the two together.
 - `README.md` summarizes: it makes no guarantee that holds only under conditions, and it keeps the warnings that
@@ -347,6 +348,31 @@ CONTRIBUTING.md has the rules.
   every translation too. Its option table has the defaults of `idempotent()`'s signature, which
   `tests/test_readme_options.py` compares, in `README.md` and in each translation: a change to a default changes the
   tables in the same pull request.
+- `make check-links`, which the Lint job of CI runs, checks every `*.md` file that git tracks
+  (`scripts/check_doc_links.py`; "Documentation" in CONTRIBUTING.md has its rules and its known limits). Write Markdown
+  only: no raw HTML but `<a name="..."></a>` and comments. Link to this repository with a relative path, or with
+  `https://github.com/pypy-riley/idemptx/blob/main/<file>` or `.../tree/main/<directory>`, without a `?` or a `/` at
+  the end, and to what exists; in `README.md` and under `.github/`, never with a relative path. Leave no `http://`,
+  `https://`, `ftp://` or `www.` in the text outside links and code. A link of `README.md` that is only a `#fragment`
+  names a heading (a whole address of `README.md` on GitHub may name an `<a name>`, which GitHub keeps). Every
+  translation has the links to `docs/` of `README.md`, in the same order.
+- `scripts/published_anchors.json` has the anchors of `README.md`, of every `README.<language>.md` and of every page of
+  `docs/` but `readme-translations.md`, and only grows: add the anchor of a heading that you add to one of them
+  (`scripts/check_doc_links.py --anchors <file>` prints them), and the anchors of a new file; never remove one, which
+  the script cannot notice.
+- The script takes a few ways to write a link or an anchor, and refuses anything else, also what GitHub would make sense
+  of. When GitHub and the script disagree on a way to write something, make the script refuse it: don't add code that
+  imitates GitHub. A form of address that it does not know goes into `ELSEWHERE` and CONTRIBUTING.md. Keep the order of
+  `target`: it cuts an address at its first `#` and then its first `?`, recognizes this repository on any host of GitHub
+  and whatever the scheme, and only then takes another address; a pattern matches the whole of what is before the `?`.
+- The script reads the HTML that cmarkgfm renders each file to, never Markdown, and never HTML that somebody wrote: it
+  renders each file with and without its raw HTML, and what differs must be one of the two forms above. Don't add code
+  to it that matches Markdown syntax or that reads other raw HTML. Only the anchor that GitHub makes from the text of a
+  heading is its own (`slug`), worked out with the Unicode data of the Python that runs it: check a change to it against
+  GitHub's rendering. cmarkgfm is in the optional Poetry group `doc-links`, which `make install` leaves out, since it
+  has no wheel for the newest Python of the test jobs: don't move it to the dev dependencies. Without it,
+  `tests/test_check_doc_links.py` is skipped, unless `IDEMPTX_REQUIRE_CMARKGFM=1`, which the Lint job sets, makes that
+  an error: keep the Lint job installing the group and running those tests.
 
 ## README translations
 
@@ -389,4 +415,6 @@ Details are in [CONTRIBUTING.md](CONTRIBUTING.md#branches-commits-and-pull-reque
   `.github/workflows/release.yml`, which publishes to PyPI; see "Releasing" in CONTRIBUTING.md.
 - Don't change the PyPI Trusted Publisher, the GitHub `pypi` environment settings or the repository's rulesets.
 - Don't import a new third-party package without declaring it in `pyproject.toml`: packages used in `src/` go in
-  `[tool.poetry.dependencies]`, test and tooling packages in `[tool.poetry.group.dev.dependencies]`.
+  `[tool.poetry.dependencies]`, test and tooling packages in `[tool.poetry.group.dev.dependencies]`. One that only a
+  check of its own needs and that not every Python of the test jobs can install, as cmarkgfm for `make check-links`,
+  goes in an optional group, which the job that runs that check installs.
