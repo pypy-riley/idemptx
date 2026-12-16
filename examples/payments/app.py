@@ -1,10 +1,12 @@
 """
-A payment API that charges a customer once per payment, however often the client retries.
+A payment API that replays the response of a payment when the client retries it, instead of charging again.
 
-`POST /payments` charges the customer through a payment provider. `@idempotent` runs it once per `Idempotency-Key`,
-stores its response in Redis and replays that response for retries with the same key, so a retry never charges the
-customer a second time. The provider here is a fake that keeps its charges in memory and takes 2 seconds for each, so
-that a retry can arrive while the first request is still running; `GET /ledger` lists the charges it made.
+`POST /payments` charges the customer through a payment provider. `@idempotent` stores its response in Redis under the
+`Idempotency-Key` and replays it for retries with the same key, so that a retry of a payment that succeeded does not
+charge the customer a second time. That does not cover a charge whose outcome is unknown or a lost lock: see "What this
+example does not show" in README.md for what to add. The provider here is a fake that keeps its charges in memory and
+takes 2 seconds for each, so that a retry can arrive while the first request is still running; `GET /ledger` lists the
+charges it made.
 
 Run it with `docker compose up --build` and try it with `python3 client.py`: see README.md.
 """
