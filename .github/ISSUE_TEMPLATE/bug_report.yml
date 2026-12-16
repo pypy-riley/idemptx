@@ -18,7 +18,7 @@ body:
     id: idemptx-version
     attributes:
       label: idemptx version
-      placeholder: '0.5.0'
+      placeholder: '0.5.1'
     validations:
       required: true
   - type: input
