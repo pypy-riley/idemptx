@@ -777,7 +777,7 @@ def coalesce(
     hands the response out; then, in the background, if closing it succeeded within 100 ms and requests of other
     processes joined the run before it closed, it publishes the response there for 2 seconds, for those requests only. A
     request that arrives once the response was handed out never gets it, as long as the state of Redis does not go back
-    in time (see "Freshness and scope" in the README). ``namespace`` must tell apart what idemptx cannot see: the
+    in time (see "Freshness and scope", docs/coalescing.md). ``namespace`` must tell apart what idemptx cannot see: the
     logical app, its data source, the deployment and the version of its responses (two apps made by one factory, a
     region, staging and production), as the route alone does not; it goes into the Redis keys hashed, never as it is.
     idemptx adds the route's path as declared (its parameters' convertors included), the endpoint's module and qualified

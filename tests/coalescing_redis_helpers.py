@@ -37,7 +37,7 @@ from tests.test_locking import REAL_REDIS_PROTOCOLS, STEP_TIMEOUT, backend_of_ki
 # A payload limit larger than anything the tests write.
 LIMIT = 1 << 20
 
-# The commands that @coalesce runs, directly or in its scripts (see the README's Redis Compatibility).
+# The commands that @coalesce runs, directly or in its scripts (see docs/redis-compatibility.md).
 COALESCE_ACL_RULES = (
     '+evalsha',
     '+script|load',
@@ -54,7 +54,7 @@ COALESCE_ACL_RULES = (
 
 
 def with_select(url: str, rules: tuple[str, ...]) -> tuple[str, ...]:
-    # redis-py selects a database other than 0 when it connects, as the README says.
+    # redis-py selects a database other than 0 when it connects, as docs/redis-compatibility.md says.
     return (*rules, '+select') if urllib.parse.urlsplit(url).path.strip('/') not in ('', '0') else rules
 
 

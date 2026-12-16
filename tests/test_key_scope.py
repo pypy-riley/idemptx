@@ -772,7 +772,7 @@ async def test_scope_reads_the_identity_a_dependency_put_in_request_state(source
 
 @pytest.mark.asyncio
 async def test_adapter_dependency_shares_the_authenticated_user_with_the_scope():
-    """The README's pattern: a dependency that wraps an authentication dependency it cannot change."""
+    """The pattern of docs/key-scope.md: a dependency that wraps an authentication dependency it cannot change."""
 
     @dataclass(frozen=True)
     class Principal:

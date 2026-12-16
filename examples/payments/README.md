@@ -105,16 +105,16 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
 ## The code
 
 - [`app.py`](app.py), the app:
-  - The Redis client is created with the timeouts and retries shown in idemptx's README under
-    [Redis Compatibility](../../README.md#-redis-compatibility) (*Retries and timeouts*). Commands are retried twice
-    on connection errors and timeouts, so that the first command on each connection after Redis restarts does not
-    fail the request. The timeouts bound each connection attempt and each reply to 1 second, not a whole command:
-    each retry reconnects and sends setup commands such as `HELLO` first, each with its own timeout, so a command
-    that fails can take many times that. In the test described there, with these settings and a Redis that answered
-    each setup command after 0.9 seconds but never the command itself, a command failed after about 14 seconds with
-    redis-py 8.1 and 8.2 and `db=0`, as here (the image installs redis-py 8): longer than the 10 seconds between the
-    lock refreshes of a running request (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than it
-    has left to live expires, and a retry can then run the endpoint a second time. Measure how long a failing command
+  - The Redis client is created with the timeouts and retries shown in idemptx's documentation under [Redis
+    Compatibility](../../docs/redis-compatibility.md#-redis-compatibility) (*Retries and timeouts*). Commands are
+    retried twice on connection errors and timeouts, so that the first command on each connection after Redis restarts
+    does not fail the request. The timeouts bound each connection attempt and each reply to 1 second, not a whole
+    command: each retry reconnects and sends setup commands such as `HELLO` first, each with its own timeout, so a
+    command that fails can take many times that. In the test described there, with these settings and a Redis that
+    answered each setup command after 0.9 seconds but never the command itself, a command failed after about 14 seconds
+    with redis-py 8.1 and 8.2 and `db=0`, as here (the image installs redis-py 8): longer than the 10 seconds between
+    the lock refreshes of a running request (every `lock_ttl / 3`). A lock whose refreshes are held up for longer than
+    it has left to live expires, and a retry can then run the endpoint a second time. Measure how long a failing command
     takes with your client, network and Redis, and choose the timeouts, the retries and `lock_ttl` so that it ends well
     within `lock_ttl / 3`.
   - `AsyncRedisBackend` stores the responses and locks in that Redis. The app is async, so it uses the async client;
@@ -124,18 +124,19 @@ FastAPI, before idemptx runs, and with a list of validation errors as its `detai
     registers the decorated endpoint. The endpoint has a `request: Request` parameter, which idemptx needs to read
     the key and the body; it also takes the validated `PaymentRequest`.
   - Every option of `@idempotent` but `key_scope` is set, each with a comment saying why: `key_ttl` is 24 hours, as
-    the README recommends for payments in [Choosing `key_ttl`](../../README.md#choosing-key_ttl), and the others keep
-    their defaults, which suit payments. `key_scope` is left out because the API has no authentication, so there is no
-    user to scope keys to. idemptx renders the endpoint's `Payment` with the route's `status_code=201` the
-    way FastAPI does, and stores and replays exactly that response.
+    the documentation recommends for payments in
+    [Choosing `key_ttl`](../../docs/advanced-usage.md#choosing-key_ttl), and the others keep their defaults, which suit
+    payments. `key_scope` is left out because the API has no authentication, so there is no user to scope keys to.
+    idemptx renders the endpoint's `Payment` with the route's `status_code=201` the way FastAPI does, and stores and
+    replays exactly that response.
   - `logging.basicConfig` makes idemptx's warnings and errors show with their time, level and logger
-    ([Logging](../../README.md#logging)).
+    ([Logging](../../docs/advanced-usage.md#logging)).
   - `FakePaymentProvider` stands in for the card processor, and `GET /ledger` lists the charges it made and counts
     the ones it is making.
 - [`compose.yaml`](compose.yaml): Redis 8 with `maxmemory-policy noeviction` (see *Memory limit and eviction* under
-  [Redis Compatibility](../../README.md#-redis-compatibility)), and the app, which starts once Redis answers and is
-  reachable from this machine only. Both have health checks, so `docker compose up --wait` returns once the app
-  answers `GET /healthz`.
+  [Redis Compatibility](../../docs/redis-compatibility.md#-redis-compatibility)), and the app, which starts once Redis
+  answers and is reachable from this machine only. Both have health checks, so `docker compose up --wait` returns once
+  the app answers `GET /healthz`.
 - [`Dockerfile`](Dockerfile): installs idemptx from this checkout of the repository (the build context is its root),
   so that the example always runs the idemptx it is next to, and `make example` tests them together.
 - [`client.py`](client.py), the demo. It serializes each payment's body once and sends the same bytes with every
@@ -175,16 +176,16 @@ payment, send the same key and the same body with every retry of it, and retry a
 get `409`. Don't derive the key from something others can guess, such as the order ID. If another client used it
 first, the payment it was meant for would not run, and would get `409`, `422` or that client's response; if another
 client used it later with the same signature, it would get the payment's response (see *Isolation between users*
-under Limitations in [idemptx's README](../../README.md)).
+under Limitations in [idemptx's documentation](../../docs/limitations.md)).
 
 ## What this example does not show
 
-- **Real payments and authentication.** The provider is a fake that keeps its ledger in memory, and the API accepts
-  any request. If your clients authenticate with a header other than `Authorization` or a cookie, add it to
+- **Real payments and authentication.** The provider is a fake that keeps its ledger in memory, and the API accepts any
+  request. If your clients authenticate with a header other than `Authorization` or a cookie, add it to
   `signature_headers`, so that a client that reuses another client's key gets `422` instead of that client's response:
-  see *Isolation between users* under Limitations in [idemptx's README](../../README.md). Once your API authenticates
-  its users, `key_scope` can keep their keys apart entirely: see
-  [Isolating keys per user or tenant (`key_scope`)](../../README.md#isolating-keys-per-user-or-tenant-key_scope).
+  see *Isolation between users* under Limitations in [idemptx's documentation](../../docs/limitations.md). Once your API
+  authenticates its users, `key_scope` can keep their keys apart entirely: see [Isolating keys per user or tenant
+  (`key_scope`)](../../docs/key-scope.md#isolating-keys-per-user-or-tenant-key_scope).
 - **A charge whose outcome is unknown.** idemptx replays only responses it stored, and it stores neither a `5xx`
   response (see `cache_status_codes`) nor anything when the endpoint raises. Say the provider charges the card but its
   reply is lost, and `charge()` raises: the client gets a `500`, the lock is released as usual, and a retry with the
@@ -199,12 +200,12 @@ under Limitations in [idemptx's README](../../README.md)).
   stalls for longer than the lock has left to live), a retry can charge the customer a second time. The same
   safeguards as above prevent that: the provider's idempotency key, or a unique constraint on the key in the
   database transaction that records the charge. See
-  [Known limitations of the lock](../../README.md#known-limitations-of-the-lock).
+  [Known limitations of the lock](../../docs/limitations.md#known-limitations-of-the-lock).
 - **Several app instances.** idemptx keeps its locks and responses in Redis, so every process and machine that uses
   the same Redis shares them. The fake provider's ledger, though, lives in the app's memory, so the example runs a
   single process.
-- **Running Redis in production.** Redis here has no replica and keeps only its default snapshots on disk, so a
-  crash loses what was written since the last one, the locks of payments in progress included. In production, also
-  plan its memory for `key_ttl` (see [Choosing `key_ttl`](../../README.md#choosing-key_ttl)), give idemptx a Redis
+- **Running Redis in production.** Redis here has no replica and keeps only its default snapshots on disk, so a crash
+  loses what was written since the last one, the locks of payments in progress included. In production, also plan its
+  memory for `key_ttl` (see [Choosing `key_ttl`](../../docs/advanced-usage.md#choosing-key_ttl)), give idemptx a Redis
   user with only the permissions it needs, and check how many connections your client may open (*ACL permissions* and
-  *Connection limit of redis-py 8* under [Redis Compatibility](../../README.md#-redis-compatibility)).
+  *Connection limit of redis-py 8* under [Redis Compatibility](../../docs/redis-compatibility.md#-redis-compatibility)).

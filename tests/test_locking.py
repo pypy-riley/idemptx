@@ -2490,7 +2490,7 @@ async def test_timeout_error_rendering_the_response_after_a_cancellation_is_kept
     assert inner._locks == {}  # nothing to store: the lock is released
 
 
-# Codex review, item 5: the README says that only an endpoint that returns has its response stored.
+# docs/advanced-usage.md says that only an endpoint that returns has its response stored.
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', ANYIO_CANCEL_SOURCES)
 async def test_async_endpoint_awaiting_again_after_its_threadpool_work_is_interrupted_there(source):
@@ -3818,26 +3818,26 @@ async def test_lock_scripts_denied_by_acl_raise_instead_of_falling_back_to_watch
             assert await resolve(storage.get('k')) is None
 
 
-# The permissions the README lists under "ACL permissions", besides the key pattern: the commands the backends run,
-# directly or inside their Lua scripts (Redis checks those against the user's ACL too), on each path.
+# The permissions docs/redis-compatibility.md lists under "ACL permissions", besides the key pattern: the commands the
+# backends run, directly or inside their Lua scripts (Redis checks those against the user's ACL too), on each path.
 DOCUMENTED_ACL_RULES = {
     'lua': ('+get', '+set', '+del', '+pexpire', '+exists', '+evalsha', '+script|load'),
     'watch-fallback': ('+get', '+set', '+del', '+pexpire', '+exists', '+watch', '+multi', '+exec', '+unwatch'),
 }
 
 
-# Where the README lists them: the rules of its `ACL SETUSER` example, and the permissions the WATCH/MULTI fallback
-# needs "in place of" the scripting ones.
-README_ACL_SETUSER = re.compile(r'^ *ACL SETUSER \S+ (.*)$', re.MULTILINE)
-README_ACL_FALLBACK = re.compile(r'needs\s+`([^`]*)`\s+in\s+place\s+of\s+`([^`]*)`')
+# Where it lists them: the rules of its `ACL SETUSER` example, and the permissions the WATCH/MULTI fallback needs "in
+# place of" the scripting ones.
+DOCS_ACL_SETUSER = re.compile(r'^ *ACL SETUSER \S+ (.*)$', re.MULTILINE)
+DOCS_ACL_FALLBACK = re.compile(r'needs\s+`([^`]*)`\s+in\s+place\s+of\s+`([^`]*)`')
 
 
-def test_readme_lists_the_acl_permissions_that_are_tested():
-    """The README lists exactly the tested permissions: none missing and none extra, in any order."""
-    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
+def test_docs_list_the_acl_permissions_that_are_tested():
+    """docs/redis-compatibility.md lists exactly the tested permissions: none missing and none extra, in any order."""
+    documented = (Path(__file__).resolve().parents[1] / 'docs' / 'redis-compatibility.md').read_text(encoding='utf-8')
     lua, fallback = set(DOCUMENTED_ACL_RULES['lua']), set(DOCUMENTED_ACL_RULES['watch-fallback'])
 
-    examples = README_ACL_SETUSER.findall(readme)
+    examples = DOCS_ACL_SETUSER.findall(documented)
     assert len(examples) == 1, examples
     rules = examples[0].split()
     assert 'on' in rules
@@ -3845,7 +3845,7 @@ def test_readme_lists_the_acl_permissions_that_are_tested():
     assert [rule for rule in rules if rule.startswith('~')] == [f'~{default_prefix}*']
     assert {rule for rule in rules if rule != 'on' and not rule.startswith(('>', '~'))} == lua
 
-    replacements = README_ACL_FALLBACK.findall(readme)
+    replacements = DOCS_ACL_FALLBACK.findall(documented)
     assert len(replacements) == 1, replacements
     added, replaced = (set(listed.split()) for listed in replacements[0])
     assert (added, replaced) == (fallback - lua, lua - fallback)
@@ -3859,7 +3859,7 @@ async def test_documented_acl_permissions_allow_every_backend_operation(request,
     prefix = f'idemptx-test:{uuid.uuid4().hex}:'
     rules = [f'~{prefix}*', *DOCUMENTED_ACL_RULES[path]]
     if urllib.parse.urlsplit(redis_server_url).path.strip('/') not in ('', '0'):
-        rules.append('+select')  # redis-py selects a database other than 0 when it connects, as the README says
+        rules.append('+select')  # redis-py selects a database other than 0 when it connects, as the docs say
     with redis_acl_user(redis_server_url, *rules) as user_url:
         async with backend_of_kind(request, kind, url=user_url, prefix=prefix) as storage:
             if path == 'lua':

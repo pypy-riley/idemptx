@@ -957,12 +957,12 @@ async def test_the_documented_acl_permissions_allow_every_operation(request: Any
         assert side.adapter.lua is True
 
 
-README_COALESCE_ACL = re.compile(r'also\s+needs\s+`([^`]*)`')
+DOCS_COALESCE_ACL = re.compile(r'also\s+needs\s+`([^`]*)`')
 
 
-def test_readme_lists_the_permissions_that_coalescing_needs_besides_those_of_the_backend() -> None:
-    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
-    (found,) = README_COALESCE_ACL.findall(readme)
+def test_docs_list_the_permissions_that_coalescing_needs_besides_those_of_the_backend() -> None:
+    documented = (Path(__file__).resolve().parents[1] / 'docs' / 'redis-compatibility.md').read_text(encoding='utf-8')
+    (found,) = DOCS_COALESCE_ACL.findall(documented)
     assert set(found.split()) == set(COALESCE_ACL_RULES) - set(DOCUMENTED_ACL_RULES['lua'])
 
 

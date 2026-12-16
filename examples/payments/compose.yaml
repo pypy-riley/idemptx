@@ -4,7 +4,8 @@ services:
   redis:
     image: redis:8-alpine
     # noeviction, Redis's default, made explicit: a policy that evicts keys can drop a lock or a stored response, and a
-    # retry would then charge the customer again (see "Memory limit and eviction" in idemptx's README).
+    # retry would then charge the customer again (see "Memory limit and eviction" in idemptx's
+    # docs/redis-compatibility.md).
     command: ["redis-server", "--maxmemory-policy", "noeviction"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

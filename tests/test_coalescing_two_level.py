@@ -941,7 +941,7 @@ async def test_endpoints_of_one_backend_object_share_its_adapter_and_breaker(sha
 async def test_apps_reading_different_data_share_unless_their_namespaces_differ(
     shared: Shared, namespaces: tuple[str, str], expected: str, coalescing_state: Any
 ) -> None:
-    # One factory, two deployments: only the namespace tells them apart, as the README says.
+    # One factory, two deployments: only the namespace tells them apart, as docs/coalescing.md says.
     handlers = {'eu': Handler('async'), 'us': Handler('async')}
     for region, handler in handlers.items():
         handler.respond = lambda request, name, region=region: {'data': region}

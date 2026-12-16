@@ -263,9 +263,40 @@ For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
      job reports any more from **Protect main** and add the new one, with GitHub Actions as its source (see
      [CI](#ci));
    - update the redis requirement that the build job of `ci.yml` expects in the wheel's metadata;
-   - update README.md: the range under Installation and Redis Compatibility, and the notes there on what changed
-     (defaults for retries, timeouts, connections and protocol).
+   - update README.md and `docs/redis-compatibility.md`: the range under Installation and Redis Compatibility, and
+     the notes there on what changed (defaults for retries, timeouts, connections and protocol).
 3. Release it, with the change in `CHANGELOG.md`.
+
+## Documentation
+
+`README.md` is the overview, and what PyPI shows: what idemptx does, how to install it and start, the error responses,
+and a section for each topic that links to its page in [`docs/`](docs/README.md). The pages have the details, in
+English only: [advanced-usage.md](docs/advanced-usage.md) (every option of `@idempotent`, `key_ttl`, the lock, storage
+failures, logging), [key-scope.md](docs/key-scope.md), [coalescing.md](docs/coalescing.md),
+[redis-compatibility.md](docs/redis-compatibility.md) and [limitations.md](docs/limitations.md).
+
+- **Where a change goes.** The details of a contract go into its page of `docs/` first. Update `README.md` too
+  whenever something it says no longer holds, or when users must be warned of something before they read `docs/`, and
+  translate that change (see [README translations](#readme-translations)). Some paragraphs are in `README.md` and in
+  a page of `docs/` word for word: change both. A pull request that changes only `docs/` changes neither a translation
+  nor its hash.
+- **Links.** `README.md` links to a page of `docs/` with
+  `https://github.com/pypy-riley/idemptx/blob/main/docs/<page>.md#<anchor>`: a relative link breaks on PyPI. The pages
+  of `docs/` link to each other, to `README.md`, to `CHANGELOG.md` and to `src/` with relative links, which also hold
+  in the source distribution, which includes them.
+- **Names and anchors stay.** Other sites link to the pages of `docs/` and to the sections of the READMEs, so don't
+  rename a page or a heading of `docs/`, and don't remove an anchor that a README had. A section that moved to `docs/`
+  keeps its anchor in `README.md` and in each translation: its heading stays, with a link to the page under it, or a
+  list item takes its place, with the anchor first and then the link to the section in `docs/`:
+
+  ```markdown
+  - <a name="with-idempotent"></a>[With `@idempotent`](https://github.com/pypy-riley/idemptx/blob/main/docs/coalescing.md#with-idempotent)
+  ```
+
+  PyPI removes the `name` of such an `<a name>`, so a link of `README.md` to one of its own sections names a heading.
+- **What tests read.** `tests/test_locking.py` and `tests/test_coalescing_redis.py` read the ACL permissions that
+  [docs/redis-compatibility.md](docs/redis-compatibility.md) lists and compare them with the ones they test: change
+  the two together.
 
 ## README translations
 
@@ -273,7 +304,8 @@ For redis-py 9, while `pyproject.toml` says `redis = ">=4.5.5,<9"`:
 `README.<language>.md`, e.g. `README.zh-TW.md`, and the language links at the top of every README list them all.
 Where a translation and `README.md` disagree, `README.md` is right, and each translation says so at its top.
 [docs/readme-translations.md](docs/readme-translations.md) has the rules for translating it, and the style and
-glossary of each language.
+glossary of each language. Only `README.md` is translated: the other pages of `docs/` are in English only, each
+translation says so at its top, and marks its links to them as English.
 
 ### Keeping translations up to date
 
@@ -315,7 +347,8 @@ languages, say so in the pull request: CI fails until every translation is updat
 1. Name the file `README.<language>.md`, with a [BCP 47](https://www.rfc-editor.org/info/bcp47) language tag such
    as `fr` or `pt-BR`.
 2. Add a section for the language to [docs/readme-translations.md](docs/readme-translations.md): its style
-   conventions and a glossary of the terms in the table there, and translate `README.md` following them.
+   conventions, the note that follows a link to a page of `docs/` to say that the page is in English, and a glossary
+   of the terms in the table there, and translate `README.md` following them.
 3. Add the language to the language links at the top of `README.md` and of every translation, in the same order
    everywhere. In `README.md`, link to `https://github.com/pypy-riley/idemptx/blob/main/README.<language>.md`: PyPI
    shows `README.md` too, and a relative link breaks there. The translations link to each other with relative

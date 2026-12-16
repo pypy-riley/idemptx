@@ -19,9 +19,16 @@ classifiers = [
 packages = [
   { include = "idemptx", from = "src" }
 ]
-# The upgrade notes travel with the source distribution; the wheel holds only the package.
+# The upgrade notes and the documentation that README.md links to travel with the source distribution; the wheel
+# holds only the package.
 include = [
-  { path = "CHANGELOG.md", format = "sdist" }
+  { path = "CHANGELOG.md", format = "sdist" },
+  { path = "docs/README.md", format = "sdist" },
+  { path = "docs/advanced-usage.md", format = "sdist" },
+  { path = "docs/coalescing.md", format = "sdist" },
+  { path = "docs/key-scope.md", format = "sdist" },
+  { path = "docs/limitations.md", format = "sdist" },
+  { path = "docs/redis-compatibility.md", format = "sdist" }
 ]
 
 [tool.poetry.dependencies]
