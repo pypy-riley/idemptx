@@ -28,9 +28,14 @@ tokens checked by that system.
 - **A lost lock lets a second request run.** If the lock disappears while the endpoint runs, a retry with the same
   key runs the endpoint again, at the same time. This happens when Redis loses the lock (a restart without
   persistence, a failover to a replica that had not received it, eviction under `maxmemory`), when Redis is
-  unreachable for longer than the lock has left to live, when something else deletes the lock, or when the process
-  stalls (a long pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
-  idemptx logs the lost lock (`Lost idempotency lock ...`), and the request that lost it does not store its response
+  unreachable, or the refreshes fail for another reason (see [Storage failures](advanced-usage.md#storage-failures)),
+  for longer than the lock has left to live, when something else deletes the lock, or when the process stalls (a long
+  pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
+  What idemptx logs depends on what the request sees. When a refresh finds that the request no longer holds the lock, it
+  logs `Lost idempotency lock ...`, and the refreshes stop. When the refreshes raise instead, it logs
+  `Failed to refresh idempotency lock ...` for each, which does not say whether the lock is still there; if the lock
+  has then run out by the request's own clock when its response is to be stored, it also logs
+  `Idempotency lock ... was lost while the handler ran ...`. In both cases, the request does not store its response
   while another request holds the lock or has stored one. To keep Redis from evicting locks, see *Memory limit and
   eviction* under [Redis Compatibility](redis-compatibility.md#-redis-compatibility).
 - **The last check before the endpoint starts is local.** A request confirms its lock with the backend before it
@@ -55,4 +60,5 @@ tokens checked by that system.
   ([source](../src/idemptx/backend/base.py)): compare the owner token
   atomically, and have `acquire_lock` return `True`, without extending the lock, when the same token already holds
   it. Otherwise a request whose `acquire_lock` command was retried after its reply was lost gets `409` for its own
-  lock.
+  lock. Return `True` only once the storage confirmed what it stands for, and raise when the storage gives no answer, or
+  one that it cannot have given: idemptx takes `True` at its word, and starts the endpoint or ends the request on it.

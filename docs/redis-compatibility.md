@@ -9,8 +9,10 @@
 | Backends              | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
 | Client settings       | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
 
-idemptx uses the client you pass in as it is: it never changes its protocol, retries, timeouts or pool. What
-follows is what those settings mean for it.
+idemptx uses the client you pass in as it is: it never changes the settings of the client or of its pool. Only on a
+server that cannot run Lua scripts does it change a connection, the one that a transaction of the lock is using: until
+the transaction is over, that connection refuses to connect again, and its `retry` is replaced, so that the client's
+retry policy takes no part (see *Lua scripting* below). What follows is what the client's settings mean for idemptx.
 
 - **Why 4.5.5**: idemptx cancels Redis commands in flight in normal operation, e.g. a lock refresh still waiting for
   its reply when the request ends. In earlier redis-py versions, cancelling an async command can let a later command
@@ -88,6 +90,73 @@ follows is what those settings mean for it.
   back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on
   Python 3.10 (8.2 needs Python 3.11). Create the client with `protocol=2` for such a server:
   `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
+- **What is at the other end must be Redis**: a lock counts as taken, extended or released, and a response as stored,
+  only on a value that redis-py returns when Redis did so (*Response callbacks* below lists these values). When redis-py
+  returns any other value to `RedisBackend` or `AsyncRedisBackend`, the operation raises `redis.InvalidResponse`, a
+  storage failure whose outcome is unknown (see [*Storage failures*](advanced-usage.md#storage-failures)).
+
+  The backends check what redis-py returns to them, not what came over the connection. They cannot tell when redis-py
+  has already turned an invalid reply into one of these values (its default callback for `PEXPIRE`, for example, makes a
+  bool of any value that it receives), when the reply to another command happens to have the type and the value that
+  they expect, or when the server is the wrong Redis. redis-py can also raise an error of its own first, e.g. when it
+  connects (`HELLO`), when `EXEC` returns another number of replies than there were commands, or when it loads a script
+  (`SCRIPT LOAD`): that is a storage failure as well.
+
+  idemptx does not send the command again after such an error, and does not remove the connection from the client's
+  pool. If what is wrong with the connection persists, an operation that gets the same connection again may fail again.
+
+  This was found with a TCP connection that had connected to itself: it reads back each command it sends, so that
+  redis-py takes the command, an array, for the reply. It can happen to a client that connects to an address of its own
+  machine (a Redis or a proxy on the same host, a sidecar, a published container port, a tunnel or a port forward), on a
+  port in the range from which the system picks the local ports of outgoing connections (by default 32768 to 60999 on
+  Linux, 49152 to 65535 on macOS), while nothing listens on that address and port. `localhost`, for example, usually
+  stands for `::1` as well as `127.0.0.1`: if Redis listens on `127.0.0.1` only, the attempt to connect to `::1` is
+  normally refused, but the system may pick the very port it connects to as its local port, and the connection then
+  succeeds. redis-py does not always notice, and the connection can then be in its pool next to those to Redis. A Redis
+  on another host, or on port 6379 with the default ranges, is not affected. To avoid it:
+
+  - Connect to the numeric address on which Redis, or the tunnel, listens, such as `127.0.0.1` instead of `localhost`,
+    and where you can choose the port, take one outside that range (`sysctl net.ipv4.ip_local_port_range` on Linux,
+    `sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last` on macOS). On Linux, the address alone does not help
+    while nothing listens on it, as when Redis restarts; the port does.
+  - Set `health_check_interval` on the client, e.g. to 15 seconds. When a check of a connection is due, redis-py sends
+    `PING` on it before a command that allows the check, and can close the connection if the answer is not the one it
+    expects; whether the command then succeeds on a new connection depends on the client's retry settings. This does not
+    make up for the wrong address: it does not check every new connection, each reply that the connection reads puts its
+    next check off, and nothing goes through the pool to check the connections in it.
+  - Once you have corrected the address, restart the processes, or create the connection pool again, to replace the
+    connections that it holds. A new client that uses the old pool (`connection_pool=...`) is not enough.
+
+- **Response callbacks**: a response callback that your application sets on the client (`set_response_callback()`)
+  changes what redis-py returns to idemptx. For the commands below, it must return what redis-py's own callback returns,
+  or the reply as Redis sent it. Any other value is a storage failure, as above, and so is a value of a subclass of
+  `int`, `str` or `bytes`: only these types themselves are accepted, since a subclass can define what its values are
+  equal to and whether they are true. So leave the callbacks of these commands as they are on the client that you give
+  to idemptx, or give it a client of its own.
+
+  The table has what the methods `get`, `set`, `acquire_lock`, `release_lock`, `refresh_lock` and `commit_result` of
+  `RedisBackend` and `AsyncRedisBackend` accept. It is not about `@coalesce`, which runs `EVALSHA` on the same client
+  and gets arrays from some of its scripts: a callback must not make a `1` or a `0` of every reply to `EVALSHA`. With
+  Lua scripting, these methods run `GET`, `SET` and `EVALSHA`; without it, the other commands take the place of
+  `EVALSHA`.
+
+  | Command         | Used for                                             | Accepted values                                 |
+  |-----------------|------------------------------------------------------|-------------------------------------------------|
+  | `GET`           | reading a stored response, or who holds the lock     | `None`, or any `bytes` or `str`                 |
+  | `SET`           | storing a response                                   | `True`, `b'OK'` or `'OK'`                       |
+  | `SET` with `NX` | taking the lock                                      | the same, or `None` when the lock is taken      |
+  | `EVALSHA`       | releasing or refreshing the lock, storing a response | the integers `1` and `0`                        |
+  | `WATCH`         | the same                                             | `True`, `b'OK'` or `'OK'`                       |
+  | `EXISTS`        | storing a response when nobody holds the lock        | the integers `1` and `0`                        |
+  | `PEXPIRE`       | refreshing the lock                                  | `True` and `False`, or the integers `1` and `0` |
+  | `DEL`           | releasing the lock                                   | the integers `1` and `0`                        |
+  | `DEL`           | storing a response while the request holds the lock  | the integer `1` only                            |
+
+  Without Lua scripting, `PEXPIRE`, `DEL` and the `SET` that stores the response of a request run in a `MULTI` ...
+  `EXEC`, for which the client's pipeline must return a built-in `list` itself, not a subclass, with one of these values
+  for each command: `[DEL]` when it releases the lock, `[PEXPIRE]` when it refreshes it, and, when it stores a response,
+  `[SET, DEL]` if the request holds the lock and `[SET]` if nobody does.
+
 - **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections (`max_connections`; earlier
   versions have no limit), and a command that needs one more fails at once with `MaxConnectionsError`, a storage
   failure for idemptx (see [*Storage failures*](advanced-usage.md#storage-failures)). `AsyncRedisBackend` does not limit how many requests use the client

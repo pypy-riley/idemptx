@@ -56,6 +56,75 @@ def _is_scripting_unsupported(exc: redis.ResponseError) -> bool:
     return 'unknown command' in str(exc).lower()
 
 
+# A lock counts as held or extended, and a response as stored, only on a value that redis-py returns when Redis did so.
+# Something else at the other end of the connection may send what redis-py can read all the same: a TCP connection that
+# connected to itself gives each command back, as a list, which is true. That is a failure of the storage, neither a
+# success nor a "no" of Redis. So what redis-py returns is checked before it counts. Accepted are what its own response
+# callback makes of a reply of Redis to that command, and that reply as it is, which a callback of the application may
+# return instead; anything else raises redis.InvalidResponse. What redis-py made of the reply before is out of reach:
+# an invalid reply that its callback turned into an accepted value passes.
+
+
+def _is_exactly(reply: Any, kind: type) -> bool:
+    """
+    Whether the reply is of the built-in type `kind` itself. A subclass, which no callback of redis-py makes for these
+    commands, can define what its values are equal to and whether they are true: a 0 of Redis could pass for a success.
+    """
+    return type(reply) is kind
+
+
+def _invalid_reply(command: str, expected: str) -> redis.InvalidResponse:
+    # Never the reply itself, which may hold the command: its keys, the lock's token or a response.
+    return redis.InvalidResponse(
+        f'invalid reply to {command}: expected {expected}. Whether the command ran is unknown. The other end of the '
+        'connection may not be a Redis server, or a response callback of the client may have changed the reply'
+    )
+
+
+def _value(reply: Any) -> bytes | str | None:
+    """Returns the reply to a GET: the value, whatever it holds, or None."""
+    if reply is None or _is_exactly(reply, bytes) or _is_exactly(reply, str):
+        return reply
+    raise _invalid_reply('GET', 'bytes, str or None')
+
+
+def _ok(command: str, reply: Any, *, or_none: bool = False) -> bool:
+    """
+    Returns True for OK, which redis-py makes True: the only reply to a SET or a WATCH. With `or_none`, returns False
+    for None, the reply to a SET NX that found the key taken.
+    """
+    if reply is None and or_none:
+        return False
+    if reply is True or (_is_exactly(reply, bytes) and reply == b'OK') or (_is_exactly(reply, str) and reply == 'OK'):
+        return True
+    raise _invalid_reply(command, 'True, OK or None' if or_none else 'True or OK')
+
+
+def _flag(command: str, reply: Any, *, or_bool: bool = False) -> bool:
+    """Returns the reply 1 or 0 as a bool. With `or_bool`, it may be one already, which redis-py makes PEXPIRE's."""
+    if _is_exactly(reply, int) and reply in (0, 1):
+        return reply == 1
+    if or_bool and (reply is True or reply is False):
+        return reply is True
+    raise _invalid_reply(command, '1 or 0, or True or False' if or_bool else '1 or 0')
+
+
+def _exec_replies(replies: Any, commands: int) -> list[Any]:
+    """Returns the replies to the `commands` commands of a MULTI ... EXEC, each still to be checked."""
+    if _is_exactly(replies, list) and len(replies) == commands:
+        return replies
+    raise _invalid_reply('EXEC', f'a list of {commands}')
+
+
+def _check_stored(replies: Any, *, released: bool) -> None:
+    """Checks the replies to the MULTI ... EXEC that stored a response and, if `released`, deleted the lock."""
+    stored, *deleted = _exec_replies(replies, 2 if released else 1)
+    _ok('SET', stored)
+    if released and not _flag('DEL', deleted[0]):
+        # EXEC runs only while the lock is as it was read, ours, so DEL finds it.
+        raise _invalid_reply('DEL', '1')
+
+
 # A WATCH/MULTI transaction whose connection failed (a connection error or a timeout) or had to connect again after its
 # WATCH starts over from the WATCH, this many times at most in one operation, in all; the next time makes the operation
 # raise redis.ConnectionError instead, with an outcome unknown. A WatchError with neither (a watched key that changed, or
@@ -230,6 +299,12 @@ class BaseRedisBackend:
     when that connection fails or has to connect again in between, the transaction starts over
     from the WATCH, three times at most in all before the operation raises redis.ConnectionError,
     with an outcome unknown if an EXEC sent before lost its reply (see ``_KeepWatchConnection``).
+
+    What redis-py returns for each command is checked before it counts (see ``_value``, ``_ok``,
+    ``_flag`` and ``_exec_replies``): any value but those they accept makes the operation raise
+    redis.InvalidResponse, a storage failure, with an outcome unknown. Nothing is sent again for
+    it, and the connection is left to the client. An invalid reply that redis-py turned into one
+    of these values cannot be told from a valid one.
     """
 
     def __init__(self, prefix: Annotated[str, 'Key prefix namespace'] = 'idempotency:'):
@@ -285,28 +360,28 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
     def get(self, key: str) -> dict[str, Any] | None:
-        return self._decode(self.redis.get(self._key(key)))
+        return self._decode(_value(self.redis.get(self._key(key))))
 
     def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
+        _ok('SET', self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl)))
 
     def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         lock_key = self._lock_key(key)
-        if self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)):
+        if _ok('SET NX', self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)), or_none=True):
             return True
         # A client that retries commands may have sent this SET NX twice: the first one took the lock but its reply
         # was lost, so the retry found the lock taken. Check whether it is ours (its expiry is left as it is).
-        return self._token_matches(self.redis.get(lock_key), token)
+        return self._token_matches(_value(self.redis.get(lock_key)), token)
 
     def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
 
         def transaction(pipe) -> bool:
-            if not self._token_matches(pipe.get(lock_key), token):
+            if not self._token_matches(_value(pipe.get(lock_key)), token):
                 return False
             pipe.multi()
             pipe.delete(lock_key)
-            return bool(pipe.execute()[0])
+            return _flag('DEL', _exec_replies(pipe.execute(), 1)[0])
 
         return self._atomically(self._release_script, [lock_key], [token], transaction)
 
@@ -315,11 +390,11 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         ttl_ms = _ttl_ms(ttl)
 
         def transaction(pipe) -> bool:
-            if not self._token_matches(pipe.get(lock_key), token):
+            if not self._token_matches(_value(pipe.get(lock_key)), token):
                 return False
             pipe.multi()
             pipe.pexpire(lock_key, ttl_ms)
-            return bool(pipe.execute()[0])
+            return _flag('PEXPIRE', _exec_replies(pipe.execute(), 1)[0], or_bool=True)
 
         return self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
 
@@ -328,9 +403,9 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
 
         def transaction(pipe) -> bool:
-            owner = pipe.get(lock_key)
+            owner = _value(pipe.get(lock_key))
             if owner is None:
-                if pipe.exists(cache_key):
+                if _flag('EXISTS', pipe.exists(cache_key)):
                     return False
             elif not self._token_matches(owner, token):
                 return False
@@ -338,7 +413,7 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
             pipe.set(cache_key, payload, px=ttl_ms)
             if owner is not None:
                 pipe.delete(lock_key)
-            pipe.execute()
+            _check_stored(pipe.execute(), released=owner is not None)
             return True
 
         return self._atomically(self._commit_script, [lock_key, cache_key], [token, payload, ttl_ms], transaction)
@@ -354,11 +429,13 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
         that, _MAX_CONNECTION_PROBLEMS times at most in all, after which it raises redis.ConnectionError. An EXEC sent
         before may have taken effect, its reply lost: that error leaves the outcome unknown. The client's retry policy
         takes no part in the transaction (see _KeepWatchConnection), unless the application sets another one on the
-        client during it; how another error comes out is redis-py's.
+        client during it; how another error comes out is redis-py's. A reply that its check does not accept
+        ends the operation with redis.InvalidResponse: neither a connection problem nor a server without scripting, it
+        starts nothing over, and the pipeline resets as usual.
         """
         if self._scripting_supported:
             try:
-                return bool(script(keys=keys, args=args))
+                return _flag('EVALSHA', script(keys=keys, args=args))
             except redis.ResponseError as exc:
                 if not _is_scripting_unsupported(exc):
                     raise
@@ -369,7 +446,7 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
             while True:
                 keep = _KeepWatchConnection(pipe, _RetryNothing)
                 try:
-                    pipe.watch(*keys)
+                    _ok('WATCH', pipe.watch(*keys))
                     keep.install()
                     return transaction(pipe)
                 except redis.WatchError:
@@ -412,28 +489,28 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
 
     async def get(self, key: str) -> dict[str, Any] | None:
-        return self._decode(await self.redis.get(self._key(key)))
+        return self._decode(_value(await self.redis.get(self._key(key))))
 
     async def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        await self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl))
+        _ok('SET', await self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl)))
 
     async def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         lock_key = self._lock_key(key)
-        if await self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)):
+        if _ok('SET NX', await self.redis.set(lock_key, token, nx=True, px=_ttl_ms(ttl)), or_none=True):
             return True
         # A client that retries commands may have sent this SET NX twice: the first one took the lock but its reply
         # was lost, so the retry found the lock taken. Check whether it is ours (its expiry is left as it is).
-        return self._token_matches(await self.redis.get(lock_key), token)
+        return self._token_matches(_value(await self.redis.get(lock_key)), token)
 
     async def release_lock(self, key: str, token: str) -> bool:
         lock_key = self._lock_key(key)
 
         async def transaction(pipe) -> bool:
-            if not self._token_matches(await pipe.get(lock_key), token):
+            if not self._token_matches(_value(await pipe.get(lock_key)), token):
                 return False
             pipe.multi()
             pipe.delete(lock_key)
-            return bool((await pipe.execute())[0])
+            return _flag('DEL', _exec_replies(await pipe.execute(), 1)[0])
 
         return await self._atomically(self._release_script, [lock_key], [token], transaction)
 
@@ -442,11 +519,11 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         ttl_ms = _ttl_ms(ttl)
 
         async def transaction(pipe) -> bool:
-            if not self._token_matches(await pipe.get(lock_key), token):
+            if not self._token_matches(_value(await pipe.get(lock_key)), token):
                 return False
             pipe.multi()
             pipe.pexpire(lock_key, ttl_ms)
-            return bool((await pipe.execute())[0])
+            return _flag('PEXPIRE', _exec_replies(await pipe.execute(), 1)[0], or_bool=True)
 
         return await self._atomically(self._refresh_script, [lock_key], [token, ttl_ms], transaction)
 
@@ -455,9 +532,9 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         payload, ttl_ms = self._encode(value), _ttl_ms(ttl)
 
         async def transaction(pipe) -> bool:
-            owner = await pipe.get(lock_key)
+            owner = _value(await pipe.get(lock_key))
             if owner is None:
-                if await pipe.exists(cache_key):
+                if _flag('EXISTS', await pipe.exists(cache_key)):
                     return False
             elif not self._token_matches(owner, token):
                 return False
@@ -465,7 +542,7 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
             pipe.set(cache_key, payload, px=ttl_ms)
             if owner is not None:
                 pipe.delete(lock_key)
-            await pipe.execute()
+            _check_stored(await pipe.execute(), released=owner is not None)
             return True
 
         return await self._atomically(self._commit_script, [lock_key, cache_key], [token, payload, ttl_ms], transaction)
@@ -483,11 +560,13 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
         that, _MAX_CONNECTION_PROBLEMS times at most in all, after which it raises redis.ConnectionError. An EXEC sent
         before may have taken effect, its reply lost: that error leaves the outcome unknown. The client's retry policy
         takes no part in the transaction (see _KeepWatchConnection), unless the application sets another one on the
-        client during it; how another error comes out is redis-py's.
+        client during it; how another error comes out is redis-py's. A reply that its check does not accept
+        ends the operation with redis.InvalidResponse: neither a connection problem nor a server without scripting, it
+        starts nothing over, and the pipeline resets as usual.
         """
         if self._scripting_supported:
             try:
-                return bool(await script(keys=keys, args=args))
+                return _flag('EVALSHA', await script(keys=keys, args=args))
             except redis.ResponseError as exc:
                 if not _is_scripting_unsupported(exc):
                     raise
@@ -498,7 +577,7 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
             while True:
                 keep = _KeepWatchConnection(pipe, _AsyncRetryNothing)
                 try:
-                    await pipe.watch(*keys)
+                    _ok('WATCH', await pipe.watch(*keys))
                     keep.install()
                     return await transaction(pipe)
                 except redis.WatchError:
