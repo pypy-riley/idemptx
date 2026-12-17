@@ -14,9 +14,9 @@ Security fixes are released as a new version of the newest release line only:
 
 To get a fix, upgrade to the newest release. Moving from 0.4 to 0.5 needs no change to the code or configuration of
 most applications: see [Upgrading from 0.4.x](CHANGELOG.md#upgrading-from-04x) in the changelog, which also says what
-to read when you upgrade from 0.4.0 or 0.3.x. A few applications that use Redis have something to check first, listed
-in [Upgrading from 0.5.0](CHANGELOG.md#upgrading-from-050) and
-[Upgrading from 0.5.1](CHANGELOG.md#upgrading-from-051). 0.2.x is no longer maintained: to move from it, follow
+to read when you upgrade from 0.4.0 or 0.3.x. Some applications have something to check first, listed in
+[Upgrading from 0.5.0](CHANGELOG.md#upgrading-from-050), [Upgrading from 0.5.1](CHANGELOG.md#upgrading-from-051) and
+[Upgrading from 0.5.2](CHANGELOG.md#upgrading-from-052). 0.2.x is no longer maintained: to move from it, follow
 [Upgrading from 0.2.x](CHANGELOG.md#upgrading-from-02x) first.
 
 ## Reporting a vulnerability
