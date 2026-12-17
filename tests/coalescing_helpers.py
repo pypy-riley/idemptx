@@ -47,7 +47,7 @@ async def stop_requests(state: Any) -> None:
     Ends what a test left under way, at its end, while the event loop still runs: cancels its requests (those that
     `named` sent) and waits until they have ended, then until what was sent to Redis in the background has too. Were
     they cancelled as the loop closes, what they send to Redis then would be left pending, which the next test may be
-    blamed for, or in a worker thread that nothing stops any more: the run of the tests would then never exit.
+    blamed for.
 
     A test that passed must have left no request: one that did fails here. After a test that failed, its own failure
     says what went wrong. `state` is that of the `coalescing_state` fixture.
