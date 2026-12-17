@@ -9,23 +9,21 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-18
+
 ### Changed
 
 - [docs/coalescing.md](docs/coalescing.md#freshness-and-scope) no longer says that a response of `@coalesce` is at most
   one run of the endpoint old: newer runs may start and end while a request waits for its response. Nothing changes in
-  how idemptx behaves.
+  how idemptx behaves (#43).
+- [docs/redis-compatibility.md](docs/redis-compatibility.md) describes a known problem (*Cancelled requests without Lua
+  scripting*): with `AsyncRedisBackend`, redis-py 8.0.0 or earlier and a server without Lua scripting, a cancelled
+  request may not give its connection back to the client's pool. Nothing changes in how idemptx behaves.
 - The calls that `@coalesce` makes to a sync `RedisBackend` no longer run in AnyIO's worker threads, but each in a new
   thread (see *Fixed*). This matters to an application whose own code runs in these calls, such as a credential provider
-  or a response callback that it gave redis-py, if that code relies on the worker thread. `anyio.from_thread.run` and
-  `run_sync` without a `token`, and `anyio.from_thread.check_cancelled`, now raise a `RuntimeError` there (with AnyIO
-  4.11 to 4.16, its subclass `NoEventLoopError`), and what the code keeps in a `threading.local` is not there in the
-  next call. An error that it does not catch makes no request fail: it is handled as any other failure of the Redis
-  operation that it was raised in. If that is a claim or a poll, a warning says `Redis of a RedisBackend failed
-  (error)`, and requests are coalesced within each event loop only for 5 seconds; if it is another, such as the one that
-  closes a run, neither happens. Use code that needs no event loop there, or `asyncio.run`, or, to run a coroutine on
-  the event loop of the application, `asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a
-  timeout, which does not cancel the coroutine; once the loop has closed, `run_coroutine_threadsafe` itself raises a
-  `RuntimeError`. `@idempotent` is not affected: its calls to a sync backend still run in AnyIO's worker threads.
+  or a response callback that it gave redis-py, if that code relies on the worker thread: see
+  [Upgrading from 0.5.2](#upgrading-from-052) before you upgrade. `@idempotent` is not affected: its calls to a sync
+  backend still run in AnyIO's worker threads (#44).
 
 ### Fixed
 
@@ -47,10 +45,10 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   that have started: without a `socket_timeout` on the client, and a limit on its retries, that may be for ever if Redis
   does not answer. And the claim of a run may still be in Redis once the process has exited: other processes whose
   requests wait for that run then claim it only once the claim has expired. See *The client* in
-  [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods).
+  [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods) (#44).
 - If a sync Redis call made by `@coalesce` raised `KeyboardInterrupt` or `SystemExit` while a request was waiting for
   it, the request could raise the same exception again during event loop shutdown and interrupt the cleanup of other
-  tasks. The request no longer raises the exception a second time when it is cancelled during shutdown.
+  tasks. The request no longer raises the exception a second time when it is cancelled during shutdown (#44).
 - A plain `def` endpoint could run twice at the same time for one `Idempotency-Key` if the event loop shut down while it
   ran: the request released its lock although the endpoint went on in its worker thread, and a retry sent to another
   process ran it again. It was seen with Uvicorn, when `--timeout-graceful-shutdown` ran out, after Ctrl+C or, when
@@ -58,18 +56,52 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   event loop runs, the request now waits for the endpoint to return, tries to keep its lock meanwhile, and then tries to
   store the response.
 
-  Shutdown may take longer as a result. If Redis does not answer, the request waits up to 10 seconds once the endpoint
-  has returned, where it waited up to 5, so leave time for both in the grace period of your deployment; with Uvicorn, it
-  may take one more Ctrl+C to end the process at once. `@coalesce` waits for a plain `def` endpoint in the same way. See
+  Shutdown may take longer as a result: see [Upgrading from 0.5.2](#upgrading-from-052) before you upgrade. `@coalesce`
+  waits for a plain `def` endpoint in the same way. See
   [Lock and concurrency](docs/advanced-usage.md#lock-and-concurrency), also for an endpoint that returns an awaitable
-  and for a process that ends sooner, and [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods).
+  and for a process that ends sooner, and [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods) (#45).
 - A lock could stay until `lock_ttl` had passed, and retries get `409`, although its request was over, if the event loop
   shut down while the request was releasing it. It was seen with Uvicorn, when `--timeout-graceful-shutdown` ran out
   while an `async def` endpoint ran. If shutdown interrupts both the request and its lock cleanup, the request now
   retries the cleanup at most once, within the same 5 seconds: see
-  [Storage failures](docs/advanced-usage.md#storage-failures).
+  [Storage failures](docs/advanced-usage.md#storage-failures) (#45).
 - If a refresh of the lock ended with a `CancelledError` while the request still needed the lock, the refreshes stopped
-  without a message. The request now logs a warning and tries again at the next interval.
+  without a message. The request now logs a warning and tries again at the next interval (#45).
+
+### Upgrading from 0.5.2
+
+Most applications need no change to their code or configuration: the public API, the options and their defaults, the
+backend interface and the dependencies are those of 0.5.2, and so are the supported versions: Python 3.10 and later,
+redis-py `>=4.5.5,<9` and FastAPI 0.110.1 and later. What changes is how a request ends if its event loop shuts down
+while it runs, in which threads `@coalesce` calls a sync `RedisBackend`, and that a request goes on refreshing its lock
+after a refresh that was cancelled. Two things to check before you upgrade:
+
+- **The grace period of your deployment, if you have plain `def` endpoints.** When the event loop shuts down while such
+  an endpoint runs, its request now waits for the endpoint to return. If Redis does not answer, a request with an
+  `Idempotency-Key` then waits up to 10 seconds more, where it waited up to 5, so leave time for both. With Uvicorn, it
+  may take one more Ctrl+C to end the process at once.
+- **Code of your own that redis-py calls, if you use `@coalesce` with a sync `RedisBackend`**, such as a credential
+  provider or a response callback. If it relies on AnyIO's worker thread, change it: `anyio.from_thread.run` and
+  `run_sync` without a `token`, and `anyio.from_thread.check_cancelled`, now raise a `RuntimeError` there (with AnyIO
+  4.11 to 4.16, its subclass `NoEventLoopError`), and what the code keeps in a `threading.local` is not there in the
+  next call. An error that it does not catch makes no request fail: it is handled as any other failure of the Redis
+  operation that it was raised in. If that is a claim or a poll, a warning says `Redis of a RedisBackend failed
+  (error)`, and requests are coalesced within each event loop only for 5 seconds; if it is another, such as the one that
+  closes a run, neither happens. Use code that needs no event loop there, or `asyncio.run`, or, to run a coroutine on
+  the event loop of the application, `asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a
+  timeout, which does not cancel the coroutine; once the loop has closed, `run_coroutine_threadsafe` itself raises a
+  `RuntimeError`.
+
+0.5.3 computes the same storage keys and signatures as 0.5.2 and uses the same Redis key names, cache records and Lua
+scripts, those of `@coalesce` included, so it replays the responses that 0.5.2 stored, and instances that run 0.5.2
+and 0.5.3 can serve the same requests at the same time, as during a rolling deploy. The instances that still run 0.5.2,
+though, keep the problems fixed above until they are replaced, and replacing them shuts them down: one whose event loop
+shuts down while a plain `def` endpoint runs can still release the lock too early, and a retry, served by either
+version, can then run the endpoint a second time. Where you can, let these instances finish their requests before you
+stop them.
+
+If you upgrade from a version before 0.5.2, read [Upgrading from 0.5.1](#upgrading-from-051) as well, which also says
+what to read when you upgrade from an earlier version.
 
 ## [0.5.2] - 2026-12-17
 
@@ -859,7 +891,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/pypy-riley/idemptx/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/pypy-riley/idemptx/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/pypy-riley/idemptx/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.5.0
