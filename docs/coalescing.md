@@ -212,9 +212,10 @@ async def orders(request: Request) -> list[Order]:
 | A write while an identical read runs | It may get that read's response, which may be from before the write     |
 
 A group of requests closes when the response of its run is handed out: a request that arrives from then on starts a new
-run. So a response is at most one run of the endpoint old. A request that arrives while an identical one runs may get
-that one's response, even if a write happened in between: this is what coalescing means. To read what a client has just
-written, send a request that is not coalesced, e.g. have `key_func` return `None` for it.
+run. What counts is when a request arrives, not when it gets its response: while it waits, newer runs of the endpoint
+may start and end. A request that arrives while an identical one runs may get that one's response, even if a write
+happened in between: this is what coalescing means. To read what a client has just written, send a request that is not
+coalesced, e.g. have `key_func` return `None` for it.
 
 Without a Redis `storage_backend`, or with one whose server runs no Lua scripts, requests are coalesced per event loop.
 With several workers, each worker runs the endpoint once for each group of concurrent requests that reaches it.

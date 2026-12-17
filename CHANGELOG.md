@@ -9,6 +9,12 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Changed
+
+- [docs/coalescing.md](docs/coalescing.md#freshness-and-scope) no longer says that a response of `@coalesce` is at most
+  one run of the endpoint old: newer runs may start and end while a request waits for its response. Nothing changes in
+  how idemptx behaves.
+
 ## [0.5.2] - 2026-12-17
 
 ### Changed
