@@ -10,6 +10,7 @@ deadline enforced by its parent.
 """
 
 import asyncio
+import gc
 import inspect
 import itertools
 import json
@@ -863,6 +864,439 @@ def test_async_endpoint_keeps_its_lock_while_it_cleans_up_as_its_loop_shuts_down
     assert scene.journal.position('endpoint returns') < scene.journal.position('release_lock', 'called')
     assert storage.lock() is None
     assert scene.ask(storage, endpoint.cleaning_up()) == (200, 'new', {'run': 2})
+
+
+# --------------------------------------------------------------------------------------------------- settling the lock
+
+
+CLEANUP_CANCELLED = 'Idempotency lock cleanup was cancelled before it finished'
+
+
+def interrupted(scene: Scene, kind: str, how: str = 'request', *holds: tuple[str, int, str]) -> Any:
+    """
+    A request whose `async def` endpoint was interrupted by the cancellation of that request alone, so that it releases
+    its lock: its storage, its process, itself and its cancellation, and the gates that hold the calls `holds`.
+    """
+    storage, endpoint = scene.storage(kind), scene.endpoint()
+    process = scene.process(storage, endpoint.cleaning_up())
+    cancellation = Cancellation(how)
+    if cancellation.source is not None:
+        process.app = cancellation.source.install(process.app)
+    gates = [process.hold(*hold) for hold in holds]
+    sent = process.send()
+    scene.journal.wait('endpoint waits')
+    cancellation.happens_to(process, sent)
+    scene.journal.wait('held', 'endpoint')
+    endpoint.gate.open()
+    return storage, process, sent, cancellation, gates
+
+
+def failing(scene: Scene, kind: str, *holds: tuple[str, int, str]) -> Any:
+    """
+    A request that nobody has cancelled, and whose endpoint raises an error, so that it releases its lock: its storage,
+    its process and itself, and the gates that hold the calls `holds`.
+    """
+    storage, endpoint = scene.storage(kind), scene.endpoint(raises(HTTPException(503)))
+    process = scene.process(storage, endpoint.plain())
+    gates = [process.hold(*hold) for hold in holds]
+    sent = process.send()
+    scene.journal.wait('held', 'endpoint')
+    endpoint.gate.open()
+    return storage, process, sent, gates
+
+
+def cancelling_as_it_starts(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, times: int, then: Callable[[], None] = lambda: None
+) -> None:
+    """
+    Cancels every task as each of the first `times` tasks that settle a lock is made, before its first step, and calls
+    `then` as each later one is.
+    """
+    numbers = itertools.count(1)  # of the tasks, which nothing here keeps referenced
+
+    class Detached(decorator_module._Detached):
+        def __init__(self, work: Any, *args: Any, **kwargs: Any) -> None:
+            super().__init__(work, *args, **kwargs)
+            if work.__qualname__.startswith('_try_cleanup'):
+                if next(numbers) <= times:
+                    scene.processes[0].cancel_everything()
+                else:
+                    then()
+
+    monkeypatch.setattr(decorator_module, '_Detached', Detached)
+
+
+def time_limits_given(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The time limit of each wait of a request for a task of its own, in the order in which they start."""
+    limits: list[float] = []
+    wait_shielded = decorator_module._wait_shielded
+
+    async def wait(task: Any, timeout: float | None = None) -> Any:
+        if timeout is not None:
+            limits.append(timeout)
+        return await wait_shielded(task, timeout)
+
+    monkeypatch.setattr(decorator_module, '_wait_shielded', wait)
+    return limits
+
+
+@pytest.mark.parametrize('how', ['request', 'scope'])
+@pytest.mark.parametrize('when', ['before-its-first-step', 'before-it-is-sent', 'reply-on-its-way'])
+@pytest.mark.parametrize('kind', KINDS)
+def test_release_that_is_cancelled_with_its_request_is_tried_again(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str, when: str, how: str
+) -> None:
+    if when == 'before-its-first-step':
+        cancelling_as_it_starts(scene, monkeypatch, 1)
+        storage, process, sent, cancellation, gates = interrupted(scene, kind, how)
+    else:
+        hold = ('release_lock', 1, 'before' if when == 'before-it-is-sent' else 'after')
+        storage, process, sent, cancellation, gates = interrupted(scene, kind, how, hold)
+        scene.journal.wait('held', 'release_lock 1')
+        process.shut_down()
+    cancellation.ended(sent)
+    assert storage.lock() is None
+    for gate in gates:  # a call of a sync backend that has started ends in its thread
+        gate.open()
+    if not gates:
+        process.shut_down()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == len(gates) + 1
+    assert not logged(caplog, 'Idempotency lock cleanup')
+    assert scene.ask(storage, scene.endpoints[0].cleaning_up()) == (200, 'new', {'run': 2})
+
+
+@pytest.mark.parametrize('when', ['before', 'after'], ids=['not-sent-yet', 'reply-on-its-way'])
+@pytest.mark.parametrize('kind', KINDS)
+def test_hold_that_is_cancelled_with_its_request_is_tried_again(
+    scene: Scene, caplog: pytest.LogCaptureFixture, kind: str, when: str
+) -> None:
+    # The response could not be stored, so the request holds the lock: a full lock_ttl from then on.
+    storage, endpoint = scene.storage(kind), scene.endpoint()
+    process = scene.process(storage, endpoint.plain())
+    process.fail('commit_result', 1, ConnectionError('no Redis'))
+    gate = process.hold('refresh_lock', 2, when)  # the first one confirmed the lock
+    sent = process.send()
+    scene.journal.wait('held', 'endpoint')
+    endpoint.gate.open()
+    scene.journal.wait('held', 'refresh_lock 2')
+    process.shut_down()
+    Cancellation('everything').ended(sent)
+    assert len(scene.journal.all('refresh_lock', 'called')) == 3
+    assert scene.journal.all('release_lock') == [] and storage.lock() is not None
+    gate.open()
+    process.ends()
+    assert {event[2] for event in scene.journal.all('refresh_lock', 'returned')} == {True}
+    assert not logged(caplog, CLEANUP_CANCELLED)
+    assert scene.ask(storage, endpoint.plain()) == IN_PROGRESS
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_second_attempt_to_release_goes_on_when_its_request_alone_is_cancelled_again(scene: Scene, kind: str) -> None:
+    storage, process, sent, cancellation, (first, second) = interrupted(
+        scene, kind, 'request', ('release_lock', 1, 'before'), ('release_lock', 2, 'before')
+    )
+    scene.journal.wait('held', 'release_lock 1')
+    lingering = process.linger()
+    process.call(process.cancel_everything)
+    scene.journal.wait('held', 'release_lock 2')
+    process.call(partial(sent.task.cancel, 'once more'))
+    assert process.call(lambda: not sent.task.done()) and storage.lock() is not None
+    second.open()
+    cancellation.ended(sent)  # with the first cancellation
+    assert storage.lock() is None
+    first.open()
+    process.shut_down()
+    lingering.open()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == 2
+
+
+@pytest.mark.parametrize('when', ['before-its-first-step', 'before-it-is-sent'])
+@pytest.mark.parametrize('kind', KINDS)
+def test_second_attempt_to_release_that_is_cancelled_too_is_the_last(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str, when: str
+) -> None:
+    if when == 'before-its-first-step':
+        cancelling_as_it_starts(scene, monkeypatch, 2)
+        storage, process, sent, cancellation, gates = interrupted(scene, kind)
+    else:
+        storage, process, sent, cancellation, gates = interrupted(
+            scene, kind, 'request', ('release_lock', 1, 'before'), ('release_lock', 2, 'before')
+        )
+        scene.journal.wait('held', 'release_lock 1')
+        process.call(process.cancel_everything)
+        scene.journal.wait('held', 'release_lock 2')
+        process.shut_down()
+    cancellation.ended(sent)
+    assert storage.lock() is not None  # until it expires
+    assert len([record for record in caplog.records if CLEANUP_CANCELLED in record.getMessage()]) == 1
+    assert scene.ask(storage, scene.endpoints[0].cleaning_up()) == IN_PROGRESS
+    for gate in gates:
+        gate.open()
+    if not gates:
+        process.shut_down()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == len(gates)
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_second_attempt_to_release_has_what_is_left_of_the_time_limit(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    run_out = time_limits_run_out_on_demand(monkeypatch)
+    clock, limit = decorator_module.time.monotonic, decorator_module._CLEANUP_TIMEOUT
+    limits = time_limits_given(monkeypatch)
+    storage, process, sent, cancellation, gates = interrupted(
+        scene, kind, 'request', ('release_lock', 1, 'before'), ('release_lock', 2, 'before')
+    )
+    scene.journal.wait('held', 'release_lock 1')
+    clock.advance(limit / 4)
+    process.shut_down()
+    scene.journal.wait('held', 'release_lock 2')
+    assert limits == pytest.approx([limit, limit * 3 / 4])
+    assert not sent.ended.is_set()
+    run_out()
+    cancellation.ended(sent)
+    assert logged(caplog, 'Idempotency lock cleanup did not finish within') and not logged(caplog, CLEANUP_CANCELLED)
+    assert storage.lock() is not None
+    for gate in gates:
+        gate.open()
+    process.ends()
+    if kind.endswith('-async'):
+        assert storage.lock() is not None
+    else:  # the calls that had started go on, in their threads, and the first of them releases the lock
+        scene.journal.wait('release_lock', 'returned', count=2)
+        assert storage.lock() is None
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_release_that_is_cancelled_as_its_time_runs_out_is_not_tried_again(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    run_out = time_limits_run_out_on_demand(monkeypatch)
+    storage, process, sent, cancellation, (gate,) = interrupted(scene, kind, 'request', ('release_lock', 1, 'before'))
+    scene.journal.wait('held', 'release_lock 1')
+
+    process.call(partial(sent.task.cancel, 'once more'))
+
+    def cancel_the_cleanup_as_time_runs_out() -> None:  # in one step: the request hears of both at once
+        for task in asyncio.all_tasks() - process.own - {sent.task}:
+            task.cancel()
+        run_out()
+
+    process.call(cancel_the_cleanup_as_time_runs_out)
+    cancellation.ended(sent)
+    assert logged(caplog, CLEANUP_CANCELLED) and storage.lock() is not None
+    gate.open()
+    process.shut_down()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == 1
+
+
+@pytest.mark.parametrize('before', [False, True], ids=['not-cancelled', 'cancelled-before'])
+@pytest.mark.parametrize('kind', SYNC_AND_ASYNC)
+def test_release_whose_backend_raises_cancelled_error_itself_is_tried_once(
+    scene: Scene, caplog: pytest.LogCaptureFixture, kind: str, before: bool
+) -> None:
+    # The request is not cancelled while it waits for that.
+    hold = ('release_lock', 1, 'before')
+    if before:
+        storage, process, sent, cancellation, (gate,) = interrupted(scene, kind, 'request', hold)
+    else:
+        storage, process, sent, (gate,) = failing(scene, kind, hold)
+    scene.journal.wait('held', 'release_lock 1')
+    gate.error = asyncio.CancelledError('of the backend')
+    gate.open()
+    if before:
+        cancellation.ended(sent)
+    else:
+        assert sent.ended.wait(STEP_TIMEOUT) and sent.answer is not None and sent.answer[0] == 503
+    process.shut_down()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == 1
+    assert storage.lock() is not None and not logged(caplog, CLEANUP_CANCELLED)
+
+
+@pytest.mark.parametrize('second', ['releases-it', 'raises-it-too', 'finds-another-holder'])
+@pytest.mark.parametrize('before', [False, True], ids=['not-cancelled', 'cancelled-before'])
+@pytest.mark.parametrize('kind', SYNC_AND_ASYNC)
+def test_release_whose_backend_raises_cancelled_error_itself_is_tried_again_if_its_request_is_cancelled_meanwhile(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    before: bool,
+    second: str,
+) -> None:
+    # Nobody but the backend ended the cleanup. The request does not tell that from a cleanup that somebody cancelled:
+    # it tries once more, within the same time limit, and with the same token, which releases its own lock only.
+    time_limits_run_out_on_demand(monkeypatch)
+    clock, limit = decorator_module.time.monotonic, decorator_module._CLEANUP_TIMEOUT
+    limits = time_limits_given(monkeypatch)
+    holds = [('release_lock', 1, 'before'), ('release_lock', 2, 'before')]
+    if before:
+        storage, process, sent, cancellation, gates = interrupted(scene, kind, 'request', *holds)
+    else:
+        storage, process, sent, gates = failing(scene, kind, *holds)
+        cancellation = Cancellation('request')
+    scene.journal.wait('held', 'release_lock 1')
+    clock.advance(limit / 4)
+    process.call(partial(sent.task.cancel, 'once more' if before else 'cancelled by the server'))
+    assert process.call(lambda: not sent.task.done())
+    gates[0].error = asyncio.CancelledError('of the backend')
+    gates[0].open()
+    scene.journal.wait('held', 'release_lock 2')
+    assert limits == pytest.approx([limit, limit * 3 / 4])
+    holder = None
+    if second == 'raises-it-too':
+        gates[1].error = asyncio.CancelledError('of the backend')
+        holder = storage.lock()
+    elif second == 'finds-another-holder':
+        storage.lose_lock()
+        others = Journal()
+        other_endpoint = scene.endpoint(journal=others)
+        scene.process(storage, other_endpoint.plain(), journal=others).send()
+        others.wait('held', 'endpoint')
+        holder = storage.lock()
+    gates[1].open()
+    cancellation.ended(sent)
+    process.shut_down()
+    process.ends()
+    lock = storage.lock()
+    assert (lock and lock[0]) == (holder and holder[0]) and (holder is None) == (second == 'releases-it')
+    released = [] if second == 'raises-it-too' else [('release_lock', 'returned', second == 'releases-it')]
+    assert scene.journal.all('release_lock', 'returned') == released
+    assert len(scene.journal.all('release_lock', 'called')) == 2
+    assert logged(caplog, CLEANUP_CANCELLED) == (second == 'raises-it-too')
+
+
+@pytest.mark.parametrize('times', [1, 2], ids=['released', 'tried-again'])
+def test_lock_is_settled_in_tasks_that_the_task_factory_of_the_application_makes(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, times: int
+) -> None:
+    # An async backend may count on what the factory does, as may whatever keeps track of the tasks of the application.
+    class Tagged(asyncio.Task):  # type: ignore[type-arg]
+        pass
+
+    storage, endpoint = scene.storage('fakeredis-async'), scene.endpoint(raises(HTTPException(503)))
+    process = scene.process(storage, endpoint.plain())
+    release, made_by = process.inner.release_lock, []
+
+    async def release_lock(*args: Any, **kwargs: Any) -> Any:
+        made_by.append(type(asyncio.current_task()))
+        return await release(*args, **kwargs)
+
+    monkeypatch.setattr(process.inner, 'release_lock', release_lock)
+
+    def factory(loop: Any, work: Any, **options: Any) -> Any:
+        return Tagged(work, loop=loop, **options)
+
+    process.call(partial(process.loop.set_task_factory, factory))
+    gate = process.hold('release_lock', 1, 'after')
+    sent = process.send()
+    scene.journal.wait('held', 'endpoint')
+    endpoint.gate.open()
+    scene.journal.wait('held', 'release_lock 1')
+    if times == 2:
+        process.shut_down()
+    gate.open()
+    assert sent.ended.wait(STEP_TIMEOUT)
+    if times == 1:
+        process.shut_down()
+    process.ends()
+    assert made_by == [Tagged] * times and storage.lock() is None
+
+
+@pytest.mark.parametrize('when', ['no-time-at-all', 'no-time-for-the-second', 'cancelled-before-its-first-step'])
+@pytest.mark.parametrize('kind', SYNC_AND_ASYNC)
+def test_cleanup_that_never_starts_leaves_no_coroutine_behind(
+    scene: Scene,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    recwarn: pytest.WarningsRecorder,
+    kind: str,
+    when: str,
+) -> None:
+    if when == 'no-time-at-all':
+        monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0)
+    elif when == 'no-time-for-the-second':  # the first had some left, which is over once the second is made
+        cancelling_as_it_starts(scene, monkeypatch, 1, time_limits_run_out_on_demand(monkeypatch))
+    else:
+        cancelling_as_it_starts(scene, monkeypatch, 2)
+    storage, process, sent, _ = failing(scene, kind)
+    assert sent.ended.wait(STEP_TIMEOUT)
+    process.shut_down()
+    process.ends()
+    assert scene.journal.all('release_lock') == [] and storage.lock() is not None
+    cancelled = when == 'cancelled-before-its-first-step'
+    assert logged(caplog, CLEANUP_CANCELLED) == cancelled
+    assert logged(caplog, 'Idempotency lock cleanup did not finish within') == (not cancelled)
+    del sent.task, sent.error  # its traceback refers to the task of the cleanup
+    gc.collect()
+    assert [str(warning.message) for warning in recwarn if 'never awaited' in str(warning.message)] == []
+
+
+@pytest.mark.parametrize('kind', SYNC_AND_ASYNC)
+def test_release_that_ends_although_its_request_is_cancelled_meanwhile_is_not_tried_again(
+    scene: Scene, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    storage, process, sent, (gate,) = failing(scene, kind, ('release_lock', 1, 'before'))
+    scene.journal.wait('held', 'release_lock 1')
+    process.call(partial(sent.task.cancel, 'cancelled by the server'))
+    assert process.call(lambda: not sent.task.done())
+    gate.open()
+    Cancellation('request').ended(sent)
+    process.shut_down()
+    process.ends()
+    assert scene.journal.all('release_lock') == [('release_lock', 'called'), ('release_lock', 'returned', True)]
+    assert storage.lock() is None and not logged(caplog, 'Could not confirm the release')
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_release_that_is_cancelled_without_its_request_is_tried_once(scene: Scene, kind: str) -> None:
+    storage, process, sent, cancellation, (gate,) = interrupted(scene, kind, 'request', ('release_lock', 1, 'before'))
+    scene.journal.wait('held', 'release_lock 1')
+
+    def cancel_the_others() -> None:
+        for task in asyncio.all_tasks() - process.own - {sent.task}:
+            task.cancel()
+
+    process.call(cancel_the_others)
+    cancellation.ended(sent)
+    assert storage.lock() is not None
+    gate.open()
+    process.shut_down()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == 1
+
+
+@pytest.mark.parametrize('times', [1, 2])
+@pytest.mark.parametrize('kind', KINDS)
+def test_lock_that_was_granted_as_every_task_is_cancelled_is_given_back(scene: Scene, kind: str, times: int) -> None:
+    # The backend has granted the lock, but its reply is on its way: the request never heard of it. Cancelled once more
+    # as it gives the lock back, it tries that again.
+    storage, endpoint = scene.storage(kind), scene.endpoint()
+    process = scene.process(storage, endpoint.plain())
+    reply = process.hold('acquire_lock', 1, 'after')
+    release = process.hold('release_lock', 1)
+    if times == 1:
+        release.open()
+    sent = process.send()
+    scene.journal.wait('held', 'acquire_lock 1')
+    assert storage.lock() is not None
+    lingering = process.linger()
+    process.shut_down()
+    if times == 2:
+        scene.journal.wait('held', 'release_lock 1')
+        process.call(process.cancel_everything)
+    Cancellation('everything').ended(sent)
+    assert storage.lock() is None and endpoint.runs == 0
+    reply.open()
+    release.open()
+    lingering.open()
+    process.ends()
+    assert len(scene.journal.all('release_lock', 'called')) == times
 
 
 # ----------------------------------------------------------------------------------------------- processes of their own

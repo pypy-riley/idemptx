@@ -1023,12 +1023,44 @@ async def _run_cleanup(cleanup: Callable[[], Coroutine[Any, Any, object]], leavi
     that has not started by then never does) and logs that, and a lock still held expires after lock_ttl. An error of
     the cleanup is logged, not raised.
 
+    A cancellation of the request does not reach that task, but asyncio.run cancels every task as the event loop shuts
+    down, so it may interrupt the cleanup together with the request. If the request is cancelled while it waits, and the
+    cleanup ended as cancelled, the request retries it at most once, within what is left of the same time limit; if the
+    retry ends as cancelled too, or no time is left for one, this is logged. It does not matter who ended the cleanup: a
+    backend that raises CancelledError itself, while the request is cancelled, is called again too. Both attempts use
+    the same token, so neither can release or extend another owner's lock. A second successful renewal extends the same
+    owner's lease from the time of that renewal.
+
     If the request is leaving with a cancellation, that one goes on, the same exception: a cancellation that arrives
     during the cleanup would only replace it, and is dropped (the task stays cancelled either way, see
     Task.cancelling()). Otherwise the first cancellation that arrived during the cleanup is raised; if none did, but
     an anyio cancel scope was cancelled meanwhile, its cancellation is taken and raised (see
     _take_pending_cancellation): the request might otherwise send its response without reaching another await at
     which anyio delivers it, so a timeout middleware would not know that its scope caught it.
+    """
+    deadline = time.monotonic() + _CLEANUP_TIMEOUT
+    cancellation, interrupted = await _try_cleanup(cleanup, deadline)
+    if interrupted and cancellation is not None:
+        if time.monotonic() < deadline:
+            _, interrupted = await _try_cleanup(cleanup, deadline)  # a later cancellation adds nothing to the first
+        if interrupted:
+            logger.warning(
+                'Idempotency lock cleanup was cancelled before it finished; a lock still held expires after lock_ttl.'
+            )
+    if isinstance(leaving_with, asyncio.CancelledError):
+        return
+    if cancellation is None:
+        cancellation = await _take_pending_cancellation()
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _try_cleanup(
+    cleanup: Callable[[], Coroutine[Any, Any, object]], deadline: float
+) -> tuple[BaseException | None, bool]:
+    """
+    Runs lock cleanup once, for _run_cleanup, and waits for it until `deadline`. Returns the first cancellation of the
+    request that arrived meanwhile, or None, and whether the cleanup ended as cancelled.
     """
 
     async def logged() -> None:
@@ -1038,7 +1070,7 @@ async def _run_cleanup(cleanup: Callable[[], Coroutine[Any, Any, object]], leavi
             logger.exception('Idempotency lock cleanup failed; the lock will expire after lock_ttl.')
 
     cleaning = _Detached(logged())
-    cancellation = await _wait_shielded(cleaning.task, _CLEANUP_TIMEOUT)
+    cancellation = await _wait_shielded(cleaning.task, deadline - time.monotonic())
     if not cleaning.task.done():
         _abandon(cleaning)
         logger.error(
@@ -1046,12 +1078,8 @@ async def _run_cleanup(cleanup: Callable[[], Coroutine[Any, Any, object]], leavi
             'still held expires after lock_ttl.',
             _CLEANUP_TIMEOUT,
         )
-    if isinstance(leaving_with, asyncio.CancelledError):
-        return
-    if cancellation is None:
-        cancellation = await _take_pending_cancellation()
-    if cancellation is not None:
-        raise cancellation
+        return cancellation, False
+    return cancellation, cleaning.task.cancelled()
 
 
 async def _release_lock(storage_backend: StorageBackend | AsyncStorageBackend, key: str, token: str) -> bool | None:
@@ -1523,7 +1551,7 @@ async def _run_under_lease(
     When asyncio.run cancels every task as the event loop shuts down, it cancels the tasks that the request waits for
     too. As long as the event loop runs, the request then still waits for a plain-function endpoint and refreshes the
     lock meanwhile (see _ThreadRun and _Heartbeat), but a store that is interrupted is not started again (see
-    _store_after_cancellation), and neither is the settling of the lock (see _run_cleanup). The time limits are
+    _store_after_cancellation), and settling the lock is tried twice at most (see _run_cleanup). The time limits are
     those of the request's own waits. asyncio.run waits for the tasks that it cancelled, and may close the loop with
     tasks started later still pending. Other tasks can delay that, and non-daemon worker threads can delay the exit of
     the process.

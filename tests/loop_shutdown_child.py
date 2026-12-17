@@ -44,7 +44,7 @@ class CleanupNeverRuns(decorator._Detached):
 
     def __init__(self, work: Any, *args: Any, **kwargs: Any) -> None:
         super().__init__(work, *args, **kwargs)
-        if work.__qualname__.startswith('_run_cleanup'):
+        if work.__qualname__.startswith('_try_cleanup'):
             report('cleanup cancelled')
             self.task.cancel()
 
