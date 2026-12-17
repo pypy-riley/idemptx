@@ -2226,6 +2226,112 @@ async def test_driver_cancelled_while_a_plain_function_endpoint_runs_stops_renew
     assert b1.result().json() == {'ran': 'b1'} and handler.calls == ['a1', 'b1']
 
 
+def cancel_everything_of(tasks: set[Any]) -> None:
+    """Cancels each of `tasks` once, in one step, as asyncio.run does with every task that is left when it ends."""
+    for task in tasks:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claim', ['kept', 'expired'])
+@pytest.mark.parametrize('source', ['everything', *TWO_SOURCES])
+async def test_driver_whose_every_task_is_cancelled_while_a_plain_function_endpoint_runs_waits_for_the_endpoint(
+    shared: Shared, source: str, claim: str, coalescing_state: Any
+) -> None:
+    # As its event loop shuts down, the tasks that a1 made are cancelled too: that which waits for the thread of its
+    # endpoint, and the heartbeat, which nothing replaces. With another source, a1 alone was cancelled before. The
+    # endpoint goes on, so a1 waits for it, renews nothing, and gives the claim up only once it has returned. If the
+    # claim has expired by then, b1, in another process, has claimed and runs the endpoint, and the RELEASE of a1 leaves
+    # that claim alone. a2, which waits in the same process, gets the response of a1.
+    every_script_loaded(shared)  # each operation is one command
+    handler = Handler('sync')
+    a, b = processes(shared, handler)
+    cancel = TWO_SOURCES[source]() if source in TWO_SOURCES else TWO_SOURCES['task-cancel']()
+    a.install(cancel)
+    beats = Beats(a)
+    watch = Watch(a.wrapper)
+    others = asyncio.all_tasks()
+    a1 = await leading(handler, a, 'a1')
+    await beats.holding()
+    tasks = asyncio.all_tasks() - others
+    a2 = named('a2', a.send())
+    await watch.joined_by('a2')
+    b1 = await following(b, 'b1')
+    driver, heartbeat = flight_of(a).driver, flight_of(a).heartbeat
+    assert {a1, heartbeat.task} < tasks  # and that which waits for the thread
+    sent = commands_of(a)
+    if source in TWO_SOURCES:
+        cancel.cancel('a1', a1)
+        await cancel.issued('a1')
+        await wait_until(lambda: driver.cancelled)
+    cancel_everything_of(tasks)
+    await wait_until(lambda: driver.cancelled and heartbeat.task.done())
+    beats.release()  # the beat that was due comes: nothing renews the claim
+    assert not a1.done() and not a2.done() and 'active' in shared.keys()
+    if claim == 'expired':
+        for name in shared.admin.keys(f'{shared.prefix}coalesce:*'):
+            if key_kind(name) in ('active', 'joined'):
+                shared.admin.delete(name)
+        b_runs = handler.hold('b1')
+        b.polls.release()
+        await wait_for(b_runs.entered)
+    active = shared.keys()['active'][0]
+    assert sent == [] and beats.held == []
+    handler.gates['a1'].open()
+    await ended(a1, a2)
+    if source != 'cancel-scope':  # which may catch its own cancellation, or let that of the task pass
+        await cancel.ended_cancelled(a1)
+    await wait_for_abandoned_tasks()
+    assert a2.result().json() == {'ran': 'a1'}
+    assert sent == ['release'] and a.replies == [('claim', 'owner'), ('release', 'value')]
+    if claim == 'expired':
+        assert shared.keys()['active'][0] == active  # that of b1
+        b_runs.open()
+    else:
+        assert 'active' not in shared.keys()
+        b.polls.release()
+    await ended_in_redis(b1)
+    assert b.sent('poll') == ['lost'] and b.sent('claim') == ['follower', 'owner']
+    assert b1.result().json() == {'ran': 'b1'} and handler.calls == ['a1', 'b1']
+
+
+@pytest.mark.asyncio
+async def test_claim_is_not_renewed_while_an_async_endpoint_cleans_up_once_its_heartbeat_is_cancelled_too(
+    shared: Shared, coalescing_state: Any
+) -> None:
+    # A request that is cancelled alone renews its claim until its async endpoint has cleaned up (see
+    # test_driver_whose_async_endpoint_cleans_up_once_cancelled_renews_its_claim_until_the_cancellation_comes_out). As
+    # its event loop shuts down, its heartbeat is cancelled too, and the claim may expire meanwhile.
+    every_script_loaded(shared)  # each operation is one command
+    entered, cleaning_up, cleaned_up = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def clean_up() -> None:
+        cleaning_up.set()
+        await cleaned_up.wait()
+
+    endpoint, calls = held_until_cancelled(entered, clean_up)
+    a = Process(shared, endpoint)
+    beats = Beats(a)
+    others = asyncio.all_tasks()
+    a1 = named('a1', a.send())
+    await wait_for(entered)
+    await beats.holding()
+    tasks = asyncio.all_tasks() - others
+    heartbeat, ended_its_callbacks = flight_of(a).heartbeat, asyncio.Event()
+    heartbeat.task.add_done_callback(lambda _: ended_its_callbacks.set())  # runs after those that were added before
+    sent = commands_of(a)
+    cancel_everything_of(tasks)
+    await wait_for(cleaning_up)
+    await wait_for(ended_its_callbacks)
+    assert asyncio.all_tasks() - others == {a1}  # nothing took the place of the heartbeat
+    beats.release()
+    assert sent == [] and 'active' in shared.keys()
+    cleaned_up.set()
+    await ended(a1)
+    await wait_for_abandoned_tasks()
+    assert a1.cancelled() and sent == ['release'] and 'active' not in shared.keys() and calls == ['a1']
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scripts', ['loaded', 'refresh-not-loaded'])
 @pytest.mark.parametrize('held', ['command', 'reply'])

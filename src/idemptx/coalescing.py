@@ -28,8 +28,12 @@ _RedisOps.run, _Coalescer._cancelled and _Coalescer._finalize). A cancellation t
 is seen before the request goes on, whether it has reached the request yet or not, and, for an async endpoint, which
 runs in the request's task, once it comes out of the endpoint; an endpoint that cancels its own task and returns, or
 turns the cancellation into another exception, is handled as what it returns or raises. The heartbeat runs in a task of
-its own, which the cancellation does not reach: it stops once the request sees the cancellation, and a REFRESH that it
-starts before then, or the SCRIPT LOAD of one, can still reach Redis (see _Coalescer._stop_heartbeat).
+its own, which a cancellation of the request does not reach: it stops once the request sees the cancellation, and a
+REFRESH that it starts before then, or the SCRIPT LOAD of one, can still reach Redis (see _Coalescer._stop_heartbeat).
+Once a cancelled driver stops renewing a plain-function endpoint's claim, the claim may expire before the endpoint
+returns. If shutdown of the event loop cancels the heartbeat, no task replaces it. Unless released or closed sooner, the
+claim expires _REDIS_LEASE seconds after the last successful claim or renewal, including a renewal already in transit
+that succeeds later.
 """
 
 import asyncio
@@ -1358,7 +1362,9 @@ class _Coalescer:
         request that drives it: handing the drive role on does not stop it, but a driver cancelled while a
         plain-function endpoint runs does (see _cancelled), or while it closes the flight, which nobody can take on then
         (see _finalize), once it sees the cancellation: a refresh that it starts before then can still reach Redis (see
-        _stop_heartbeat).
+        _stop_heartbeat). If shutdown of the event loop cancels this task, no task replaces it, unlike the heartbeat of
+        an idempotency lock: unless released or closed sooner, the claim expires _REDIS_LEASE seconds after the last
+        successful claim or renewal, including a renewal already in transit that succeeds later.
         """
         ops = cast(_RedisOps, flight.ops)
         hooks = self.hooks
@@ -1445,11 +1451,11 @@ class _Coalescer:
         more (see _cancelled and _finalize).
 
         This happens once the driver sees its cancellation, not the moment the cancellation is issued: the heartbeat
-        runs in a task of its own, which the cancellation does not reach, and which may run first, when the driver's
-        wait was over already as the cancellation came. A REFRESH that the heartbeat started before then, or the SCRIPT
-        LOAD of its next step, can still reach Redis, and a REFRESH that runs while the claim is still held renews it.
-        This is an accepted boundary, which harms nobody: the driver then releases the generation, or closes it, as it
-        would have, and the processes that joined it claim again, or get its outcome.
+        runs in a task of its own, which a cancellation of the driver does not reach, and which may run first, when the
+        driver's wait was over already as the cancellation came. A REFRESH that the heartbeat started before then, or
+        the SCRIPT LOAD of its next step, can still reach Redis, and a REFRESH that runs while the claim is still held
+        renews it. This is an accepted boundary, which harms nobody: the driver then releases the generation, or closes
+        it, as it would have, and the processes that joined it claim again, or get its outcome.
         """
         if flight.heartbeat is not None:
             _abandon(flight.heartbeat)
