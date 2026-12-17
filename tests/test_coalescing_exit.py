@@ -2,12 +2,12 @@
 An application with @coalesce on a Redis backend exits, whatever its requests were doing as its event loop ended: no
 thread that @coalesce started is left waiting for something that only the event loop could tell it.
 
-Each test runs tests/coalescing_exit_child.py in a process of its own, which says what happens, in order, and waits for
-it to exit, for EXIT_TIMEOUT at most: one that does not is ended, and the test shows the stack of each of its threads.
-With a sync backend on an event loop in a thread that is not a daemon, one Redis operation is held until the test has
-read that the loop has closed, and then let go. Two cases to compare with go otherwise: in a daemon thread, the
-operation is never let go, and the loop does not close; with an async backend, the operation returns before the loop
-closes.
+The process exit tests in this file each run tests/coalescing_exit_child.py in a separate process. With a sync backend
+and a non-daemon event loop thread, the parent lets a Redis operation return only after the loop has closed. With a
+daemon thread, the process exits while the operation is still blocked. With an async backend, the operation returns
+before the loop closes. If a child misses the 30-second deadline, the parent ends it and reports its thread stacks. A
+separate test simulates a failure to start the reader thread and checks that cleanup kills the child and removes its
+Redis keys.
 """
 
 import contextlib

@@ -48,9 +48,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   does not answer. And the claim of a run may still be in Redis once the process has exited: other processes whose
   requests wait for that run then claim it only once the claim has expired. See *The client* in
   [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods).
-- A `KeyboardInterrupt` or `SystemExit` that code of the application raised in a call of `@coalesce` to a sync
-  `RedisBackend`, such as a response callback or a credential provider that it gave redis-py, was raised a second time
-  as the event loop ended, which could keep other tasks from finishing their clean-up. It is now raised once.
+- If a sync Redis call made by `@coalesce` raised `KeyboardInterrupt` or `SystemExit` while a request was waiting for
+  it, the request could raise the same exception again during event loop shutdown and interrupt the cleanup of other
+  tasks. The request no longer raises the exception a second time when it is cancelled during shutdown.
 
 ## [0.5.2] - 2026-12-17
 

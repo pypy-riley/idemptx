@@ -330,19 +330,20 @@ that prove them under concurrency:
   network through `tests/redis_fault_proxy.py`, a proxy for tests only that listens on 127.0.0.1) and
   `tests/test_coalescing_processes.py` (real processes, with a real Redis only), with the helpers of
   `tests/coalescing_redis_helpers.py`; and that a process exits in `tests/test_coalescing_exit.py`, which runs
-  `tests/coalescing_exit_child.py` in a process of its own, with a limit of time, and, with a sync backend and a loop in
-  a thread that is not a daemon, holds one operation until the event loop has closed. They order every step with events,
-  gates and the hooks of `_Hooks`, never with `sleep`; run each case with an `async def` and a plain `def` endpoint, and
-  with both cancellation sources (and `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter
-  of a real Redis (the `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and
-  what a server without scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of
-  each test that no group of requests, slot or abandoned task is left over: what a flight sends once it closed runs in
-  the background, so wait for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still
-  end: a fixture that processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that
-  the test left, waits for what is sent in the background, and fails a test that passed but left a request; and a step
-  that swallows cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes.
-  Count the commands of a client with the proxy, never from the server's `INFO`, which counts those of every other
-  client too, such as a health check's PING.
+  `tests/coalescing_exit_child.py` in a process of its own, with a limit of time: in its process exit tests with a sync
+  backend and a loop in a thread that is not a daemon, that process holds one operation until the event loop has closed,
+  whereas a separate test of the cleanup kills it on purpose. They order every step with events, gates and the hooks of
+  `_Hooks`, never with `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation
+  sources (and `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
+  `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
+  scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of each test that no group
+  of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
+  for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
+  processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that the test left,
+  waits for what is sent in the background, and fails a test that passed but left a request; and a step that swallows
+  cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes. Count the
+  commands of a client with the proxy, never from the server's `INFO`, which counts those of every other client too,
+  such as a health check's PING.
 
 ## Code style
 

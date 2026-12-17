@@ -8,8 +8,9 @@ Redis, until the parent lets it go. The event loop ends, as that of an applicati
 request with it, only once the operation is held, and the parent lets the operation go only once it read that the loop
 has closed. Two cases go otherwise. With the loop in a daemon thread, the main thread ends once the operation is held,
 the loop goes on, and the parent lets nothing go. With an async backend, whose operation cannot outlive its loop,
-nothing is held: the request ends once Redis has answered. In each case, 'atexit' is written by a function that Python
-calls once it has waited for its threads. The process has no time limit of its own: the parent has one.
+nothing is held: the request ends once Redis has answered. On normal exit, an atexit callback reports that Python has
+finished waiting for non-daemon threads. The reader startup failure test deliberately kills the child without waiting
+for that callback. The process has no time limit of its own: the parent has one.
 """
 
 import asyncio
