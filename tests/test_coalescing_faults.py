@@ -482,9 +482,10 @@ async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
     try:
         yield made
     finally:
-        await stop_requests()
-        await wait_for_abandoned_tasks()
-        await made.close()
+        try:
+            await stop_requests(coalescing_state)
+        finally:
+            await made.close()
 
 
 def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
@@ -1027,8 +1028,7 @@ async def real(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
             for name, script in _SCRIPTS.items():  # so that each operation is one command, EVALSHA
                 made.admin.script_load(script)
             yield made
-            await stop_requests()
-            await wait_for_abandoned_tasks()
+            await stop_requests(coalescing_state)
     finally:
         await made.close()
 

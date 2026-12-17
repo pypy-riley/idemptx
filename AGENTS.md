@@ -320,10 +320,11 @@ that prove them under concurrency:
   scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of each test that no group
   of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
   for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
-  processes share a Redis through calls `stop_requests` before that wait, and a step that swallows cancellations
-  swallows one only, or is let go in a `finally`: the event loop waits for it as it closes. Count the commands of a
-  client with the proxy, never from the server's `INFO`, which counts those of every other client too, such as a health
-  check's PING.
+  processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that the test left,
+  waits for what is sent in the background, and fails a test that passed but left a request; and a step that swallows
+  cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes. Count the
+  commands of a client with the proxy, never from the server's `INFO`, which counts those of every other client too,
+  such as a health check's PING.
 
 ## Code style
 

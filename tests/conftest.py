@@ -34,6 +34,9 @@ BACKENDS = ['memory', 'redis', 'async-redis']
 if REDIS_URL:
     BACKENDS += ['real-redis', 'real-async-redis']
 
+# Whether the body of a test failed, for what its fixtures check once it has ended.
+TEST_FAILED = pytest.StashKey[bool]()
+
 
 def pytest_configure(config):
     if not REQUIRE_REAL_REDIS:
@@ -50,6 +53,14 @@ def pytest_configure(config):
         raise pytest.UsageError(
             f'IDEMPTX_REQUIRE_REAL_REDIS is set, but no Redis server answers at IDEMPTX_TEST_REDIS_URL: {exc}'
         ) from exc
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.when == 'call':
+        item.stash[TEST_FAILED] = report.failed
+    return report
 
 
 @pytest_asyncio.fixture(params=BACKENDS)
@@ -119,14 +130,16 @@ async def async_client(app, backend):
 
 
 @pytest.fixture
-def coalescing_state(monkeypatch):
+def coalescing_state(request, monkeypatch):
     """
     Tracks the registries and flights of @coalesce during a test, and checks at its end that every flight was closed and
     unregistered exactly once, that no registry still holds a flight or a place, that no task that a request stopped
     waiting for is left, and that asyncio handed nothing to an event loop's exception handler (an exception never
     retrieved, a callback that failed, such as one that set a Future twice, or a task destroyed while pending).
+    `test_failed()` says, once the body of the test has ended, whether it failed (see stop_requests).
     """
     state = SimpleNamespace(registries=[], flights=[], unregistered=Counter(), loop_errors=[])
+    state.test_failed = lambda: request.node.stash.get(TEST_FAILED, False)
     create_registry = coalescing._Registry.__init__
     register = coalescing._Registry.register
     unregister = coalescing._Registry.unregister

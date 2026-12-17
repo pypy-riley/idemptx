@@ -72,9 +72,10 @@ async def shared(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     try:
         yield made
     finally:
-        await stop_requests()
-        await wait_for_abandoned_tasks()
-        await made.close()
+        try:
+            await stop_requests(coalescing_state)
+        finally:
+            await made.close()
 
 
 def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
@@ -1583,9 +1584,10 @@ async def scriptless(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
     try:
         yield made
     finally:
-        await stop_requests()
-        await wait_for_abandoned_tasks()
-        await made.close()
+        try:
+            await stop_requests(coalescing_state)
+        finally:
+            await made.close()
 
 
 def scripts_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
