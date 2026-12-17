@@ -9,6 +9,8 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-17
+
 ### Changed
 
 - The README is shorter: its reference sections are now pages of [`docs/`](docs/README.md), with their text unchanged.
@@ -25,11 +27,11 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   server settings matter, and what the lock does not guarantee. The translations of the README cover the README only:
   the pages of `docs/` are in English, and each translation marks its links to them as English. The source
   distribution includes the pages of `docs/`, and the package's documentation link, which PyPI shows, now leads to
-  them instead of the README.
+  them instead of the README (#37, #38).
 - The pages of `docs/`, the docstrings and the payments example now state the conditions of some sentences that promised
   more than idemptx does, such as when the requests that wait for a `@coalesce` run get its response, when a Redis
   failure gives a `500`, and what keeps a payment from being charged twice. They also give the values that the options
-  of `@coalesce` accept. Nothing changes in how idemptx behaves.
+  of `@coalesce` accept. Nothing changes in how idemptx behaves (#41).
 
 ### Fixed
 
@@ -41,7 +43,7 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   ports of outgoing connections (by default 32768 to 60999 on Linux, 49152 to 65535 on macOS), while nothing listens on
   one of the addresses it tries: `redis://localhost:56379` with a Redis, a container port or a tunnel that listens on
   `127.0.0.1` only, for example, since `localhost` usually stands for `::1` as well. A Redis on another host, or on port
-  6379 with the default ranges, is not affected.
+  6379 with the default ranges, is not affected (#39).
   - On such a connection, the Lua scripts that refresh the lock, release it and store the response reported success
     although nothing had reached Redis, and taking the lock reported that another request held it. When the client's
     pool held such a connection next to ones to Redis, the endpoint could run twice for the same `Idempotency-Key`: a
@@ -63,19 +65,42 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
     connections, though not all. Then restart the processes, or create the client's connection pool again: idemptx does
     not remove a connection from the pool. See *What is at the other end must be Redis* in
     [docs/redis-compatibility.md](docs/redis-compatibility.md).
-  - **Before you upgrade, check the response callbacks that your application sets on the client that it gives to
-    idemptx** (`set_response_callback()`). Some that worked with 0.5.1 now make the operation raise
-    `redis.InvalidResponse`, those that make:
-    - a bool of the reply to `SET`, which turns the `None` for a lock that is taken (`NX`) into `False`;
-    - a bool of the reply to `EVALSHA`, `DEL` or `EXISTS`;
-    - the integer `1` of a `WATCH` or a `SET` that succeeded;
-    - a `bytearray` of the reply to `GET`;
-    - a value of a subclass of a built-in type, such as an `int` or a `str` of your own, of the reply to any command of
-      these backends.
+  - A response callback that your application sets on the client (`set_response_callback()`) can now make an operation
+    raise `redis.InvalidResponse`: see [Upgrading from 0.5.1](#upgrading-from-051) before you upgrade.
 
-    Remove these conversions from the client that idemptx uses, or give idemptx a client of its own. A callback may
-    return what redis-py's own callback returns, or the reply as Redis sent it, so the `0` and `1` of `PEXPIRE` still
-    work. [docs/redis-compatibility.md](docs/redis-compatibility.md) lists the accepted values (*Response callbacks*).
+### Upgrading from 0.5.1
+
+Most applications need no change to their code or configuration: the public API, the options and their defaults, the
+backend interface and the dependencies are those of 0.5.1, and so are the supported versions: Python 3.10 and later,
+redis-py `>=4.5.5,<9` and FastAPI 0.110.1 and later. 0.5.2 changes only what `RedisBackend` and `AsyncRedisBackend`
+accept from redis-py as the result of their operations; `InMemoryBackend` and `@coalesce` behave as in 0.5.1. The
+exception is an application that changes what its Redis client returns:
+
+**Before you upgrade, check the response callbacks that your application sets on the client that it gives to idemptx**
+(`set_response_callback()`). Some that worked with 0.5.1 now make the operation raise `redis.InvalidResponse`, those
+that make:
+
+- a bool of the reply to `SET`, which turns the `None` for a lock that is taken (`NX`) into `False`;
+- a bool of the reply to `EVALSHA`, `DEL` or `EXISTS`;
+- the integer `1` of a `WATCH` or a `SET` that succeeded;
+- a `bytearray` of the reply to `GET`;
+- a value of a subclass of a built-in type, such as an `int` or a `str` of your own, of the reply to any command of
+  these backends.
+
+Remove these conversions from the client that idemptx uses, or give idemptx a client of its own. A callback may return
+what redis-py's own callback returns, or the reply as Redis sent it, so the `0` and `1` of `PEXPIRE` still work.
+[docs/redis-compatibility.md](docs/redis-compatibility.md) lists the accepted values (*Response callbacks*). A subclass,
+a wrapper or a mock of a Redis client must return these values too.
+
+0.5.2 computes the same storage keys and signatures as 0.5.1 and uses the same Redis key names, cache records and Lua
+scripts, those of `@coalesce` included, so it replays the responses that 0.5.1 stored, and instances that run 0.5.1
+and 0.5.2 can serve the same requests at the same time, as during a rolling deploy. The instances that still run 0.5.1,
+though, keep the problem fixed above until they are replaced: one whose client holds a connection to something other
+than Redis can still lose a response, or let its lock expire while the endpoint runs, and a retry, served by either
+version, can then run the endpoint again.
+
+If you upgrade from a version before 0.5.1, read [Upgrading from 0.5.0](#upgrading-from-050) as well, which also says
+what to read when you upgrade from 0.4.x or 0.3.x.
 
 ## [0.5.1] - 2026-12-16
 
@@ -772,7 +797,8 @@ Besides the changes since 0.3.0rc2:
   (#15).
 - CI tests Python 3.14 and 3.15 (#12).
 
-[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/pypy-riley/idemptx/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/pypy-riley/idemptx/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/pypy-riley/idemptx/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.5.0
 [0.4.1]: https://github.com/pypy-riley/idemptx/compare/v0.4.0...v0.4.1
