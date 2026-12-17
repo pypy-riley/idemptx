@@ -265,10 +265,10 @@ async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, m
     return await _maybe_await(result)
 
 
-async def _run_in_backend_thread(func: Callable[[], Any], *, limiter: '_BackendLimiter | None' = None) -> Any:
+async def _run_in_backend_thread(func: Callable[[], Any]) -> Any:
     """
-    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of `limiter`, by default the backend
-    limiter (see _backend_limiter), until `func` returns, and returns its result.
+    Runs `func` in a worker thread with anyio.to_thread.run_sync, holding a token of the backend limiter (see
+    _backend_limiter) until `func` returns, and returns its result.
 
     anyio.to_thread.run_sync gives its limiter's token back as soon as it stops waiting, which a native Task.cancel()
     makes it do although the thread still runs `func`: a thread cannot be interrupted. A backend that stalls would then
@@ -279,7 +279,7 @@ async def _run_in_backend_thread(func: Callable[[], Any], *, limiter: '_BackendL
     If the current task runs work that its request may stop (see _Detached), the call is registered with it until it
     ends (see _DetachedState), so that stopping the work drops the call at once if it has not started.
     """
-    call = _BackendCall(func, _backend_limiter() if limiter is None else limiter)
+    call = _BackendCall(func, _backend_limiter())
     work = _current_detached.get()
     if work is not None:
         work.calls.add(call)
@@ -298,7 +298,8 @@ class _BackendCall:
     back, or, if the call is still running in its thread, has the thread give it back once the call has returned. A
     call that is dropped before its thread starts it never starts: run_sync stopped waiting for it, or the work that
     made it was stopped (see _Detached.stop). A plain-function key_scope call is made the same way, with the key_scope
-    limiter (see _run_key_scope_in_thread).
+    limiter (see _run_key_scope_in_thread), and @coalesce enters it around a call that it runs in a thread of its own,
+    with a limiter of its own (see idemptx.coalescing._run_in_own_thread).
     """
 
     def __init__(self, func: Callable[[], Any], limiter: _BackendLimiter) -> None:

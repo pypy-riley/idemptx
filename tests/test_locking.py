@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 import fakeredis
 import pytest
@@ -2586,6 +2587,21 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
     await wait_until(lambda: limiter.borrowed_tokens == 0)  # the writes gave their threads back once they returned
 
     assert backend.refreshes == {first: 2, second: 1}  # confirming and holding; the second hold never started
+
+
+@pytest.mark.asyncio
+async def test_sync_backend_can_use_anyio_from_thread():
+    # The calls of a sync backend run in anyio's worker threads: an application's own backend, or a credential provider
+    # or a response callback that it gives redis-py, may run something on the event loop from there.
+    class FromThreadBackend(InMemoryBackend):
+        def get(self, key):
+            loops.append(anyio.from_thread.run_sync(asyncio.get_running_loop))
+            return super().get(key)
+
+    loops = []
+    async with client_for(build_app(FromThreadBackend(), Handler())) as client:
+        assert status(await asyncio.wait_for(send(client, 'a'), STEP_TIMEOUT)) == 'new'
+    assert loops and set(loops) == {asyncio.get_running_loop()}
 
 
 @pytest.mark.asyncio

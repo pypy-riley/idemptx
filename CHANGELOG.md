@@ -14,6 +14,43 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - [docs/coalescing.md](docs/coalescing.md#freshness-and-scope) no longer says that a response of `@coalesce` is at most
   one run of the endpoint old: newer runs may start and end while a request waits for its response. Nothing changes in
   how idemptx behaves.
+- The calls that `@coalesce` makes to a sync `RedisBackend` no longer run in AnyIO's worker threads, but each in a new
+  thread (see *Fixed*). This matters to an application whose own code runs in these calls, such as a credential provider
+  or a response callback that it gave redis-py, if that code relies on the worker thread. `anyio.from_thread.run` and
+  `run_sync` without a `token`, and `anyio.from_thread.check_cancelled`, now raise a `RuntimeError` there (with AnyIO
+  4.11 to 4.16, its subclass `NoEventLoopError`), and what the code keeps in a `threading.local` is not there in the
+  next call. An error that it does not catch makes no request fail: it is handled as any other failure of the Redis
+  operation that it was raised in. If that is a claim or a poll, a warning says `Redis of a RedisBackend failed
+  (error)`, and requests are coalesced within each event loop only for 5 seconds; if it is another, such as the one that
+  closes a run, neither happens. Use code that needs no event loop there, or `asyncio.run`, or, to run a coroutine on
+  the event loop of the application, `asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a
+  timeout, which does not cancel the coroutine; once the loop has closed, `run_coroutine_threadsafe` itself raises a
+  `RuntimeError`. `@idempotent` is not affected: its calls to a sync backend still run in AnyIO's worker threads.
+
+### Fixed
+
+- A process with `@coalesce` on a sync `RedisBackend` could stay alive for ever once its event loop had ended, since
+  0.5.0. The request concerned has no `Idempotency-Key`, and still runs as the event loop ends and cancels it. What
+  `@coalesce` then sent to Redis, usually to release the claim of the run, could leave a worker thread that nothing told
+  to end, and Python waits for its threads as it exits. `@idempotent` above `@coalesce` was affected for requests without
+  a key; `@idempotent` alone, and `@coalesce` with an `AsyncRedisBackend`, an `InMemoryBackend` or no backend, were not.
+  It was seen:
+  - with Uvicorn, after Ctrl+C twice, or after one when `--timeout-graceful-shutdown` ran out while a plain `def`
+    endpoint was running; and when Uvicorn was process 1 of a container, after a `docker stop`, if that time ran out in
+    the same way: the container was then killed at the end of its own grace period;
+  - in a script or a pytest test that ended its event loop with a request in progress, most often when something in the
+    application, such as a `BaseHTTPMiddleware` or the clean-up of a dependency, still awaited as the request was
+    cancelled.
+
+  Each call that `@coalesce` makes to a sync `RedisBackend` now runs in a thread that ends with it. Two things are still
+  not guaranteed. A process whose event loop does not run in a daemon thread waits, as it exits, for the calls to Redis
+  that have started: without a `socket_timeout` on the client, and a limit on its retries, that may be for ever if Redis
+  does not answer. And the claim of a run may still be in Redis once the process has exited: other processes whose
+  requests wait for that run then claim it only once the claim has expired. See *The client* in
+  [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods).
+- If a sync Redis call made by `@coalesce` raised `KeyboardInterrupt` or `SystemExit` while a request was waiting for
+  it, the request could raise the same exception again during event loop shutdown and interrupt the cleanup of other
+  tasks. The request no longer raises the exception a second time when it is cancelled during shutdown.
 
 ## [0.5.2] - 2026-12-17
 
