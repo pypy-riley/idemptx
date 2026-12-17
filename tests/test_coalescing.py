@@ -1869,14 +1869,15 @@ async def test_hand_out_that_outlives_its_time_limit_is_abandoned_and_changes_no
     async def stalls_until_resumed(flight):
         if REQUEST_NAME.get() != 'a':
             return
-        while not resume.is_set():
-            try:
-                await resume.wait()
-            except asyncio.CancelledError:
-                stopped.set()
-                if when_stopped == 'gives-in':
-                    raise
-                # else swallows the stop, as code that cleans up after a cancellation may
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            stopped.set()
+            if when_stopped == 'gives-in':
+                raise
+            # Else swallows the stop, as code that cleans up after a cancellation may. It ends if it is cancelled again, as
+            # the event loop of a test that failed closes.
+            await resume.wait()
 
     hooks_of(wrapper).before_seal = stalls_until_resumed
     gate_a, gate_c = handler.hold('a'), handler.hold('c')
