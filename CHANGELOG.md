@@ -51,6 +51,25 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - If a sync Redis call made by `@coalesce` raised `KeyboardInterrupt` or `SystemExit` while a request was waiting for
   it, the request could raise the same exception again during event loop shutdown and interrupt the cleanup of other
   tasks. The request no longer raises the exception a second time when it is cancelled during shutdown.
+- A plain `def` endpoint could run twice at the same time for one `Idempotency-Key` if the event loop shut down while it
+  ran: the request released its lock although the endpoint went on in its worker thread, and a retry sent to another
+  process ran it again. It was seen with Uvicorn, when `--timeout-graceful-shutdown` ran out, after Ctrl+C or, when
+  Uvicorn was process 1 of a container, after a `docker stop`; and, with uvloop, after Ctrl+C twice. As long as the
+  event loop runs, the request now waits for the endpoint to return, tries to keep its lock meanwhile, and then tries to
+  store the response.
+
+  Shutdown may take longer as a result. If Redis does not answer, the request waits up to 10 seconds once the endpoint
+  has returned, where it waited up to 5, so leave time for both in the grace period of your deployment; with Uvicorn, it
+  may take one more Ctrl+C to end the process at once. `@coalesce` waits for a plain `def` endpoint in the same way. See
+  [Lock and concurrency](docs/advanced-usage.md#lock-and-concurrency), also for an endpoint that returns an awaitable
+  and for a process that ends sooner, and [docs/coalescing.md](docs/coalescing.md#across-workers-and-pods).
+- A lock could stay until `lock_ttl` had passed, and retries get `409`, although its request was over, if the event loop
+  shut down while the request was releasing it. It was seen with Uvicorn, when `--timeout-graceful-shutdown` ran out
+  while an `async def` endpoint ran. If shutdown interrupts both the request and its lock cleanup, the request now
+  retries the cleanup at most once, within the same 5 seconds: see
+  [Storage failures](docs/advanced-usage.md#storage-failures).
+- If a refresh of the lock ended with a `CancelledError` while the request still needed the lock, the refreshes stopped
+  without a message. The request now logs a warning and tries again at the next interval.
 
 ## [0.5.2] - 2026-12-17
 

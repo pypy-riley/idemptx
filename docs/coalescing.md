@@ -162,8 +162,11 @@ async def rates(request: Request) -> Response:
 - **A plain `def` endpoint** cannot be interrupted in its worker thread: a request cancelled once the thread has started
   waits for the endpoint to return, hands its response out to the requests waiting for it (within 5 seconds; past that,
   they run the endpoint themselves), and only then ends. With a Redis `storage_backend`, the response goes to the
-  requests of its worker only: see *When Redis fails or is slow*. A request whose deadline passes while it waits for a
-  worker thread, before the endpoint started, does not start it: it hands the run on and runs the endpoint itself.
+  requests of its worker only: see *When Redis fails or is slow*. The request waits for the endpoint in the same way
+  when the event loop shuts down and cancels every task, but then does not await an awaitable that the endpoint returns
+  after that (see [Lock and concurrency](advanced-usage.md#lock-and-concurrency)). A request whose deadline passes while
+  it waits for a worker thread, before the endpoint started, does not start it: it hands the run on and runs the
+  endpoint itself.
 - **`max_in_flight`** (default `1024`, per endpoint and event loop; an integer > 0, or `None` for no limit) is how many
   different keys may be coalesced at once, a group of requests that is still handing its response out included. A
   request with another key then runs the endpoint by itself; requests with a key that is coalesced already always wait.
@@ -360,25 +363,28 @@ needs, that this task starts in between can still reach Redis, and renew the cla
 closes, as it would have; the processes whose requests wait for the run claim it again, or get its response. An
 `async def` endpoint runs in the request's own task: a cancellation goes into the endpoint's code, and idemptx sees it
 only once it comes out of the endpoint; until then, the endpoint still runs, a clean-up in a `finally` block say, and
-its claim is renewed as usual. Two cases are left as they are: an endpoint that cancels its own task and then returns
-normally, whose run may still be closed and published, and an endpoint that catches the cancellation and raises another
-exception, such as an `HTTPException`, which is all idemptx sees, and which it handles as any exception of the endpoint
-(a cancellation of an anyio cancel scope that is still pending is taken before the run is closed). A plain `def`
-endpoint that a cancelled request was running goes on to its end, and its response still goes to the requests of its
-group in its worker, but not to other processes: its run is neither closed nor published, its claim is no longer
-renewed, and it is released once the endpoint returned, if it has not expired by then. The processes whose requests
-waited for it claim it again once it expired or was released, whichever comes first: another worker may then run the
-endpoint while the cancelled request is still running it. A command already handed to redis-py is the client's: it goes
-out on a connection of the client's pool, may be sent again as the client's `retry` settings say, and may reach Redis
-after the request gave up on it, which the scripts allow for (a claim that comes late starts a new run, never one that
-closed, and a write of an owner whose run ended changes nothing). A claim or a poll that fails or takes too long opens a
-circuit breaker, which keeps new claims and polls from Redis for 5 seconds (a warning is logged as it opens, and an info
-message as it closes again), and lets one through to probe Redis after that. What a run sends to renew, close, publish
-or release its claim never opens it, and still goes to Redis while it is open, so that the processes that wait for the
-run stop waiting. A process that dies while it runs the endpoint stops renewing its claim, which it renews every second:
-3 seconds after the last renewal that reaches Redis, which may be one still on its way as the process died, the claim
-expires, and a process whose requests waited claims the run, and runs the endpoint. A group of requests tries to claim a
-run in Redis 3 times at most; after that, it runs the endpoint within its worker.
+its claim is renewed as usual. If shutdown of the event loop cancels the task that renews the claim, no task replaces
+it. Unless released or closed sooner, the claim then expires 3 seconds after the last successful claim or renewal,
+including a renewal already in transit that succeeds later. Two cases are left as they are: an endpoint that cancels its
+own task and then returns normally, whose run may still be closed and published, and an endpoint that catches the
+cancellation and raises another exception, such as an `HTTPException`, which is all idemptx sees, and which it handles
+as any exception of the endpoint (a cancellation of an anyio cancel scope that is still pending is taken before the run
+is closed). A plain `def` endpoint that a cancelled request was running goes on to its end, and its response still goes
+to the requests of its group in its worker, but not to other processes: its run is neither closed nor published, its
+claim is no longer renewed, so it may expire before the endpoint returns, and idemptx tries to release it once the
+endpoint has returned. The processes whose requests waited for it claim it again once it expired or was released,
+whichever comes first: another worker may then run the endpoint while the cancelled request is still running it. A
+command already handed to redis-py is the client's: it goes out on a connection of the client's pool, may be sent again
+as the client's `retry` settings say, and may reach Redis after the request gave up on it, which the scripts allow for
+(a claim that comes late starts a new run, never one that closed, and a write of an owner whose run ended changes
+nothing). A claim or a poll that fails or takes too long opens a circuit breaker, which keeps new claims and polls from
+Redis for 5 seconds (a warning is logged as it opens, and an info message as it closes again), and lets one through to
+probe Redis after that. What a run sends to renew, close, publish or release its claim never opens it, and still goes to
+Redis while it is open, so that the processes that wait for the run stop waiting. A process that dies while it runs the
+endpoint stops renewing its claim, which it renews every second: 3 seconds after the last renewal that reaches Redis,
+which may be one still on its way as the process died, the claim expires, and a process whose requests waited claims the
+run, and runs the endpoint. A group of requests tries to claim a run in Redis 3 times at most; after that, it runs the
+endpoint within its worker.
 
 **The client.** Give the client of a sync `RedisBackend` a `socket_timeout`: each event loop has at most 40 of these
 calls in progress at once, and a call to a Redis that stops answering is one of them until it times out. A warning is

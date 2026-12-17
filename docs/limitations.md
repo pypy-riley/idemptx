@@ -31,6 +31,9 @@ tokens checked by that system.
   unreachable, or the refreshes fail for another reason (see [Storage failures](advanced-usage.md#storage-failures)),
   for longer than the lock has left to live, when something else deletes the lock, or when the process stalls (a long
   pause, a blocked event loop, a stalled Redis connection) for longer than it can refresh the lease.
+  It also happens when the event loop is stopped or closed by force while a plain `def` endpoint still runs in its
+  worker thread, if the endpoint then runs for longer than the lock has left to live: nothing refreshes the lock any
+  more.
   What idemptx logs depends on what the request sees. When a refresh finds that the request no longer holds the lock, it
   logs `Lost idempotency lock ...`, and the refreshes stop. When the refreshes raise instead, it logs
   `Failed to refresh idempotency lock ...` for each, which does not say whether the lock is still there; if the lock
@@ -38,6 +41,13 @@ tokens checked by that system.
   `Idempotency lock ... was lost while the handler ran ...`. In both cases, the request does not store its response
   while another request holds the lock or has stored one. To keep Redis from evicting locks, see *Memory limit and
   eviction* under [Redis Compatibility](redis-compatibility.md#-redis-compatibility).
+- **The lock does not cover work that the endpoint does not wait for.** A task or a thread that an endpoint starts, and
+  that still runs once the endpoint has ended, may overlap with a retry. This includes a thread that an `async def`
+  endpoint waits for when the request is cancelled: the server's `Task.cancel()` can interrupt that wait, e.g. of
+  `await run_in_threadpool(...)`, and the request then tries to release the lock while the thread may still run. (A
+  cancel scope of anyio does not interrupt `run_in_threadpool`.) For a plain `def` endpoint, the request tries to keep
+  the lock while the function runs and may keep it longer while storing the response or handling a storage failure. This
+  does not protect work that outlives the request.
 - **The last check before the endpoint starts is local.** A request confirms its lock with the backend before it
   starts the endpoint. A plain `def` endpoint that then waits for a worker thread is checked again when it gets one,
   but only against what the request knows itself: when its last refresh succeeded, and whether a refresh found the
@@ -49,7 +59,9 @@ tokens checked by that system.
 - **A lost reply leaves the outcome unknown.** A cache write or a release that raises, or that reports it changed
   nothing, does not prove that nothing was changed: the response may be stored, or the lock released, by the command
   whose reply was lost. Releasing or holding the lock when a request ends is best effort, and the request waits for
-  it at most 5 seconds.
+  it at most 5 seconds. If the request still holds the lock after that, or if the process ends first, a retry may get
+  `409`, or wait if `wait_timeout` is set, until the lock expires. A command that was sent already may still take effect
+  later.
 - **`key_ttl` counts from the last successful write.** If a Redis client retries a cache write whose reply was lost,
   and the retry reaches Redis after the response that the first attempt stored has expired, it stores the response
   again for a full `key_ttl`, unless another request holds the key or has stored a response by then. That only takes

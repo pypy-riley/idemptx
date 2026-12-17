@@ -11,7 +11,8 @@
 - [ ] Tests cover the change, and `make test` passes. A change to the lock, the cache reads or writes, waiting for a
       result, `key_scope` or a backend is tested under concurrency, with the sync and the async backends, and orders
       the race with events or hooks rather than `sleep`. A change to how a request handles a cancellation is tested
-      with the server's `Task.cancel()` and with an anyio cancel scope. The storage keys pinned in
+      with the server's `Task.cancel()`, with an anyio cancel scope, and with `asyncio.run` cancelling every task as the
+      event loop shuts down. The storage keys pinned in
       `tests/test_storage_keys.py`, and the storage keys and signatures pinned in `tests/test_request_headers.py`, pass
       unchanged. A change to the values of redis-py that a Redis backend accepts, or a command that it starts to use,
       updates the table of `tests/test_redis_replies.py` and the accepted values in `docs/redis-compatibility.md`. The
