@@ -39,7 +39,7 @@ from idemptx.coalescing import _SETTLE, _Breaker, _RedisOps
 from idemptx.decorator import _Detached
 from redis.backoff import NoBackoff
 
-from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named
+from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named, stop_requests
 from tests.coalescing_redis_helpers import COALESCE_ACL_RULES, REDIS_KINDS, Process, Shared, with_select
 from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
@@ -482,6 +482,7 @@ async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
     try:
         yield made
     finally:
+        await stop_requests()
         await wait_for_abandoned_tasks()
         await made.close()
 
@@ -1026,6 +1027,7 @@ async def real(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
             for name, script in _SCRIPTS.items():  # so that each operation is one command, EVALSHA
                 made.admin.script_load(script)
             yield made
+            await stop_requests()
             await wait_for_abandoned_tasks()
     finally:
         await made.close()

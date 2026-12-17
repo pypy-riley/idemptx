@@ -36,6 +36,20 @@ def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[R
     return asyncio.create_task(run(), name=f'request-{name}')
 
 
+async def stop_requests() -> None:
+    """
+    Cancels the requests (see `named`) that a test which failed left under way, and waits until they have ended, while
+    the event loop still runs. Were they cancelled as the loop closes, what they send to Redis then would be left
+    pending, which the next test may be blamed for, or in a worker thread that nothing stops any more: the run of the
+    tests would then never exit.
+    """
+    left = [task for task in asyncio.all_tasks() if task.get_name().startswith('request-')]
+    for task in left:
+        task.cancel()
+    if left:  # each may first wait for a step that the test held, for as long as a step may take
+        await asyncio.wait(left, timeout=2 * STEP_TIMEOUT)
+
+
 class Gate:
     """Holds a run of the endpoint until the test opens it: `entered` is set once the run is held."""
 

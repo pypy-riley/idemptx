@@ -36,7 +36,7 @@ from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from pydantic import BaseModel, Field, create_model
 
 from tests import first_models, second_models
-from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named
+from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named, stop_requests
 from tests.coalescing_redis_helpers import FAKE_KINDS, REDIS_KINDS, Process, Shared, coalescer_of, text
 from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
     STEP_TIMEOUT,
@@ -70,6 +70,7 @@ async def shared(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
     try:
         yield made
     finally:
+        await stop_requests()
         await wait_for_abandoned_tasks()
         await made.close()
 
@@ -1261,22 +1262,94 @@ async def test_request_that_arrives_while_a_generation_ends_waits_for_it_then_cl
     handler.gates['a1'].open()
     await wait_for(terminal.entered)
     b1 = await following(b, 'b1')  # joins the generation, which has not ended yet
+    finish, claim = a.hold_reply('finish'), a.hold('claim')
     a3 = named('a3', a.send())  # a new flight, after the sealed one
     await wait_until(lambda: len(watch_a.drove) == 2)
     assert not a2.done() and not a3.done()  # nobody has the response before the generation ended
     terminal.opened.set()
+    await wait_for(finish.entered)
+    # The generation ended in Redis, but a does not know it yet: a3 has not tried to claim, and nobody has the response.
+    assert not claim.entered.is_set() and not a1.done() and not a2.done()
+    finish.open()
+    await wait_for(claim.entered)
+    assert a.replies[:2] == [('claim', 'owner'), ('finish', 'value')]  # a3 claims only once the end is known
+    claim.open()
     await ended_in_redis(a1, a2, a3)
     assert await poll_once(b) == 'ready'
     await ended(b1)
     assert handler.calls == ['a1', 'a3']
     assert bodies(a2.result(), a3.result(), b1.result()) == [{'ran': 'a1'}, {'ran': 'a3'}, {'ran': 'a1'}]
-    assert a.replies == [
-        ('claim', 'owner'),
-        ('finish', 'value'),
-        ('publish', 'value'),
-        ('claim', 'owner'),  # only once the generation before it ended
-        ('finish', 'value'),
-    ]
+    # The outcome of a1 is published in the background, before or after a3 claims (see the next test).
+    assert [a.sent(op) for op in ('claim', 'finish', 'publish')] == [['owner'] * 2, ['value'] * 2, ['value']]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('published', ['before-claim', 'after-claim', 'after-finish'])
+async def test_outcome_goes_to_the_followers_of_its_generation_whenever_the_next_one_is_claimed(
+    shared: Shared, handler: Handler, published: str, coalescing_state: Any
+) -> None:
+    # Once FINISH ended the generation of a1, its PUBLISH, in the background, and the CLAIM of a3, the next request of
+    # the process, are under way at once, and Redis may run either first: PUBLISH comes before that CLAIM, after it, or
+    # even once the generation of a3 has ended too. Whatever the order, b1, which followed a1, gets the response of a1,
+    # and a request that arrived once a1 was answered never does: c1 follows a3, and b2, which joined b1 in its process,
+    # goes on to the generation of a3, or, if that one has ended, to one of its own.
+    a, b, c = processes(shared, handler, count=3)
+    watch_a, watch_b = Watch(a.wrapper), Watch(b.wrapper)
+    terminal = Terminal(a)
+    a1 = await leading(handler, a, 'a1')
+    a2 = named('a2', a.send())
+    await watch_a.joined_by('a2')
+    b1 = await following(b, 'b1')
+    publish, claim, gate = a.hold('publish'), a.hold('claim'), handler.hold('a3')
+    handler.gates['a1'].open()
+    await wait_for(terminal.entered)
+    a3 = named('a3', a.send())
+    await wait_until(lambda: watch_a.drove == ['a1', 'a3'])
+    terminal.opened.set()
+    await wait_for(publish.entered)
+    await wait_for(claim.entered)  # the generation of a1 ended, and neither command was sent
+    await ended(a1, a2)
+
+    if published == 'before-claim':
+        publish.open()
+        await wait_until(lambda: a.sent('publish') == ['value'])
+    claim.open()
+    await wait_for(gate.entered)
+    assert a.sent('claim') == ['owner', 'owner']
+    b2 = named('b2', b.send())
+    await watch_b.joined_by('b2')
+    c1 = await following(c, 'c1')
+    if published == 'after-finish':
+        gate.open()
+        await ended(a3)
+        await wait_until(lambda: a.sent('publish') == ['value'])  # the outcome of a3, for c1
+    if published != 'before-claim':
+        assert await poll_once(b) == 'closed'  # b1 waits for the outcome of a1, whatever became of the next generation
+        await b.polls.holding()
+        publish.open()
+        await wait_until(lambda: len(a.sent('publish')) == (2 if published == 'after-finish' else 1))
+    assert await poll_once(b) == 'ready'
+    await ended(b1)
+    if published != 'after-finish':
+        await b.polls.holding()  # b2 follows a3
+        gate.open()
+        await ended_in_redis(a3)
+        assert await poll_once(b) == 'ready'
+    assert await poll_once(c) == 'ready'
+    await ended(b2, c1)
+
+    assert bodies(a1.result(), a2.result(), b1.result()) == [{'ran': 'a1'}] * 3
+    assert bodies(a3.result(), c1.result()) == [{'ran': 'a3'}] * 2
+    own = published == 'after-finish'  # nobody ran the endpoint any more when b2 claimed
+    assert b2.result().json() == {'ran': 'b2' if own else 'a3'}
+    assert handler.calls == (['a1', 'a3', 'b2'] if own else ['a1', 'a3'])
+    assert b.sent('claim') == ['follower', 'owner' if own else 'follower'] and c.sent('claim') == ['follower']
+    assert [op for op, _ in a.replies] == {
+        'before-claim': ['claim', 'finish', 'publish', 'claim', 'finish', 'publish'],
+        'after-claim': ['claim', 'finish', 'claim', 'publish', 'finish', 'publish'],
+        'after-finish': ['claim', 'finish', 'claim', 'finish', 'publish', 'publish'],
+    }[published]
+    assert not {'active', 'joined'} & set(shared.keys())
 
 
 @pytest.mark.asyncio
@@ -1508,6 +1581,7 @@ async def scriptless(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
     try:
         yield made
     finally:
+        await stop_requests()
         await wait_for_abandoned_tasks()
         await made.close()
 
