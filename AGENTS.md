@@ -310,16 +310,19 @@ that prove them under concurrency:
 - No thread that `@coalesce` starts may need the event loop to tell it to end. Each call of a sync Redis backend runs in
   a new thread that ends with it (`_run_in_own_thread`), with the tokens of a `_BackendLimiter` of its own, never in
   `anyio.to_thread.run_sync`. anyio keeps its worker threads until a callback of the root task stops them, or of the
-  current task when it finds no root task, as while `asyncio.run` cancels what is left once its main coroutine has ended:
-  that task is then one that `asyncio.run` does not wait for, the loop closes before the callback runs, and the process
-  never exits. This is so for every operation, not only for the RELEASE and PUBLISH sent in the background: a FINISH that
-  its request gave up on leaves such a thread too. Don't give the thread a `daemon` value: it takes that of the thread of
+  current task when it finds no root task, as while `asyncio.run` cancels what is left once its main coroutine has
+  ended: that task is then one that `asyncio.run` does not wait for. If it has not ended when the loop closes, the
+  callback never runs, the thread waits for its next call for ever, and, unless it is a daemon, the process never exits.
+  This can happen to every operation, not only for the RELEASE and PUBLISH sent in the background: a FINISH that its
+  request gave up on leaves such a thread too. Don't give the thread a `daemon` value: it takes that of the thread of
   the event loop, as anyio's do. `daemon=True` would cut short the calls of every application as it exits, and
   `daemon=False` would make an application whose loop runs in a daemon thread wait for a Redis that does not answer. The
-  thread hands over a result or an exception as a value (`_Outcome`), never with `Future.set_exception`, which refuses a
-  StopIteration and leaves an exception that nobody retrieves once the loop has closed. It sends the one command of its
-  step: what follows NOSCRIPT is the request's to start, so a claim may outlive a process that exits, and the
-  documentation promises neither that it is released nor that the process exits while a call goes on.
+  thread hands over a result or an exception as a value (`_ThreadOutcome`), never with `Future.set_exception`, which on
+  some supported versions of Python, such as 3.10, refuses a StopIteration, and which leaves an exception that nobody
+  retrieves once the loop has closed. It runs in a copy of the context without the name of the async library that
+  sniffio keeps there (`_thread_context`), as anyio's do. It sends the one command of its step: what follows NOSCRIPT is
+  the request's to start, so a claim may outlive a process that exits, and the documentation promises neither that it is
+  released nor that the process exits while a call goes on.
 - Tests of `@coalesce` live in `tests/test_coalescing.py` and `tests/test_coalescing_stacking.py`, with the helpers of
   `tests/coalescing_helpers.py`; those of Redis in `tests/test_coalescing_redis.py` (the adapters, on a real Redis with
   both protocols and `decode_responses`, and on fakeredis, which runs no scripts), `tests/test_coalescing_two_level.py`
@@ -327,19 +330,19 @@ that prove them under concurrency:
   network through `tests/redis_fault_proxy.py`, a proxy for tests only that listens on 127.0.0.1) and
   `tests/test_coalescing_processes.py` (real processes, with a real Redis only), with the helpers of
   `tests/coalescing_redis_helpers.py`; and that a process exits in `tests/test_coalescing_exit.py`, which runs
-  `tests/coalescing_exit_child.py` in a process of its own, with a limit of time, and holds one operation until the event
-  loop has closed. They order every step with events, gates and the hooks of `_Hooks`, never with
-  `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation sources (and
-  `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
-  `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
-  scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of each test that no group
-  of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
-  for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
-  processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that the test left,
-  waits for what is sent in the background, and fails a test that passed but left a request; and a step that swallows
-  cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes. Count the
-  commands of a client with the proxy, never from the server's `INFO`, which counts those of every other client too,
-  such as a health check's PING.
+  `tests/coalescing_exit_child.py` in a process of its own, with a limit of time, and, with a sync backend and a loop in
+  a thread that is not a daemon, holds one operation until the event loop has closed. They order every step with events,
+  gates and the hooks of `_Hooks`, never with `sleep`; run each case with an `async def` and a plain `def` endpoint, and
+  with both cancellation sources (and `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter
+  of a real Redis (the `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and
+  what a server without scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of
+  each test that no group of requests, slot or abandoned task is left over: what a flight sends once it closed runs in
+  the background, so wait for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still
+  end: a fixture that processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that
+  the test left, waits for what is sent in the background, and fails a test that passed but left a request; and a step
+  that swallows cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes.
+  Count the commands of a client with the proxy, never from the server's `INFO`, which counts those of every other
+  client too, such as a health check's PING.
 
 ## Code style
 

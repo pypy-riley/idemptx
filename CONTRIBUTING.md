@@ -79,11 +79,13 @@ proxy in tests only, never in front of a Redis that something else uses.
 processes with the `spawn` method, each with a `PYTHONHASHSEED` of its own, so that a route is shown to have the same
 identity in each, and has them coalesce requests through that Redis. Each process takes a second or two to start.
 
-`tests/test_coalescing_exit.py` checks that a process with `@coalesce` exits although a request was in progress as its
-event loop ended. It runs `tests/coalescing_exit_child.py` in a process of its own for each case, which holds one Redis
-operation of that request until the test has read that the loop has closed. A process that has not exited after 30
-seconds is ended, and the failure shows the stack of each of its threads. Use it for every change to the threads that
-`@coalesce` starts, or to what it sends to Redis in the background.
+`tests/test_coalescing_exit.py` checks that a process with `@coalesce` exits although a request was in progress. It runs
+`tests/coalescing_exit_child.py` in a process of its own for each case. With a sync backend on an event loop in a thread
+that is not a daemon, that process holds one Redis operation of the request until the test has read that the loop has
+closed. Two cases to compare with go otherwise: with the loop in a daemon thread, the operation is never let go, and the
+process exits with the loop still running; with an async backend, the operation returns before the loop closes. A
+process that has not exited after 30 seconds is ended, and the failure shows the stack of each of its threads. Use it
+for every change to the threads that `@coalesce` starts, or to what it sends to Redis in the background.
 
 Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11:
 install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. idemptx itself can

@@ -14,15 +14,18 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - [docs/coalescing.md](docs/coalescing.md#freshness-and-scope) no longer says that a response of `@coalesce` is at most
   one run of the endpoint old: newer runs may start and end while a request waits for its response. Nothing changes in
   how idemptx behaves.
-- The calls that `@coalesce` makes to a sync `RedisBackend` no longer run in AnyIO's worker threads (see *Fixed*). This
-  matters to an application whose own code runs in these calls, such as a credential provider or a response callback
-  that it gave redis-py, and uses `anyio.from_thread` there. That now raises `RuntimeError` (`This function can only be
-  run from an AnyIO worker thread`) or, with newer releases of AnyIO, `NoEventLoopError`. Requests do not fail: it counts
-  as a Redis error, so that a warning says `Redis of a RedisBackend failed (error)`, and requests are coalesced within
-  each event loop only. Before AnyIO 4.12, `anyio.run` raises an error there too if the event loop of the application was
-  itself started with `anyio.run`. Use code that needs no event loop there, or `asyncio.run`, or, to run a coroutine on
-  the event loop of the application, `asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a timeout.
-  `@idempotent` is not affected: its calls to a sync backend still run in AnyIO's worker threads.
+- The calls that `@coalesce` makes to a sync `RedisBackend` no longer run in AnyIO's worker threads, but each in a new
+  thread (see *Fixed*). This matters to an application whose own code runs in these calls, such as a credential provider
+  or a response callback that it gave redis-py, if that code relies on the worker thread. `anyio.from_thread.run` and
+  `run_sync` without a `token`, and `anyio.from_thread.check_cancelled`, now raise a `RuntimeError` there (with AnyIO
+  4.11 to 4.16, its subclass `NoEventLoopError`), and what the code keeps in a `threading.local` is not there in the
+  next call. An error that it does not catch makes no request fail: it is handled as any other failure of the Redis
+  operation that it was raised in. If that is a claim or a poll, a warning says `Redis of a RedisBackend failed
+  (error)`, and requests are coalesced within each event loop only for 5 seconds; if it is another, such as the one that
+  closes a run, neither happens. Use code that needs no event loop there, or `asyncio.run`, or, to run a coroutine on
+  the event loop of the application, `asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a
+  timeout, which does not cancel the coroutine; once the loop has closed, `run_coroutine_threadsafe` itself raises a
+  `RuntimeError`. `@idempotent` is not affected: its calls to a sync backend still run in AnyIO's worker threads.
 
 ### Fixed
 
