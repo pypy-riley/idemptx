@@ -1290,22 +1290,24 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
     sent = {
         op: wrap(a, op, lambda original, *args, **kwargs: original(*args, **kwargs)) for op in ('finish', 'publish')
     }
-    a1 = await leading(handler, a, 'a1')
-    a2 = named('a2', a.send())
-    await watch.joined_by('a2')
-    cancel.cancel('a1', a1)
-    await cancel.issued('a1')
-    handler.gates['a1'].open()
-    await ended(a1)
-    await cancel.ended_cancelled(a1)
-    await wait_for(stopped)
-    await ended(a2)
-    assert a2.result().json() == {'ran': 'a2'}
-    await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
-    a3 = await leading(handler, a, 'a3')  # the next generation
-    (active,) = real.admin.keys(f'{real.prefix}coalesce:*:active')
-    claim, before = real.admin.get(active), len(real.proxy.commands)
-    resume.set()
+    try:
+        a1 = await leading(handler, a, 'a1')
+        a2 = named('a2', a.send())
+        await watch.joined_by('a2')
+        cancel.cancel('a1', a1)
+        await cancel.issued('a1')
+        handler.gates['a1'].open()
+        await ended(a1)
+        await cancel.ended_cancelled(a1)
+        await wait_for(stopped)
+        await ended(a2)
+        assert a2.result().json() == {'ran': 'a2'}
+        await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
+        a3 = await leading(handler, a, 'a3')  # the next generation
+        (active,) = real.admin.keys(f'{real.prefix}coalesce:*:active')
+        claim, before = real.admin.get(active), len(real.proxy.commands)
+    finally:
+        resume.set()
     await wait_for_abandoned_tasks()
     assert sent == {'finish': [], 'publish': []} and a.sent('finish') == []  # its request was cancelled
     # What the client of a sent meanwhile: nothing. The server's own counts would have the commands of others in them, a
