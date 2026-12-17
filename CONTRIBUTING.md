@@ -190,8 +190,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   7, pinned with pip and checked before `make test-cov` runs (see
   [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette and anyio
   to their newest versions, so only this job runs anyio 3. Unlike them, it does not upload its coverage to Codecov.
-  This job and the twelve test jobs, which take 3 to 9 minutes, are cancelled after 30 (`timeout-minutes`): this only
-  stops one that hangs, such as a run of the tests that never exits.
+  This job and the twelve test jobs, which take 3 to 9 minutes, are cancelled after 30 (`timeout-minutes`), to limit
+  how long one that hangs, such as a run of the tests that never exits, takes up a runner.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
@@ -267,8 +267,9 @@ redis-py, pre-releases included, even one that the range in `pyproject.toml` exc
 upper bound of the redis dependency from falling behind, as `<6.0` once did: the betas of a new redis-py major show
 up here weeks before its release.
 
-- If it fails, or hangs until its time limit stops it (30 minutes, as for the test jobs of [CI](#ci)), find out what
-  the new redis-py changed, and fix idemptx or the tests.
+- If it fails, find out what the new redis-py changed, and fix idemptx or the tests.
+- If its time limit stops it (30 minutes, as for the test jobs of [CI](#ci)), find out why: the new redis-py may make
+  the tests hang, but the runner or the network may be the cause as well.
 - If it passes with a redis-py the range excludes, the run shows a notice saying so: time to widen the range (see
   below).
 
