@@ -188,6 +188,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   7, pinned with pip and checked before `make test-cov` runs (see
   [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette and anyio
   to their newest versions, so only this job runs anyio 3. Unlike them, it does not upload its coverage to Codecov.
+  This job and the twelve test jobs, which take 3 to 7 minutes, are cancelled after 30 (`timeout-minutes`): this only
+  stops one that hangs, such as a run of the tests that never exits.
 - **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
@@ -238,12 +240,12 @@ uploads without a token, which Codecov accepts from forks of a public repository
 Coverage only informs, so the upload never fails CI. `fail_ci_if_error: false` keeps a failed upload, or a Codecov
 outage, from failing the job, and `continue-on-error: true` on the step does the same for the rest of the action, such
 as fetching the OIDC token. `timeout-minutes: 5` on the step stops an upload that hangs, for instance while the action
-downloads the Codecov CLI over a connection that stalls: without it, the step would run until the job's own limit of
-360 minutes cancelled the whole job, which `continue-on-error` cannot prevent. A step that times out counts as failed,
-and `continue-on-error` then lets the job go on. The test jobs, which the ruleset on `main` requires (see [CI](#ci))
-and a release waits for, still run all their existing checks, including the type checks in the newest-version job; a
-failed coverage upload does not change their result. The upload is a step of the test jobs, not a job: it adds no
-check, and the 18 required checks stay those listed in [CI](#ci).
+downloads the Codecov CLI over a connection that stalls: without it, the step would run until the job's own time limit
+(see [CI](#ci)) cancelled the whole job, which `continue-on-error` cannot prevent. A step that times out counts as
+failed, and `continue-on-error` then lets the job go on. The test jobs, which the ruleset on `main` requires (see
+[CI](#ci)) and a release waits for, still run all their existing checks, including the type checks in the
+newest-version job; a failed coverage upload does not change their result. The upload is a step of the test jobs, not a
+job: it adds no check, and the 18 required checks stay those listed in [CI](#ci).
 
 `codecov.yml`, at the root of the repository, sets what Codecov reports. It posts no comment on pull requests
 (`comment: false`), and its two statuses are informational: `codecov/project`, the coverage of the whole project, and
