@@ -4,7 +4,8 @@ name: redis-py canary
 # pyproject.toml supports, with the newest of everything else: FastAPI, redis:latest and the newest Python that ci.yml
 # tests. That is on purpose: CI only tests that range, and this is how a new redis-py major shows up while its betas
 # are out. Either result asks for a look at the upper bound (see CONTRIBUTING.md):
-# - the job fails: a new redis-py, or a beta of one, breaks idemptx; fix that before lifting the bound;
+# - the job fails, or hangs until its time limit stops it: a new redis-py, or a beta of one, breaks idemptx; fix that
+#   before lifting the bound;
 # - the job passes with a redis-py the range excludes (e.g. 9.x while pyproject.toml says <9): the bound can be
 #   lifted once a full CI run with that version passes too.
 # GitHub disables scheduled workflows of a public repository after 60 days without activity in it; re-enable this
@@ -29,6 +30,8 @@ jobs:
   canary:
     name: Test (Python 3.15, newest redis-py incl. pre-releases, FastAPI latest, Redis latest)
     runs-on: ubuntu-latest
+    # As the test jobs of ci.yml, which run the same tests: this only stops a job that hangs.
+    timeout-minutes: 30
     services:
       redis:
         image: redis:latest

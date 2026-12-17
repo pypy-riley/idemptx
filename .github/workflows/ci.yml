@@ -105,7 +105,7 @@ jobs:
       Test (Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},
       Redis ${{ matrix.redis-server }})
     runs-on: ubuntu-latest
-    # The job takes 3 to 7 minutes; this only stops one that hangs, such as a run of the tests that never exits, which
+    # The job takes 3 to 9 minutes; this only stops one that hangs, such as a run of the tests that never exits, which
     # GitHub would otherwise let go on for 360 minutes.
     timeout-minutes: 30
     # id-token: write lets the Codecov step below authenticate with a GitHub OIDC token instead of a stored one. A job's
