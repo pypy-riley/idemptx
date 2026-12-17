@@ -22,6 +22,7 @@ import threading
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -45,6 +46,7 @@ from tests.loop_shutdown_helpers import (
 from tests.test_locking import (  # noqa: F401 (redis_server_url is a fixture of the tests)
     CANCEL_SOURCES,
     STEP_TIMEOUT,
+    FakeClock,
     logged,
     redis_server_url,
     time_limits_run_out_on_demand,
@@ -126,14 +128,48 @@ def running(
     return process, sent, cancellation
 
 
+def observe_waits(scene: Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Notes in the journal each asyncio.wait as it starts: ('waits', who, {for what}, time limit). That a request has not
+    ended yet, after however many turns of its event loop, does not prove that it waits: it may be about to give up. The
+    clock of its time limits stands still until the test moves it, so what is left of one is known, and never runs out.
+    """
+    monkeypatch.setattr(decorator_module, 'time', SimpleNamespace(monotonic=FakeClock()))
+    wait = asyncio.wait
+
+    async def observed(tasks: Any, **options: Any) -> Any:
+        scene.journal.add('waits', asyncio.current_task(), set(tasks), options.get('timeout'))
+        return await wait(tasks, **options)
+
+    monkeypatch.setattr(asyncio, 'wait', observed)
+
+
+def waiter_of(scene: Scene, what: Any, count: int = 1) -> tuple[Any, float | None]:
+    """Who waits for `what`, a task or a future, and with which time limit, once such a wait started `count` times."""
+    event = scene.journal.wait('waits', such_that=lambda who, whom, limit: whom == {what}, count=count)
+    return event[1], event[3]
+
+
+def cancel_as_it_waits(scene: Scene, process: Process, sent: Sent, message: str) -> float | None:
+    """
+    Cancels the request alone while it waits for its lock cleanup, and returns once it has heard of that and waits for
+    the same cleanup again: the time limit of that wait.
+    """
+    _, _, cleanup, _ = scene.journal.all('waits', sent.task)[-1]
+    waits = len(scene.journal.all('waits', sent.task, cleanup))
+    process.call(partial(sent.task.cancel, message))
+    return scene.journal.wait('waits', sent.task, cleanup, count=waits + 1)[3]
+
+
 # ------------------------------------------------------------------------------------------- the endpoint's thread
 
 
 @pytest.mark.parametrize('how', EVERYTHING)
 @pytest.mark.parametrize('kind', KINDS)
 def test_def_endpoint_keeps_its_lock_until_it_returns_and_its_response_is_stored(
-    scene: Scene, kind: str, how: str
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, kind: str, how: str
 ) -> None:
+    observe_waits(scene, monkeypatch)
     storage, endpoint = scene.storage(kind), scene.endpoint()
     process, sent, cancellation = running(scene, storage, endpoint.plain(), how)
     cancellation.happens_to(process, sent)
@@ -142,6 +178,13 @@ def test_def_endpoint_keeps_its_lock_until_it_returns_and_its_response_is_stored
         process.beat()
     assert scene.clock() - began > LOCK_TTL  # by the clock of the lease, only the refreshes kept it
     assert scene.ask(storage, endpoint.plain()) == IN_PROGRESS
+    # The request waits for the call of its endpoint, and that for its thread, whose future nobody cancels: neither has
+    # a time limit.
+    _, call, [thread], limit = scene.journal.wait(
+        'waits', such_that=lambda who, whom, limit: not any(isinstance(one, asyncio.Task) for one in whom)
+    )
+    assert limit is None and not thread.done()
+    assert waiter_of(scene, call, count=2)[1] is None  # once cancelled
     assert not sent.ended.is_set() and scene.journal.all('loop closed') == []
     endpoint.gate.open()
     process.ends()
@@ -607,11 +650,12 @@ def test_heartbeat_is_not_replaced_once_its_request_has_settled_the_lock_or_lost
 
 @pytest.mark.parametrize('kind', KINDS)
 def test_heartbeat_that_took_over_has_ended_as_its_loop_closes_if_its_backend_answers_in_time(
-    scene: Scene, kind: str
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     # asyncio.run does not wait for the heartbeat that took over. Its request does, as it settles the lock: a refresh of
     # an async backend that goes on although it is cancelled, but ends within the time limit of that, leaves nothing
     # behind. (One that takes longer may stay pending on the closed loop.)
+    observe_waits(scene, monkeypatch)
     storage, endpoint = scene.storage(kind), scene.endpoint()
     process = scene.process(storage, endpoint.plain())
     refresh = process.hold('refresh_lock', 2, ignores_cancellation=True)
@@ -624,9 +668,11 @@ def test_heartbeat_that_took_over_has_ended_as_its_loop_closes_if_its_backend_an
     scene.journal.wait('held', 'refresh_lock 2')
     endpoint.gate.open()
     if kind.endswith('-async'):
-        scene.journal.wait('cancelled', 'refresh_lock 2')  # the request stopped the heartbeat
-        for _ in range(10):  # turns of the event loop, in which a request that did not wait would end
-            assert process.call(lambda: not sent.task.done())
+        scene.journal.wait('cancelled', 'refresh_lock 2')  # the request stopped the heartbeat, which goes on
+    # The cleanup of the lock waits for that heartbeat, with no time limit of its own, and the request for the cleanup.
+    cleanup, limit = waiter_of(scene, heartbeat)
+    assert limit is None
+    assert waiter_of(scene, cleanup) == (sent.task, decorator_module._CLEANUP_TIMEOUT)
     refresh.open()
     process.ends()  # which checks that no task, and no reference to one, is left
     Cancellation('everything').ended(sent)
@@ -678,8 +724,12 @@ def test_heartbeat_takes_over_from_one_that_has_not_heard_yet_that_the_lock_is_l
     others_request = other.send()
     others.wait('held', 'endpoint')
     held = storage.lock()
+    [heartbeat] = process.tasks('idemptx-heartbeat:')
+    # Called after the callback that would replace it, which was added before.
+    process.call(lambda: heartbeat.add_done_callback(lambda _: scene.journal.add('heartbeat ended')))
     scene.clock.advance(BEAT)
     scene.journal.wait('refresh heard', False)
+    scene.journal.wait('heartbeat ended')
     assert process.tasks('idemptx-heartbeat:') == []
     after = storage.lock()
     assert held is not None and after is not None and after[0] == held[0]
@@ -992,7 +1042,10 @@ def test_hold_that_is_cancelled_with_its_request_is_tried_again(
 
 
 @pytest.mark.parametrize('kind', KINDS)
-def test_second_attempt_to_release_goes_on_when_its_request_alone_is_cancelled_again(scene: Scene, kind: str) -> None:
+def test_second_attempt_to_release_goes_on_when_its_request_alone_is_cancelled_again(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    observe_waits(scene, monkeypatch)
     storage, process, sent, cancellation, (first, second) = interrupted(
         scene, kind, 'request', ('release_lock', 1, 'before'), ('release_lock', 2, 'before')
     )
@@ -1000,8 +1053,8 @@ def test_second_attempt_to_release_goes_on_when_its_request_alone_is_cancelled_a
     lingering = process.linger()
     process.call(process.cancel_everything)
     scene.journal.wait('held', 'release_lock 2')
-    process.call(partial(sent.task.cancel, 'once more'))
-    assert process.call(lambda: not sent.task.done()) and storage.lock() is not None
+    assert cancel_as_it_waits(scene, process, sent, 'once more') == decorator_module._CLEANUP_TIMEOUT
+    assert storage.lock() is not None
     second.open()
     cancellation.ended(sent)  # with the first cancellation
     assert storage.lock() is None
@@ -1131,7 +1184,7 @@ def test_release_whose_backend_raises_cancelled_error_itself_is_tried_again_if_i
 ) -> None:
     # Nobody but the backend ended the cleanup. The request does not tell that from a cleanup that somebody cancelled:
     # it tries once more, within the same time limit, and with the same token, which releases its own lock only.
-    time_limits_run_out_on_demand(monkeypatch)
+    observe_waits(scene, monkeypatch)
     clock, limit = decorator_module.time.monotonic, decorator_module._CLEANUP_TIMEOUT
     limits = time_limits_given(monkeypatch)
     holds = [('release_lock', 1, 'before'), ('release_lock', 2, 'before')]
@@ -1142,8 +1195,8 @@ def test_release_whose_backend_raises_cancelled_error_itself_is_tried_again_if_i
         cancellation = Cancellation('request')
     scene.journal.wait('held', 'release_lock 1')
     clock.advance(limit / 4)
-    process.call(partial(sent.task.cancel, 'once more' if before else 'cancelled by the server'))
-    assert process.call(lambda: not sent.task.done())
+    left = cancel_as_it_waits(scene, process, sent, 'once more' if before else 'cancelled by the server')
+    assert left == pytest.approx(limit * 3 / 4)
     gates[0].error = asyncio.CancelledError('of the backend')
     gates[0].open()
     scene.journal.wait('held', 'release_lock 2')
@@ -1239,12 +1292,13 @@ def test_cleanup_that_never_starts_leaves_no_coroutine_behind(
 
 @pytest.mark.parametrize('kind', SYNC_AND_ASYNC)
 def test_release_that_ends_although_its_request_is_cancelled_meanwhile_is_not_tried_again(
-    scene: Scene, caplog: pytest.LogCaptureFixture, kind: str
+    scene: Scene, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
 ) -> None:
+    observe_waits(scene, monkeypatch)
     storage, process, sent, (gate,) = failing(scene, kind, ('release_lock', 1, 'before'))
     scene.journal.wait('held', 'release_lock 1')
-    process.call(partial(sent.task.cancel, 'cancelled by the server'))
-    assert process.call(lambda: not sent.task.done())
+    left = cancel_as_it_waits(scene, process, sent, 'cancelled by the server')
+    assert left == decorator_module._CLEANUP_TIMEOUT
     gate.open()
     Cancellation('request').ended(sent)
     process.shut_down()
