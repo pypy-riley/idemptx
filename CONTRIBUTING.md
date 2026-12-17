@@ -71,7 +71,9 @@ scripts without `lupa`, they test that each process then coalesces its requests 
 tests only, which listens on 127.0.0.1, on a port of its own, and forwards to that real server. A test points a client
 at `proxy.url` and makes the proxy refuse connections, accept them and answer nothing, hold a command on its way to
 Redis, or lose or hold a reply, of the next command that matches; `proxy.count(...)` says how many commands of a name
-the proxy received. Use it in tests only, never in front of a Redis that something else uses.
+the proxy received. Count what a client sent this way, in other tests as well, not with the server's own counts
+(`INFO commandstats`), which have the commands of every client in them, such as the `PING` of a health check. Use the
+proxy in tests only, never in front of a Redis that something else uses.
 
 `tests/test_coalescing_processes.py` needs `IDEMPTX_TEST_REDIS_URL`, and is skipped without it: it starts three Python
 processes with the `spawn` method, each with a `PYTHONHASHSEED` of its own, so that a route is shown to have the same
