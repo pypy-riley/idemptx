@@ -11,6 +11,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import Any
+from weakref import WeakSet
 
 import anyio
 import pytest
@@ -19,11 +20,14 @@ from httpx import Response
 from idemptx import coalesce
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from tests.test_locking import STEP_TIMEOUT, wait_for, wait_until
+from tests.test_locking import STEP_TIMEOUT, wait_for, wait_for_abandoned_tasks, wait_until
 
 # The name of the request that the current task sends, which the endpoint, the cancel sources and the hooks read: a
 # task copies the context it is created in, and so do the tasks and threads that run its request.
 REQUEST_NAME: ContextVar[str] = ContextVar('request_name', default='')
+
+# The tasks of the requests that `named` sent.
+_sent: 'WeakSet[asyncio.Task[Response]]' = WeakSet()
 
 
 def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[Response]':
@@ -33,7 +37,31 @@ def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[R
         REQUEST_NAME.set(name)
         return await send()
 
-    return asyncio.create_task(run(), name=f'request-{name}')
+    task = asyncio.create_task(run(), name=f'request-{name}')
+    _sent.add(task)
+    return task
+
+
+async def stop_requests(state: Any) -> None:
+    """
+    Ends what a test left under way, at its end, while the event loop still runs: cancels its requests (those that
+    `named` sent) and waits until they have ended, then until what was sent to Redis in the background has too. Were
+    they cancelled as the loop closes, what they send to Redis then would be left pending, which the next test may be
+    blamed for, or in a worker thread that nothing stops any more: the run of the tests would then never exit.
+
+    A test that passed must have left no request: one that did fails here. After a test that failed, its own failure
+    says what went wrong. `state` is that of the `coalescing_state` fixture.
+    """
+    left = [task for task in asyncio.all_tasks() if task in _sent]
+    for task in left:
+        task.cancel()
+    if left:  # each may first wait for a step that the test held, for as long as a step may take
+        await asyncio.wait(left, timeout=2 * STEP_TIMEOUT)
+    try:
+        await wait_for_abandoned_tasks()
+    finally:
+        names = ', '.join(sorted(task.get_name() for task in left))
+        assert state.test_failed() or not left, f'the test passed, but left requests under way: {names}'
 
 
 class Gate:

@@ -39,7 +39,7 @@ from idemptx.coalescing import _SETTLE, _Breaker, _RedisOps
 from idemptx.decorator import _Detached
 from redis.backoff import NoBackoff
 
-from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named
+from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named, stop_requests
 from tests.coalescing_redis_helpers import COALESCE_ACL_RULES, REDIS_KINDS, Process, Shared, with_select
 from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
@@ -482,8 +482,10 @@ async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
     try:
         yield made
     finally:
-        await wait_for_abandoned_tasks()
-        await made.close()
+        try:
+            await stop_requests(coalescing_state)
+        finally:
+            await made.close()
 
 
 def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
@@ -1026,7 +1028,7 @@ async def real(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
             for name, script in _SCRIPTS.items():  # so that each operation is one command, EVALSHA
                 made.admin.script_load(script)
             yield made
-            await wait_for_abandoned_tasks()
+            await stop_requests(coalescing_state)
     finally:
         await made.close()
 
@@ -1265,12 +1267,12 @@ async def test_reaper_of_a_call_that_ended_does_nothing() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', TWO_SOURCES)
 async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
-    shared: Shared, monkeypatch: pytest.MonkeyPatch, source: str, coalescing_state: Any
+    real: Shared, monkeypatch: pytest.MonkeyPatch, source: str, coalescing_state: Any
 ) -> None:
     monkeypatch.setattr(coalescing, '_CLEANUP_TIMEOUT', 0.05)
     handler = Handler('def')  # runs to its end once its request is cancelled: its response is handed out
     cancel = TWO_SOURCES[source]()
-    (a,) = processes(shared, handler, count=1)
+    a = Process(real, handler.endpoint(), backend=through_proxy(real, socket_timeout=STEP_TIMEOUT))
     a.install(cancel)
     watch = Watch(a.wrapper)
     stopped, resume = asyncio.Event(), asyncio.Event()
@@ -1278,47 +1280,43 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
     async def stalls_until_resumed(flight: Any) -> None:
         if REQUEST_NAME.get() != 'a1':
             return
-        while not resume.is_set():
-            try:
-                await resume.wait()
-            except asyncio.CancelledError:
-                stopped.set()  # swallowed, as code that cleans up after a cancellation may
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            stopped.set()  # swallowed, as code that cleans up after a cancellation may
+            await resume.wait()  # ends if it is cancelled again, as the event loop of a test that failed closes
 
     a.hooks.before_seal = stalls_until_resumed
     sent = {
         op: wrap(a, op, lambda original, *args, **kwargs: original(*args, **kwargs)) for op in ('finish', 'publish')
     }
-    a1 = await leading(handler, a, 'a1')
-    a2 = named('a2', a.send())
-    await watch.joined_by('a2')
-    cancel.cancel('a1', a1)
-    await cancel.issued('a1')
-    handler.gates['a1'].open()
-    await ended(a1)
-    await cancel.ended_cancelled(a1)
-    await wait_for(stopped)
-    await ended(a2)
-    assert a2.result().json() == {'ran': 'a2'}
-    await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
-    a3 = await leading(handler, a, 'a3')  # the next generation
-    (active,) = shared.admin.keys(f'{shared.prefix}coalesce:*:active')
-    claim, before = shared.admin.get(active), command_calls(shared)
-    resume.set()
+    try:
+        a1 = await leading(handler, a, 'a1')
+        a2 = named('a2', a.send())
+        await watch.joined_by('a2')
+        cancel.cancel('a1', a1)
+        await cancel.issued('a1')
+        handler.gates['a1'].open()
+        await ended(a1)
+        await cancel.ended_cancelled(a1)
+        await wait_for(stopped)
+        await ended(a2)
+        assert a2.result().json() == {'ran': 'a2'}
+        await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
+        a3 = await leading(handler, a, 'a3')  # the next generation
+        (active,) = real.admin.keys(f'{real.prefix}coalesce:*:active')
+        claim, before = real.admin.get(active), len(real.proxy.commands)
+    finally:
+        resume.set()
     await wait_for_abandoned_tasks()
     assert sent == {'finish': [], 'publish': []} and a.sent('finish') == []  # its request was cancelled
-    assert command_calls(shared) == before  # what reached the server meanwhile: nothing
-    assert shared.admin.get(active) == claim
+    # What the client of a sent meanwhile: nothing. The server's own counts would have the commands of others in them, a
+    # health check's PING say.
+    assert real.proxy.commands[before:] == []
+    assert real.admin.get(active) == claim
     handler.gates['a3'].open()
     await ended(a3)
     assert handler.calls == ['a1', 'a2', 'a3']
-
-
-def command_calls(shared: Shared) -> dict[str, int] | None:
-    """How many times the real server ran each command but INFO so far, or None on fakeredis."""
-    if shared.server is not None:
-        return None
-    stats = shared.admin.info('commandstats')
-    return {name: int(value['calls']) for name, value in stats.items() if name != 'cmdstat_info'}
 
 
 @pytest.mark.asyncio

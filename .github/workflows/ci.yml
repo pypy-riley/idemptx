@@ -105,6 +105,9 @@ jobs:
       Test (Python ${{ matrix.python }}, redis-py ${{ matrix.redis-py }}, FastAPI ${{ matrix.fastapi }},
       Redis ${{ matrix.redis-server }})
     runs-on: ubuntu-latest
+    # The job takes 3 to 9 minutes; this limits how long one that hangs, such as a run of the tests that never exits,
+    # takes up a runner: GitHub's own limit is 360 minutes.
+    timeout-minutes: 30
     # id-token: write lets the Codecov step below authenticate with a GitHub OIDC token instead of a stored one. A job's
     # permissions replace the workflow's, so contents: read is repeated. release.yml, which runs this workflow, grants
     # id-token: write to it as well: a called workflow cannot have a permission its caller does not grant.
@@ -224,8 +227,8 @@ jobs:
       # which the ruleset on main requires and a release waits for: fail_ci_if_error: false covers the upload itself,
       # continue-on-error the steps of the action before it, such as fetching the OIDC token. The action downloads the
       # Codecov CLI with curl, which has no overall time limit: a connection that stalls would otherwise run until the
-      # job's own limit of 360 minutes cancels the whole job, which continue-on-error cannot help with. timeout-minutes
-      # stops the step instead, and continue-on-error then lets the job go on.
+      # job's own timeout-minutes cancels the whole job, which continue-on-error cannot help with. The step's
+      # timeout-minutes stops the step instead, and continue-on-error then lets the job go on.
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         continue-on-error: true
@@ -258,6 +261,7 @@ jobs:
   test-lowest:
     name: Test (lowest versions)
     runs-on: ubuntu-latest
+    timeout-minutes: 30  # as the test jobs
     services:
       redis:
         image: redis:7-alpine

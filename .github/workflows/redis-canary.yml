@@ -7,6 +7,7 @@ name: redis-py canary
 # - the job fails: a new redis-py, or a beta of one, breaks idemptx; fix that before lifting the bound;
 # - the job passes with a redis-py the range excludes (e.g. 9.x while pyproject.toml says <9): the bound can be
 #   lifted once a full CI run with that version passes too.
+# A job that its time limit stopped is neither: find out why, since the runner or the network may be the cause as well.
 # GitHub disables scheduled workflows of a public repository after 60 days without activity in it; re-enable this
 # one under Actions if that happens. It also runs on demand (workflow_dispatch).
 on:
@@ -29,6 +30,8 @@ jobs:
   canary:
     name: Test (Python 3.15, newest redis-py incl. pre-releases, FastAPI latest, Redis latest)
     runs-on: ubuntu-latest
+    # As the test jobs of ci.yml, which run the same tests: this limits how long a job that hangs takes up a runner.
+    timeout-minutes: 30
     services:
       redis:
         image: redis:latest
