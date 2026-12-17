@@ -2,6 +2,7 @@ import asyncio
 import gc
 import os
 import uuid
+import warnings
 from collections import Counter
 from types import SimpleNamespace
 
@@ -61,6 +62,23 @@ def pytest_runtest_makereport(item, call):
     if report.when == 'call':
         item.stash[TEST_FAILED] = report.failed
     return report
+
+
+@pytest.fixture(scope='module', autouse=True)
+def nothing_left_to_collect():
+    """
+    Collects what the tests of the modules before left, on an event loop of its own: redis-py reports a client or
+    pipeline that still holds a connection to the event loop that runs where it is collected. That could be the loop of
+    a test that checks that its own loop reported nothing, which would then fail for what another test left.
+    """
+
+    async def collect():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+        gc.collect()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # a test may make an error of each warning
+        asyncio.run(collect())
 
 
 @pytest_asyncio.fixture(params=BACKENDS)

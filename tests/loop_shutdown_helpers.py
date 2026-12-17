@@ -499,7 +499,8 @@ class Process:
     def ends(self) -> None:
         """Waits until asyncio.run has returned, and checks that it left nothing behind."""
         self.closes()
-        assert self.error is None and self.loop_errors == []
+        reported = f'asyncio.run raised {self.error!r}, and its event loop reported {self.loop_errors}'
+        assert self.error is None and self.loop_errors == [], reported
         assert decorator_module._abandoned_tasks == asyncio.all_tasks(self.loop) == set()
 
 
