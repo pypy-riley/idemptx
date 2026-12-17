@@ -2,14 +2,19 @@
 An application with @coalesce on a Redis backend exits, whatever its requests were doing as its event loop ended: no
 thread that @coalesce started is left waiting for something that only the event loop could tell it.
 
-Each test runs tests/coalescing_exit_child.py in a process of its own, which says what happens, in order; the test lets
-the Redis operation that it holds go once the event loop has closed, and then waits for the process to exit, for EXIT_TIMEOUT
-at most: one that does not is ended, and the test shows the stack of each of its threads.
+Each test runs tests/coalescing_exit_child.py in a process of its own, which says what happens, in order, and waits for
+it to exit, for EXIT_TIMEOUT at most: one that does not is ended, and the test shows the stack of each of its threads.
+With a sync backend on an event loop in a thread that is not a daemon, one Redis operation is held until the test has
+read that the loop has closed, and then let go. Two cases to compare with go otherwise: in a daemon thread, the
+operation is never let go, and the loop does not close; with an async backend, the operation returns before the loop
+closes.
 """
 
+import contextlib
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 import sys
@@ -32,7 +37,10 @@ SOURCES = ['asyncio-run', 'cancel-scope', 'base-http-middleware']
 
 
 class Child:
-    """The process, what it reported so far, and the Redis that it uses, with a key prefix of the test's own."""
+    """
+    The process, what it reported so far, and the Redis that it uses, with a key prefix of the test's own. It starts
+    with `start`, so that `close` can be due before it does: whatever fails from then on, the process is ended.
+    """
 
     def __init__(self, url: str, directory: Path, **spec: Any) -> None:
         self.deadline = time.monotonic() + EXIT_TIMEOUT
@@ -41,7 +49,9 @@ class Child:
         self.events: list[dict[str, Any]] = []
         self.errors = directory / f'{uuid.uuid4().hex}.stderr'
         self.lines: queue.Queue[bytes | None] = queue.Queue()
-        defaults = {
+        self.process: subprocess.Popen[bytes] | None = None
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.spec = {
             'url': url,
             'prefix': self.prefix,
             'client': 'sync',
@@ -50,17 +60,19 @@ class Child:
             'source': 'asyncio-run',
             'loop': 'main-thread',
             'unknown_script': False,
+            **spec,
         }
+
+    def start(self) -> None:
         with self.errors.open('wb') as errors:
             self.process = subprocess.Popen(
-                [sys.executable, '-m', 'tests.coalescing_exit_child', json.dumps({**defaults, **spec})],
+                [sys.executable, '-m', 'tests.coalescing_exit_child', json.dumps(self.spec)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=errors,
                 cwd=Path(__file__).parent.parent,
                 env={**os.environ, 'PYTHONPATH': os.pathsep.join(filter(None, sys.path))},
             )
-        self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
 
     def _read(self) -> None:
@@ -121,13 +133,15 @@ class Child:
 
     def close(self) -> None:
         try:
-            if self.process.poll() is None:
-                self.process.kill()
-            self.process.wait()
-            self.reader.join(STEP_TIMEOUT)
-            for pipe in (self.process.stdin, self.process.stdout):
-                assert pipe is not None
-                pipe.close()
+            if self.process is not None:
+                if self.process.poll() is None:
+                    self.process.kill()
+                self.process.wait()
+                if self.reader.ident is not None:  # it was started
+                    self.reader.join(STEP_TIMEOUT)
+                for pipe in (self.process.stdin, self.process.stdout):
+                    assert pipe is not None
+                    pipe.close()
         finally:
             try:
                 for name in self.admin.scan_iter(f'{self.prefix}*'):
@@ -136,18 +150,27 @@ class Child:
                 close_client(self.admin)
 
 
-@pytest.fixture
-def child(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., Child]]:
-    url = str(request.getfixturevalue('redis_server_url'))
-    started: list[Child] = []
+@contextlib.contextmanager
+def children(url: str, directory: Path) -> Iterator[Callable[..., Child]]:
+    """Starts processes, and ends each of them, whatever went wrong."""
+    made: list[Child] = []
 
     def start(**spec: Any) -> Child:
-        started.append(Child(url, tmp_path, **spec))
-        return started[-1]
+        made.append(Child(url, directory, **spec))
+        made[-1].start()
+        return made[-1]
 
-    yield start
-    for each in started:
-        each.close()
+    try:
+        yield start
+    finally:
+        for each in made:
+            each.close()
+
+
+@pytest.fixture
+def child(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Callable[..., Child]]:
+    with children(str(request.getfixturevalue('redis_server_url')), tmp_path) as start:
+        yield start
 
 
 def let_go_once_the_loop_has_closed(process: Child) -> None:
@@ -227,3 +250,41 @@ def test_process_with_an_async_backend_exits(child: Callable[..., Child]) -> Non
     assert (held['kind'], held['value']) == ('value', 1)
     process.exits()
     assert process.names() == ['held', 'closed', 'atexit'] and process.keys() == {'gen'}
+
+
+def test_process_that_cannot_be_read_from_is_ended_and_leaves_no_key(
+    redis_server_url: str,  # noqa: F811 (the fixture)
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Of these tests themselves: the process runs already as the thread that reads from it fails to start.
+    made: list[Any] = []
+    popen = subprocess.Popen
+
+    def noted(*args: Any, **kwargs: Any) -> Any:
+        made.append(popen(*args, **kwargs))
+        return made[-1]
+
+    def refused(thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(subprocess, 'Popen', noted)
+    admin = redis.Redis.from_url(redis_server_url, socket_timeout=STEP_TIMEOUT)
+    try:
+        with children(redis_server_url, tmp_path) as start:
+            with monkeypatch.context() as patched, pytest.raises(RuntimeError, match='new thread'):
+                patched.setattr(threading.Thread, 'start', refused)
+                start(op='claim')
+            (process,) = made
+            assert select.select([process.stdout], [], [], EXIT_TIMEOUT)[0]
+            assert json.loads(process.stdout.readline())['event'] == 'held'  # it has claimed its run
+            pattern = json.loads(process.args[-1])['prefix'] + '*'
+            assert process.poll() is None and len(list(admin.scan_iter(pattern))) == 2
+        assert process.returncode == -signal.SIGKILL and list(admin.scan_iter(pattern)) == []
+        assert process.stdin.closed and process.stdout.closed
+    finally:
+        for process in made:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        close_client(admin)

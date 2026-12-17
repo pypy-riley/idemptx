@@ -2600,7 +2600,7 @@ async def test_sync_backend_can_use_anyio_from_thread():
 
     loops = []
     async with client_for(build_app(FromThreadBackend(), Handler())) as client:
-        assert status(await send(client, 'a')) == 'new'
+        assert status(await asyncio.wait_for(send(client, 'a'), STEP_TIMEOUT)) == 'new'
     assert loops and set(loops) == {asyncio.get_running_loop()}
 
 

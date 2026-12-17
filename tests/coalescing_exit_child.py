@@ -1,12 +1,15 @@
 """
-A process of the tests of how an application with @coalesce exits (tests/test_coalescing_exit.py): its event loop ends
-while a request is in progress, as that of an application that is shut down does, and one Redis operation of that request
-is held, with the reply of Redis, until the parent lets it go. It gets what to do as JSON, in its first argument, and
-writes what happens to its standard output, one JSON object a line, in the order in which it happens.
+A process of the tests of how an application with @coalesce exits (tests/test_coalescing_exit.py), while a request is in
+progress. It gets what to do as JSON, in its first argument, and writes what happens to its standard output, one JSON
+object a line, in the order in which it happens.
 
-The steps are ordered, never timed. The request ends, and with it the event loop, only once the operation is held; the
-parent lets the operation go only once it read that the loop has closed; and 'atexit' is written by a function that
-Python calls once it has waited for its threads. The process has no time limit of its own: the parent has one.
+The steps are ordered, never timed. With a sync backend, one Redis operation of the request is held, with the reply of
+Redis, until the parent lets it go. The event loop ends, as that of an application that is shut down does, and the
+request with it, only once the operation is held, and the parent lets the operation go only once it read that the loop
+has closed. Two cases go otherwise. With the loop in a daemon thread, the main thread ends once the operation is held,
+the loop goes on, and the parent lets nothing go. With an async backend, whose operation cannot outlive its loop,
+nothing is held: the request ends once Redis has answered. In each case, 'atexit' is written by a function that Python
+calls once it has waited for its threads. The process has no time limit of its own: the parent has one.
 """
 
 import asyncio
