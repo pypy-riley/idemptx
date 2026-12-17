@@ -2,8 +2,8 @@
 Tests of @coalesce across processes: two "processes" on one event loop, each an app with the endpoint under
 @coalesce, made by one factory, with a Redis backend object of its own on one Redis, so with registries of their own
 and generations in common. Each runs on a real server, sync and async (see tests.test_locking.redis_server_url: skipped
-without one), with an `async def` and a plain `def` endpoint; and on a server that runs no scripts, fakeredis without
-lupa, where each process coalesces its requests within itself only.
+without one), with an `async def` and a plain `def` endpoint; and on a server that runs no scripts, fakeredis made to
+run none, where each process coalesces its requests within itself only.
 
 Every step is ordered with gates, the hooks of the processes and their polls (see tests.coalescing_redis_helpers),
 never with sleeps.
@@ -1584,7 +1584,7 @@ async def test_next_round_whose_requests_are_all_cancelled_releases_its_claim(
 
 @pytest_asyncio.fixture(params=FAKE_KINDS)
 async def scriptless(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, coalescing_state: Any) -> Any:
-    """A Redis that processes share, and that runs no scripts: fakeredis without lupa."""
+    """A Redis that processes share, and that runs no scripts: see Shared."""
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
     made = Shared(request.param)
     try:
@@ -1622,44 +1622,6 @@ async def test_processes_on_a_redis_that_runs_no_scripts_coalesce_their_requests
     assert a.replies == b.replies == [('claim', 'unsupported')]
     assert not a.ops.adapter.lua and not b.ops.adapter.lua and a.ops.breaker.state == b.ops.breaker.state == 'closed'
     assert len(scripts_warnings(caplog)) == 2 and scriptless.keys() == {}
-
-
-@pytest.mark.asyncio
-async def test_coalescing_on_a_redis_without_scripts_leaves_the_lock_of_its_backend_to_find_out_for_itself(
-    scriptless: Shared, handler: Handler, caplog: pytest.LogCaptureFixture, coalescing_state: Any
-) -> None:
-    backend = scriptless.backend()
-    (a,) = (Process(scriptless, handler.endpoint(), backend=backend),)
-    with caplog.at_level(logging.WARNING):
-        await asyncio.wait_for(named('a1', a.send()), STEP_TIMEOUT)
-        assert a.replies == [('claim', 'unsupported')] and backend._scripting_supported is True
-        # The lock finds out on its own that the server runs no scripts, and falls back to its own transactions.
-        assert await resolve(backend.acquire_lock('k', 5, 't')) is True
-        assert await resolve(backend.release_lock('k', 't')) is True
-        assert backend._scripting_supported is False
-        await asyncio.wait_for(named('a2', a.send()), STEP_TIMEOUT)
-    assert a.replies == [('claim', 'unsupported')] and handler.calls == ['a1', 'a2']
-    assert len(scripts_warnings(caplog)) == 1
-
-
-@pytest.mark.asyncio
-async def test_backend_whose_lock_found_no_scripts_still_coalesces_across_processes_with_them(
-    shared: Shared, handler: Handler, coalescing_state: Any
-) -> None:
-    # What the lock of a backend found out about scripts, with a looser test of Redis's answer, is its own: the
-    # adapter of @coalesce, made once the lock had found it out, runs the scripts all the same, and its processes share.
-    backends = [shared.backend() for _ in range(2)]
-    for backend in backends:
-        backend._scripting_supported = False
-    a, b = (Process(shared, handler.endpoint(), backend=backend) for backend in backends)
-    a1 = await leading(handler, a, 'a1')
-    b1 = await following(b, 'b1')
-    handler.gates['a1'].open()
-    await ended_in_redis(a1)
-    b.polls.auto = True
-    b.polls.release()
-    await ended(b1)
-    assert b1.result().json() == {'ran': 'a1'} and handler.calls == ['a1'] and a.ops.adapter.lua
 
 
 # ------------------------------------------------------------------------------------------------ rounds

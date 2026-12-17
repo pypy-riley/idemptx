@@ -40,8 +40,7 @@ What these scripts keep to:
   for a reply that did not come.
 
 The adapters use the client and prefix of the backend object only: they call none of its methods, so a subclass that
-overrides get, set, acquire_lock or the others does not change what they do; nor do they read or change what the
-backend found out about scripts for its own lock (`_scripting_supported`).
+overrides get, set, acquire_lock or the others does not change what they do.
 """
 
 import base64
@@ -514,8 +513,7 @@ class _RedisCoalescing:
     object, is used. idemptx.coalescing then claims nothing more in Redis through it: the requests of that backend
     object are coalesced within each event loop only, until a new backend object, which a restart of the process makes,
     finds out again. Any other error, a user that may not run the scripts included, is a failure of that operation only
-    ('error'), which the circuit breaker sees. This is the adapter's own finding: it neither comes from nor changes what
-    the backend found out for its lock.
+    ('error'), which the circuit breaker sees.
     """
 
     def __init__(self, client: Any, prefix: str, name: str) -> None:

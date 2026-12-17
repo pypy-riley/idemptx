@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
+<!-- source: README.md sha256:eecba2a812d00a984c7ec980cebf0cd6f3ec281617351f4c700b7827e21d7eef -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -221,7 +221,7 @@ async_backend = AsyncRedisBackend(async_client)
 | サポート | CI でのテスト |
 |---|---|
 | redis-py `>=4.5.5,<9` | 4.5.5、5.x・6.x・7.x の最新版、およびバージョン範囲で許される最新リリース |
-| Redis サーバー 7.x、8.x | `redis:7-alpine` と `redis:8-alpine`、スタンドアロン構成 |
+| Lua スクリプトを実行する Redis サーバー 7.x、8.x | `redis:7-alpine` と `redis:8-alpine`、スタンドアロン構成 |
 | バックエンド | `RedisBackend`（同期）と `AsyncRedisBackend`（`redis.asyncio`） |
 | クライアント設定 | RESP2 と RESP3（`protocol=2` / `3`）、`decode_responses` のオン・オフ |
 

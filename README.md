@@ -282,12 +282,12 @@ set in production.
 
 ## 🧩 Redis Compatibility
 
-| Supported             | Tested in CI                                                                |
-|-----------------------|-----------------------------------------------------------------------------|
-| redis-py `>=4.5.5,<9` | 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range allows |
-| Redis server 7.x, 8.x | `redis:7-alpine` and `redis:8-alpine`, standalone                           |
-| Backends              | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
-| Client settings       | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
+| Supported                                   | Tested in CI                                                                |
+|---------------------------------------------|-----------------------------------------------------------------------------|
+| redis-py `>=4.5.5,<9`                       | 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range allows |
+| Redis server 7.x, 8.x that runs Lua scripts | `redis:7-alpine` and `redis:8-alpine`, standalone                           |
+| Backends                                    | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
+| Client settings                             | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
 
 idemptx does not configure the client that you pass in: its protocol, retries, timeouts and pool are up to you. So the
 following is yours to set up:

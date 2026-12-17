@@ -35,6 +35,8 @@ from idemptx import coalesce, coalescing
 from idemptx.backend import AsyncRedisBackend, RedisBackend, _coalescing
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from tests.redis_compat import run_no_scripts
+
 # Longer than a test takes: no Redis operation runs out of time on a busy machine, and no claim expires, unless the test
 # makes it.
 LONG = 60.0
@@ -68,7 +70,9 @@ class Application:
         if self.spec['client'] == 'async':
             backend: Any = AsyncRedisBackend(redis.asyncio.Redis.from_url(self.spec['url'], **options), **self.prefix())
         elif self.spec['client'] == 'fakeredis':
-            backend = RedisBackend(fakeredis.FakeRedis(**options), **self.prefix())
+            client = fakeredis.FakeRedis(**options)
+            run_no_scripts(client)
+            backend = RedisBackend(client, **self.prefix())
         else:
             backend = RedisBackend(redis.Redis.from_url(self.spec['url'], **options), **self.prefix())
 

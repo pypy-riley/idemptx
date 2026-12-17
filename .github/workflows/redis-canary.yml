@@ -88,13 +88,9 @@ jobs:
         run: |
           poetry run python -I -c "
           import importlib.metadata as md
-          import importlib.util
 
-          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis'):
+          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis', 'lupa'):
               print(name, md.version(name))
-          # As in ci.yml: without lupa, the fakeredis backends test the lock's WATCH/MULTI fallback, and @coalesce
-          # on a server that runs no scripts.
-          assert importlib.util.find_spec('lupa') is None, 'lupa is installed: fakeredis would run the Lua scripts'
           "
       - name: Test
         run: make test

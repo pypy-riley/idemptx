@@ -1,8 +1,8 @@
 """
 Helpers for the tests of @coalesce with Redis: the adapter on every kind of client (a real server, sync and async,
-replies as bytes and as str, every protocol; fakeredis, which runs no scripts without lupa, for what a server without
-them comes to), what Redis holds for a digest, and two "processes" on one event loop: two apps made by one factory, each
-with a backend object of its own, on one Redis.
+replies as bytes and as str, every protocol; fakeredis, made to run no scripts, for what a server that runs none comes
+to), what Redis holds for a digest, and two "processes" on one event loop: two apps made by one factory, each with a
+backend object of its own, on one Redis.
 """
 
 import asyncio
@@ -31,7 +31,7 @@ from idemptx.backend._coalescing import (
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 
 from tests.coalescing_helpers import build, hooks_of
-from tests.redis_compat import aclose_client, close_client
+from tests.redis_compat import aclose_client, close_client, run_no_scripts
 from tests.test_locking import REAL_REDIS_PROTOCOLS, STEP_TIMEOUT, backend_of_kind, resolve, wait_until
 
 # A payload limit larger than anything the tests write.
@@ -167,15 +167,20 @@ class Side:
 async def side_of(
     request: Any, kind: str, *, url: str | None = None, prefix: str | None = None, **client_options: Any
 ) -> AsyncIterator[Side]:
-    """A Side on a fresh backend of `kind` (see tests.test_locking.backend_of_kind): fakeredis on its own server."""
+    """
+    A Side on a fresh backend of `kind` (see tests.test_locking.backend_of_kind): fakeredis on its own server, which
+    runs no scripts.
+    """
     if kind.startswith('fakeredis'):
         server = fakeredis.FakeServer()
         if kind == 'fakeredis':
             client: Any = fakeredis.FakeRedis(server=server, **client_options)
+            run_no_scripts(client)
             yield Side(RedisBackend(client, prefix=prefix or 'idempotency:'))
             close_client(client)
         else:
             client = fakeredis.aioredis.FakeRedis(server=server, **client_options)
+            run_no_scripts(client)
             yield Side(AsyncRedisBackend(client, prefix=prefix or 'idempotency:'))
             await aclose_client(client)
         return
@@ -184,16 +189,16 @@ async def side_of(
 
 
 # A real server, which runs the scripts: the one of IDEMPTX_TEST_REDIS_URL, or one that the tests start (see
-# tests.test_locking.redis_server_url); the tests that need it are skipped without either. fakeredis runs no scripts
-# (no lupa): its kinds are for what a server without them comes to.
+# tests.test_locking.redis_server_url); the tests that need it are skipped without either. The kinds of fakeredis are for
+# what a server that runs no scripts comes to: see run_no_scripts.
 REDIS_KINDS = ['real-redis', 'real-redis-async']
 FAKE_KINDS = ['fakeredis', 'fakeredis-async']
 
 
 class Shared:
     """
-    The Redis that the "processes" of a test share: a fakeredis server of its own, or a real one, at `url`, and a key
-    prefix of the test's own, whose keys are deleted at the end.
+    The Redis that the "processes" of a test share: a fakeredis server of its own, which runs no scripts, or a real one,
+    at `url`, and a key prefix of the test's own, whose keys are deleted at the end.
     """
 
     def __init__(self, kind: str, url: str | None = None) -> None:
@@ -218,6 +223,7 @@ class Shared:
         options.setdefault('socket_timeout', STEP_TIMEOUT)
         if self.server is not None:
             client = (fakeredis.aioredis.FakeRedis if is_async else fakeredis.FakeRedis)(server=self.server, **options)
+            run_no_scripts(client)
         else:
             client = (aioredis.Redis if is_async else redis.Redis).from_url(url or self.url, **options)
         self.clients.append(client)

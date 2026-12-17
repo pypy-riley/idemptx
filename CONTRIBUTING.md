@@ -17,8 +17,9 @@ make check-links  # check the links and the anchors of every Markdown file (see 
 make example    # run the payments example in Docker and check its demo (see The payments example)
 ```
 
-Tests use an in-memory backend and fakeredis. To also run every backend test against a real Redis server, point
-`IDEMPTX_TEST_REDIS_URL` at one; each test uses its own key prefix and deletes its keys afterwards:
+Tests use an in-memory backend and fakeredis, which runs the lock's Lua scripts with `lupa` (the `lua` extra of
+fakeredis installs it). To also run every backend test against a real Redis server, point `IDEMPTX_TEST_REDIS_URL` at
+one; each test uses its own key prefix and deletes its keys afterwards:
 
 ```bash
 IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 make test
@@ -47,25 +48,10 @@ type) and others that must raise `redis.InvalidResponse`: a command that a backe
 starts to accept, goes into these tables. Its `EchoServer`, a TCP server on 127.0.0.1 that sends back each byte it
 receives, stands for a connection that connected to itself, without depending on which port the system picks.
 
-The `WATCH`/`MULTI` fallback of the lock, which runs on a server without Lua scripting, is tested on fakeredis (which
-runs no scripts without `lupa`, and keeps the `WATCH` of each connection as Redis does) and on a real Redis, with the
-backend's `_scripting_supported` set to `False`. `drop_connections_during_watch` in `tests/test_locking.py` drops every
-connection of the client's pool, those in use included, as an application calling `disconnect()` on the pool does:
-right after the first `WATCH`, or right before the first `MULTI` ... `EXEC` is sent. It can also change the lock or the
-stored response then, through another connection, as another request would. The events it returns show whether the
-operation read and compared again on the new connection. `interfere_with_watch_attempts` does such things at each
-attempt of a plan, and can also change a watched key without changing who owns the lock, or lose the reply to a
-`MULTI` ... `EXEC` that Redis ran; `InterruptedReply` makes reading the reply to `MULTI` ... `EXEC` fail, or wait until
-it is cancelled; and `Borrower` takes the connection the moment it goes back to the pool, as the next user of a pool of
-one connection would. `client_retrying` gives the client a retry policy, `set_retry_at_first_read` has the
-application set one with `set_retry()` while a transaction runs, and `BoundedBackoff` counts the retries and makes a
-retry loop that does not end fail the test instead of hanging it. `tests/test_locking_faults.py` loses the replies of a
-transaction, and closes its connection, through the proxy of `tests/redis_fault_proxy.py`, on a real Redis.
-
-`@coalesce` across processes runs Lua scripts only: its tests that reach Redis (`tests/test_coalescing_redis.py`,
-`tests/test_coalescing_two_level.py`, `tests/test_coalescing_faults.py`) run on a real server, that of
-`IDEMPTX_TEST_REDIS_URL` or one they start, and are skipped, saying why, without either. On fakeredis, which runs no
-scripts without `lupa`, they test that each process then coalesces its requests within itself only.
+The tests of `@coalesce` that reach Redis (`tests/test_coalescing_redis.py`, `tests/test_coalescing_two_level.py`,
+`tests/test_coalescing_faults.py`) run on a real server, that of `IDEMPTX_TEST_REDIS_URL` or one they start, and are
+skipped, saying why, without either. What a server that runs no Lua scripts comes to is tested on fakeredis, for the
+lock as for `@coalesce`: `run_no_scripts` in `tests/redis_compat.py` gives its client the answers of such a server.
 
 `tests/test_coalescing_faults.py` injects the faults of a network with `tests/redis_fault_proxy.py`, a TCP proxy for
 tests only, which listens on 127.0.0.1, on a port of its own, and forwards to that real server. A test points a client
@@ -199,10 +185,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   version and with redis-py `latest`, and redis-py 4.5.5 and `latest` each run with each FastAPI version, each Redis
   server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
   test and runs `make test-cov` against its Redis server, then uploads the coverage to Codecov (see
-  [Coverage](#coverage)). It also checks that `lupa` is not installed: without it fakeredis rejects Lua scripts, so the
-  fakeredis backends test the `WATCH`/`MULTI` fallback of the lock, and `@coalesce` on a server that runs no scripts,
-  while the real Redis runs the scripts. The job with the newest
-  Python, redis-py and FastAPI then runs `make typecheck`, and mypy for its own Python version.
+  [Coverage](#coverage)). The job with the newest Python, redis-py and FastAPI then runs `make typecheck`, and mypy for
+  its own Python version.
 - **Test (lowest versions)**: Python 3.10, redis-py 4.5.5, FastAPI 0.110.1, Starlette 0.37.2, anyio 3.7.1 and Redis
   7, pinned with pip and checked before `make test-cov` runs (see
   [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette and anyio

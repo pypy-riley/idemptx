@@ -43,16 +43,14 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
 - `src/idemptx/backend/_coalescing.py`: the Redis side of `@coalesce`, private: its keys, Lua scripts and payload
   format, and its six operations (claim, refresh, release, finish, publish, poll), each a Lua script, in a sync and an
   async adapter. Keep the two adapters symmetric: a change to one needs the matching change, and test, in the other.
-  Coalescing has no `WATCH`/`MULTI` path: an operation sends EVALSHA and, only when Redis answers NOSCRIPT, SCRIPT LOAD
-  once and EVALSHA once more, one command for each call of the adapter, which checks the operation's `_OpBudget` before
-  it sends it and never goes on to the next on its own: the request starts each of them, once it took a cancellation
-  that is pending (`_RedisOps.run`), and the worker thread of a sync adapter never sends two. It never sends a command
-  again on its own for a reply that did not come. A server that answers that it does not know EVALSHA or SCRIPT
-  (`_NO_SCRIPTING`: an error that starts so, with the name whole, in a pair of quotes, and that of the command just
-  sent; nothing looser) turns the adapter's `lua` off, with a warning logged once, and from then on that backend object
-  coalesces within each event loop only; any other error, `NOPERM` included, is a failure like any other. The adapters
-  neither read nor change the `_scripting_supported` of the backend: the lock's `WATCH`/`MULTI` fallback in
-  `backend/redis.py` is its own.
+  An operation sends EVALSHA and, only when Redis answers NOSCRIPT, SCRIPT LOAD once and EVALSHA once more, one command
+  for each call of the adapter, which checks the operation's `_OpBudget` before it sends it and never goes on to the
+  next on its own: the request starts each of them, once it took a cancellation that is pending (`_RedisOps.run`), and
+  the worker thread of a sync adapter never sends two. It never sends a command again on its own for a reply that did
+  not come. A server that answers that it does not know EVALSHA or SCRIPT (`_NO_SCRIPTING`: an error that starts so,
+  with the name whole, in a pair of quotes, and that of the command just sent; nothing looser) turns the adapter's `lua`
+  off, with a warning logged once, and from then on that backend object coalesces within each event loop only; any other
+  error, `NOPERM` included, is a failure like any other.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -201,68 +199,26 @@ is the value of the first line, and the signature has the value of each line, in
 header names are all lowercase keeps the storage key and the signature of idemptx 0.4.0. `COMPATIBLE_REQUESTS` in
 `tests/test_request_headers.py` pins both: never change its expected values to make a change pass.
 
+Each operation of the Redis backends on the lock is one Lua script, run through `_run_script` in
+`src/idemptx/backend/redis.py`, taking the lock included: never take it with a command of its own (`SET NX`), which
+would also succeed on a server that runs no scripts, and leave a lock there that nothing can refresh or release. The
+check for such a server (`_runs_no_scripts`) may be loose, since it decides the message of the `redis.ResponseError`
+only; an error that redis-py has a class of its own for, such as `NoPermissionError`, comes out as it is.
+
 The six methods of the Redis backends take a lock as held, extended or released, and a response as stored, only on a
 value that redis-py returns when Redis did so, never on one that is merely true: redis-py returns a list, the command
 itself, when a TCP connection that connected to itself sends it back. Every value that redis-py returns to them goes
-through the helpers of `src/idemptx/backend/redis.py` (`_value` for `GET`, `_ok` for `SET` and `WATCH`, `_flag` for the
-replies 1 and 0, `_exec_replies` and `_check_stored` for `EXEC`), which accept what redis-py's own response callback
-makes of Redis's reply, and that reply as it is, and raise `redis.InvalidResponse` for anything else. They accept a
-built-in type itself only (`_is_exactly`), never a subclass, whose `__eq__` and `__bool__` could turn a 0 of Redis into
-a success, and never make a bool of a reply. They cannot see what came over the connection: an invalid reply that
-redis-py turned into an accepted value, or the reply to another command that looks right, passes, and the documentation
-promises no more. Such an error starts nothing over, never turns scripting off, and never names the reply, a key or a
-token. `tests/test_redis_replies.py` has the table of the values of each command: a command that a backend starts to use
-needs its check and its entries there. `docs/redis-compatibility.md` lists the accepted values for applications that set
-response callbacks: change the two together. `@coalesce` checks the replies to its own scripts, some of them arrays, in
+through the helpers of `src/idemptx/backend/redis.py` (`_value` for `GET`, `_check_ok` for `SET`, `_flag` for
+`EVALSHA`), which accept what redis-py's own response callback makes of Redis's reply, and that reply as it is, and
+raise `redis.InvalidResponse` for anything else. They accept a built-in type itself only (`_is_exactly`), never a
+subclass, whose `__eq__` and `__bool__` could turn a 0 of Redis into a success, and never make a bool of a reply. They
+cannot see what came over the connection: an invalid reply that a response callback turned into an accepted value, or
+the reply to another command that looks right, passes, and the documentation promises no more. Nothing is sent again
+after such an error, which never names the reply, a key or a token. `tests/test_redis_replies.py` has the table of the
+values of each command: a command that a backend starts to use needs its check and its entries there.
+`docs/redis-compatibility.md` lists the accepted values for applications that set response callbacks: change the two
+together. `@coalesce` checks the replies to its own scripts, some of them arrays, in
 `src/idemptx/backend/_coalescing.py`.
-
-On a server without Lua scripting, the lock's compare-and-set runs as a `WATCH`/`MULTI`/`EXEC` transaction
-(`_atomically` in `src/idemptx/backend/redis.py`). Its reads and commands go on the connection the `WATCH` was sent on,
-or not at all: a `WATCH` holds on its connection only, and redis-py connects again without raising when that connection
-was dropped (the application calling `disconnect()` on the client's pool, a failed health check), so a read or a
-transaction sent then would go without the compare. From the reply to the `WATCH` until the pipeline resets,
-`_KeepWatchConnection` changes that connection object, and nothing else:
-
-- `connect` and `connect_check_health` raise instead of connecting: every redis-py in the supported range, sync and
-  async, connects through one of them before it sends a command, never to read a reply;
-- `retry` is a policy that sends nothing again (`_RetryNothing`, `_AsyncRetryNothing`), in place of the client's:
-  every redis-py in the range runs each command of a pipeline through the `retry` of its connection, and nothing else
-  retries one. The client's policy must take no part: from redis-py 5.0.2 on, one that retries on `WatchError` or on
-  any exception sends `MULTI` ... `EXEC` again once `EXEC` found a watched key changed, when redis-py no longer
-  watches, so without the `WATCH`, and one that retries without end would loop on the refusal to connect, out of
-  `_atomically`'s reach. Connection errors and timeouts still go through redis-py's failure handler, which raises
-  `WatchError` while watching, whatever errors the client's policy lists, and the policy tells the guard first
-  (`failed`, once per attempt, however many failure handlers the error goes through); any other error, a refusal
-  included, goes through it as it is.
-
-A connection problem starts the operation again from the `WATCH`: a refusal, or a connection that failed during the
-transaction. They count together, at most `_MAX_CONNECTION_PROBLEMS` restarts in an operation, then it raises
-`redis.ConnectionError`. The guard counts them itself (`refused`, `failed`), whatever comes out of the attempt. A retry
-policy that the application sets on the client during the transaction (`set_retry()` sets it on the connections in use
-too) runs the rest of it: it may turn a refusal into a `WatchError`, and may run into several refusals in one attempt,
-each of which counts, but it does not call `failed`, so that a connection that fails in that attempt may not count, and
-the operation may then start over more than `_MAX_CONNECTION_PROBLEMS` times: the limit holds only while the client's
-settings stay as they are. A `WatchError` with no connection problem (a changed key, one that a response callback of the
-application raised) starts over as often as it happens, as it always did. The count is for the whole operation, not for
-problems in a row: one that a successful read reset would never end when only the reply to `MULTI` ... `EXEC` is lost,
-and one that a changed key reset would never end when the two alternate. The error leaves the outcome unknown, never
-"nothing was written": each `MULTI` ... `EXEC` sent before, under its own `WATCH`, may have run and lost its reply,
-which redis-py raises `WatchError` for. How an error or a cancellation once `MULTI` ... `EXEC` was sent comes out is
-redis-py's; it is never taken for a new connection. The pipeline's `reset`, which it wraps on that pipeline object,
-first puts back each attribute that still has the value it set, before the `UNWATCH` and before the connection goes back
-to the pool, so that the reset, the next user of the connection, PubSub, the handshake, the connect callbacks and the
-client's retry policy are redis-py's own; a value set since (a retry policy of `set_retry()`) stays. Changing the retry
-policy during a transaction is not supported (`docs/redis-compatibility.md`): the guard still counts each refusal, may
-miss a connection that fails in the attempt in which the policy changed, and keeps the newer value, and a policy that
-retries every exception without end may keep the operation in redis-py's retries. Don't build it on redis-py's connect
-callbacks: a callback that removes itself as it runs makes redis-py skip the next one. Test a change to the fallback
-with the helpers of that section of `tests/test_locking.py` (`drop_connections_during_watch`,
-`interfere_with_watch_attempts`, `InterruptedReply`, `Borrower`, `client_retrying`, `set_retry_at_first_read` and
-`BoundedBackoff`, which makes a retry loop that does not end fail the test instead of hanging it), and with lost replies
-through the proxy of `tests/redis_fault_proxy.py` (`tests/test_locking_faults.py`), on the sync and async backends of
-fakeredis and of a real Redis, with and without a change to the lock or the stored response in between, with the
-client's default retry policy, with one that retries on `WatchError` or on any exception, and with one set during the
-transaction, and run them on the lowest and the highest redis-py of the supported range.
 
 ### Coalescing
 
@@ -353,7 +309,7 @@ that prove them under concurrency:
   released nor that the process exits while a call goes on.
 - Tests of `@coalesce` live in `tests/test_coalescing.py` and `tests/test_coalescing_stacking.py`, with the helpers of
   `tests/coalescing_helpers.py`; those of Redis in `tests/test_coalescing_redis.py` (the adapters, on a real Redis with
-  both protocols and `decode_responses`, and on fakeredis, which runs no scripts), `tests/test_coalescing_two_level.py`
+  both protocols and `decode_responses`, and on fakeredis made to run no scripts), `tests/test_coalescing_two_level.py`
   (two "processes" in one event loop), `tests/test_coalescing_faults.py` (the breaker, time limits, and faults of the
   network through `tests/redis_fault_proxy.py`, a proxy for tests only that listens on 127.0.0.1) and
   `tests/test_coalescing_processes.py` (real processes, with a real Redis only), with the helpers of
@@ -364,7 +320,7 @@ that prove them under concurrency:
   `_Hooks`, never with `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation
   sources (and `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
   `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
-  scripts does on fakeredis; and use the `coalescing_state` fixture, which checks at the end of each test that no group
+  scripts does on fakeredis (`run_no_scripts` in `tests/redis_compat.py`); and use the `coalescing_state` fixture, which checks at the end of each test that no group
   of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
   for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
   processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that the test left,
@@ -384,8 +340,8 @@ that prove them under concurrency:
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
-- Don't add `lupa` (or `fakeredis[lua]`) to the dev dependencies: CI checks that it is absent, so that fakeredis
-  exercises the `WATCH`/`MULTI` fallback of the lock, and `@coalesce` on a server that runs no scripts.
+- Keep the `lua` extra of fakeredis in the dev dependencies: fakeredis runs the lock's Lua scripts with the `lupa` that it
+  installs.
 - The package ships `py.typed`, so annotations of the public API are part of it: annotate every public name fully
   (no bare `dict` or `Callable`). `tests/typing/` states what users' type checkers must infer (`assert_type`) and
   report (`# type: ignore[<code>]`); a change to a public signature updates those cases, and `make typecheck` must

@@ -115,7 +115,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | 回覆 |
 | Lua scripting / script | Lua 腳本 |
 | transaction | 交易 |
-| fallback | 備援方案 |
 | permission | 權限 |
 | prefix | 前綴 |
 | slot / hash tag | 雜湊槽（slot）／雜湊標籤（hash tag） |
@@ -240,7 +239,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | 回复 |
 | Lua scripting / script | Lua 脚本 |
 | transaction | 事务 |
-| fallback | 回退方案 |
 | permission | 权限 |
 | prefix | 前缀 |
 | slot / hash tag | 哈希槽（slot）／哈希标签（hash tag） |
@@ -366,7 +364,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | respuesta (de Redis) |
 | Lua scripting / script | scripts de Lua / script de Lua |
 | transaction | transacción |
-| fallback | mecanismo alternativo |
 | permission | permiso |
 | prefix | prefijo |
 | slot / hash tag | ranura (slot) / etiqueta hash (hash tag) |
@@ -494,7 +491,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | 応答 |
 | Lua scripting / script | Lua スクリプト |
 | transaction | トランザクション |
-| fallback | フォールバック |
 | permission | 権限 |
 | prefix | プレフィックス |
 | slot / hash tag | スロット（slot） / ハッシュタグ（hash tag） |
@@ -623,7 +619,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | 회신 |
 | Lua scripting / script | Lua 스크립트 |
 | transaction | 트랜잭션 |
-| fallback | 폴백 |
 | permission | 권한 |
 | prefix | 접두사 |
 | slot / hash tag | 슬롯(slot) / 해시 태그(hash tag) |
@@ -703,11 +698,11 @@ the English term in parentheses. A language may keep more terms in English, as i
 - Formal register: the reader is *Sie* (*Ihr Endpoint*, *Lesen Sie*); otherwise impersonal or passive.
 - Terms that German-speaking developers use in English stay in English, with a fixed gender: der Request, die
   Response, der Endpoint, der Lock, der Cache (*cachen*, *gecacht*), das Backend, der Header, der Body, der Hash, das
-  Token, der Retry, der Timeout, die Lease, der Slot, der Hash-Tag, der Fallback, der Worker-Thread, der Event-Loop,
-  der Threadpool, das Backoff, der Traceback.
+  Token, der Retry, der Timeout, die Lease, der Slot, der Hash-Tag, der Worker-Thread, der Event-Loop, der
+  Threadpool, das Backoff, der Traceback.
 - Nouns are capitalized. Compounds with an English part or with inline code take a hyphen (*Request-Signatur*,
-  *Storage-Backend*, *Lock-Erneuerung*, `Idempotency-Key`-Header, `def`-Endpoint, `WATCH`/`MULTI`-Fallback); German
-  compounds are written as one word (*Statuscode*, *Idempotenzschlüssel*, *Datenbanktransaktion*).
+  *Storage-Backend*, *Lock-Erneuerung*, `Idempotency-Key`-Header, `def`-Endpoint); German compounds
+  are written as one word (*Statuscode*, *Idempotenzschlüssel*, *Datenbanktransaktion*).
 - Section names in italics, as in `README.md` (*Storage-Ausfälle*).
 - Decimal comma in prose (`0,1 s`); code stays as it is. *e.g.* is *z. B.*
 - *response* (HTTP) is Response and *reply* (Redis) is Antwort, so that the two stay apart; *key* is Schlüssel.
@@ -752,7 +747,6 @@ the English term in parentheses. A language may keep more terms in English, as i
 | reply (Redis) | Antwort |
 | Lua scripting / script | Lua-Skripting / Lua-Skript |
 | transaction | Transaktion |
-| fallback | Fallback |
 | permission | Berechtigung |
 | prefix | Präfix |
 | slot / hash tag | Slot / Hash-Tag |

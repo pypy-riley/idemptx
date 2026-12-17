@@ -9,6 +9,60 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `RedisBackend` and `AsyncRedisBackend` need a Redis server that runs Lua scripts (`EVALSHA` and `SCRIPT LOAD`). The
+  `WATCH`/`MULTI`/`EXEC` transactions that the lock fell back to on a server without them are gone: on such a server,
+  each request that needs the lock now fails before it takes the lock and before its endpoint runs, with a
+  `redis.ResponseError` that says what idemptx needs (a `500`, unless your application handles it). This also affects
+  tests that use fakeredis without its `lua` extra. `@coalesce` is as before: on such a server, it coalesces within each
+  worker only. Read [Upgrading from 0.5.x](#upgrading-from-05x) before you upgrade.
+
+### Changed
+
+- The lock is taken with a Lua script, as it was already refreshed and released. 0.5.x sent `SET NX` and, if the lock
+  was already held, a `GET`. A Redis user that already runs the scripts needs no new permission. One that may not run
+  them now takes no lock: each attempt gets a `500`, where retries got `409` until `lock_ttl` had passed. If the
+  permission for `SET` is missing, taking the lock now raises a plain `redis.ResponseError`, no longer its subclass
+  `NoPermissionError`.
+
+### Upgrading from 0.5.x
+
+If your Redis runs Lua scripts, also for the user that your application connects as, you have nothing to change but,
+maybe, your tests: the public API, the options and their defaults, the backend interface and the supported versions of
+Python, redis-py and FastAPI are those of 0.5.3.
+
+1. **Check that your Redis runs Lua scripts**, with the connection settings and the user of your application. Load a
+   script, then run it by the SHA that this prints:
+
+   ```bash
+   redis-cli SCRIPT LOAD 'return 1'
+   redis-cli EVALSHA <sha> 0
+   ```
+
+   The second command must print `1`. `unknown command` from either means that the server runs no scripts, and `NOPERM`
+   that the user lacks `+script|load` or `+evalsha`. 0.5.x also logs a warning when it uses the transactions:
+   `Redis server does not support Lua scripting`.
+
+   If another user loads the scripts for your application, run `SCRIPT LOAD` as that user and `EVALSHA` as the user of
+   your application, and have the new script, the one that takes the lock, loaded too.
+2. **If it does not run them, change that before you upgrade.** Allow the scripts, or move to a Redis that runs them. If
+   you move, take the keys along with the time they have left, and never let instances on the old and the new server
+   serve the same requests: each server would have locks and responses of its own.
+3. **Keep `+watch +multi +exec +unwatch`, if your Redis user has them, until no process runs 0.5.x any more.** You can
+   then remove any of these permissions that nothing else using this Redis account needs. A backend object of 0.5.x that
+   once found no scripts uses the transactions for as long as its process runs, also after you allow the scripts.
+   Without these permissions, it would take locks that it cannot release.
+4. **In tests with fakeredis**, install `fakeredis[lua]`.
+
+This version computes the same storage keys and signatures as 0.5.x and uses the same Redis key names, locks and cache
+records. On a Redis that runs Lua scripts, it replays the responses that 0.5.x stored, and instances of both can serve
+the same requests at the same time, as during a rolling deploy or when you roll back. On one that does not, don't deploy
+it: its instances answer each request that needs the lock with a `500`.
+
+If you upgrade from a version before 0.5.3, read [Upgrading from 0.5.2](#upgrading-from-052) as well, which also says
+what to read when you upgrade from an earlier version.
+
 ## [0.5.3] - 2026-12-18
 
 ### Changed

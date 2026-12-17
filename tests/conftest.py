@@ -67,9 +67,9 @@ def pytest_runtest_makereport(item, call):
 @pytest.fixture(scope='module', autouse=True)
 def nothing_left_to_collect():
     """
-    Collects what the tests of the modules before left, on an event loop of its own: redis-py reports a client or
-    pipeline that still holds a connection to the event loop that runs where it is collected. That could be the loop of
-    a test that checks that its own loop reported nothing, which would then fail for what another test left.
+    Collects what the tests of the modules before left, on an event loop of its own: redis-py reports a client that
+    still holds a connection to the event loop that runs where it is collected. That could be the loop of a test that
+    checks that its own loop reported nothing, which would then fail for what another test left.
     """
 
     async def collect():

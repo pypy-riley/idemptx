@@ -44,7 +44,6 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 from idemptx import decorator as decorator_module
-from idemptx.backend import redis as redis_backend
 from idemptx.backend.base import AsyncStorageBackend
 from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
@@ -55,12 +54,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from tests.redis_compat import aclose_client, close_client
-
-try:
-    from redis.event import AfterConnectionReleasedEvent, AsyncAfterConnectionReleasedEvent, EventDispatcher
-except ImportError:  # redis-py before 5.3 has no events
-    AfterConnectionReleasedEvent = AsyncAfterConnectionReleasedEvent = EventDispatcher = None
+from tests.redis_compat import aclose_client, close_client, run_no_scripts
 
 # Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
 STEP_TIMEOUT = 5
@@ -227,6 +221,10 @@ def logged(caplog, text: str, *, with_traceback: bool = False) -> bool:
 # --------------------------------------------------------------------------- backends
 
 
+def connections_in_use(storage) -> int:
+    return len(storage.redis.connection_pool._in_use_connections)
+
+
 def _free_port() -> int:
     try:
         with socket.socket() as sock:
@@ -239,8 +237,8 @@ def _free_port() -> int:
 @pytest.fixture(scope='module')
 def redis_server_url():
     """
-    A real Redis for the Lua scripts of the lock and of @coalesce, which fakeredis cannot run without the optional
-    `lupa` package.
+    A real Redis, for what the tests do not leave to fakeredis: the scripts of @coalesce, the ACL, the script cache and
+    each protocol.
 
     Uses IDEMPTX_TEST_REDIS_URL if set, else starts a throwaway redis-server; skips when neither is available.
     """
@@ -251,7 +249,7 @@ def redis_server_url():
 
     binary = shutil.which('redis-server')
     if binary is None:
-        pytest.skip('redis-server not installed: Lua scripts are only exercised against a real Redis')
+        pytest.skip('redis-server not installed, and IDEMPTX_TEST_REDIS_URL not set')
 
     port = _free_port()
     process = subprocess.Popen(
@@ -346,7 +344,7 @@ def redis_backend_params() -> list:
 
 @pytest_asyncio.fixture(params=[pytest.param(('memory', {}), id='memory'), *redis_backend_params()])
 async def lock_backend(request):
-    """Every backend implementation; the 'real-redis' variants run the Lua scripts on a real server."""
+    """Every backend implementation; the 'real-redis' variants use a real server."""
     kind, client_options = request.param
     async with backend_of_kind(request, kind, **client_options) as storage:
         yield storage
@@ -375,34 +373,26 @@ async def lock_seconds_left(storage, key: str) -> float:
     return await resolve(storage.redis.pttl(storage._lock_key(key))) / 1000
 
 
-def lose_set_nx_reply_and_retry(storage) -> list:
+def lose_acquire_reply_and_retry(storage) -> list:
     """
-    Makes the backend's Redis client act like redis-py with retries enabled (retry_on_timeout=True, retry=..., or
-    the defaults of redis-py 6+) when the reply to a SET NX is lost: the command has run on the server, but the
-    client never sees the reply, so it sends the command again and returns the reply to that retry.
-
-    Returns the list of keys this happened for.
+    Makes the backend's Redis client act like redis-py with retries enabled when the reply to the script that takes the
+    lock is lost: it has run on the server, but the client never sees the reply, so it sends it again and returns the
+    reply to that retry. Returns the list of the keys this happened for.
     """
-    send = storage.redis.set
+    run = storage._acquire_script
     retried = []
 
-    if isinstance(storage, AsyncRedisBackend):
+    async def run_twice(keys, args):
+        await run(keys=keys, args=args)  # runs on the server; its reply never arrives
+        retried.extend(keys)
+        return await run(keys=keys, args=args)
 
-        async def set_with_lost_reply(name, *args, **kwargs):
-            if kwargs.get('nx'):
-                await send(name, *args, **kwargs)  # runs on the server; its reply never arrives
-                retried.append(name)
-            return await send(name, *args, **kwargs)
+    def run_twice_sync(keys, args):
+        run(keys=keys, args=args)
+        retried.extend(keys)
+        return run(keys=keys, args=args)
 
-    else:
-
-        def set_with_lost_reply(name, *args, **kwargs):
-            if kwargs.get('nx'):
-                send(name, *args, **kwargs)  # runs on the server; its reply never arrives
-                retried.append(name)
-            return send(name, *args, **kwargs)
-
-    storage.redis.set = set_with_lost_reply
+    storage._acquire_script = run_twice if isinstance(storage, AsyncRedisBackend) else run_twice_sync
     return retried
 
 
@@ -651,7 +641,7 @@ async def test_acquire_lock_again_with_the_owner_token_succeeds_without_extendin
 
 @pytest.mark.asyncio
 async def test_acquire_retried_after_a_lost_reply_finds_its_own_lock(redis_lock_backend):
-    retried = lose_set_nx_reply_and_retry(redis_lock_backend)
+    retried = lose_acquire_reply_and_retry(redis_lock_backend)
 
     assert await resolve(redis_lock_backend.acquire_lock('k', ttl=10, token='a')) is True
     assert await resolve(redis_lock_backend.acquire_lock('k', ttl=10, token='b')) is False  # retried too: still 'a's
@@ -685,7 +675,7 @@ async def test_lease_of_a_retried_acquire_counts_from_when_it_was_first_sent():
 
 @pytest.mark.asyncio
 async def test_request_whose_lock_reply_was_lost_and_retried_runs_once(redis_lock_backend):
-    lose_set_nx_reply_and_retry(redis_lock_backend)
+    lose_acquire_reply_and_retry(redis_lock_backend)
     handler = Handler()
 
     async with client_for(build_app(redis_lock_backend, handler)) as client:
@@ -727,8 +717,10 @@ async def test_expired_owner_cannot_release_or_refresh_next_owners_lock(lock_bac
 async def test_refresh_lock_requires_live_owned_lock(lock_backend):
     assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='a')) is False
     assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
-    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='a')) is True
-    assert await resolve(lock_backend.refresh_lock('k', ttl=10, token='b')) is False
+    assert await resolve(lock_backend.refresh_lock('k', ttl=20, token='a')) is True
+    assert 10 < await lock_seconds_left(lock_backend, 'k') <= 20
+    assert await resolve(lock_backend.refresh_lock('k', ttl=60, token='b')) is False
+    assert 10 < await lock_seconds_left(lock_backend, 'k') <= 20
 
 
 @pytest.mark.asyncio
@@ -3290,6 +3282,30 @@ async def test_queued_sync_endpoint_does_not_start_after_its_lease_ran_out(monke
     assert_only_b_ran(result, b_state)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', CANCEL_SOURCES)
+async def test_request_cancelled_while_it_confirms_its_lock_never_runs_the_endpoint(lock_backend, source):
+    storage, confirming, handler = HookedBackend(lock_backend), asyncio.Event(), Handler()
+
+    async def reply_never_arrives(info):
+        confirming.set()
+        await asyncio.Event().wait()
+
+    storage.after['refresh_lock'] = reply_never_arrives  # the refresh that confirms the lock before the endpoint starts
+    cancel = CANCEL_SOURCES[source]()
+    async with client_for(cancel.install(build_app(storage, handler))) as client:
+        task = asyncio.create_task(send(client, 'k'))
+        await wait_for(confirming)
+        cancel.cancel(task)
+        await cancel.issued()
+        await ended(task)
+        await cancel.ended_cancelled(task)
+        await wait_for_abandoned_tasks()
+        del storage.after['refresh_lock']
+        assert handler.calls == 0
+        assert status(await send(client, 'k')) == 'new'  # the lock was given back
+
+
 # --------------------------------------------------------------------------- 4. key namespaces and composition
 
 
@@ -3575,193 +3591,45 @@ async def test_release_failure_does_not_mask_successful_response(backend, caplog
 # --------------------------------------------------------------------------- 7. Redis-specific behaviour
 
 
-@pytest.mark.asyncio
-async def test_real_redis_runs_lua_scripts(redis_server_url):
-    client = aioredis.Redis.from_url(redis_server_url)
-    storage = AsyncRedisBackend(client, prefix=f'idemptx-test:{uuid.uuid4().hex}:')
-    try:
-        assert await storage.acquire_lock('k', ttl=10, token='a') is True
-        assert await storage.refresh_lock('k', ttl=20, token='a') is True
-        assert 10_000 < await client.pttl(storage._lock_key('k')) <= 20_000
-        assert await storage.release_lock('k', token='b') is False
-        assert await storage.release_lock('k', token='a') is True
-        assert storage._scripting_supported is True
-    finally:
-        await aclose_client(client)
-
-
-UNKNOWN_EVALSHA = "unknown command 'evalsha', with args beginning with: "
-
-
-def without_lua(storage):
-    """Make every lock script fail the way a server without scripting does, whatever fakeredis supports."""
-    calls = []
-
-    def unsupported(keys, args):
-        calls.append(keys)
-        raise redis.ResponseError(UNKNOWN_EVALSHA)
-
-    async def unsupported_async(keys, args):
-        return unsupported(keys, args)
-
-    script = unsupported_async if isinstance(storage, AsyncRedisBackend) else unsupported
-    storage._release_script = storage._refresh_script = storage._commit_script = script
-    return calls
-
-
-def test_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
-    caplog.set_level(logging.WARNING, logger='idemptx')
-    storage = RedisBackend(fakeredis.FakeRedis())
-    script_calls = without_lua(storage)
-
-    assert storage.acquire_lock('k', ttl=10, token='a') is True
-    assert storage.refresh_lock('k', ttl=10, token='a') is True
-    assert storage.release_lock('k', token='b') is False
-    assert storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
-    assert storage.get('k') == {'v': 1}
-    assert storage.acquire_lock('k', ttl=10, token='c') is True  # the commit released the lock
-    assert storage.release_lock('k', token='c') is True
-
-    assert storage._scripting_supported is False
-    assert len(script_calls) == 1  # scripting is not retried once the server rejected it
-    assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
-
-
-@pytest.mark.asyncio
-async def test_async_redis_backend_falls_back_to_watch_when_server_has_no_lua(caplog):
-    caplog.set_level(logging.WARNING, logger='idemptx')
-    storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
-    script_calls = without_lua(storage)
-
-    assert await storage.acquire_lock('k', ttl=10, token='a') is True
-    assert await storage.refresh_lock('k', ttl=10, token='a') is True
-    assert await storage.release_lock('k', token='b') is False
-    assert await storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
-    assert await storage.get('k') == {'v': 1}
-    assert await storage.acquire_lock('k', ttl=10, token='c') is True
-    assert await storage.release_lock('k', token='c') is True
-
-    assert storage._scripting_supported is False
-    assert len(script_calls) == 1
-    assert sum('Lua scripting' in r.getMessage() for r in caplog.records) == 1
-
-
-# Errors a server with Lua can answer a script with. Only a server without scripting falls back to WATCH/MULTI: an ACL
-# that denies scripting (NOPERM) is a configuration to report, not to work around.
-UNEXPECTED_SCRIPT_ERRORS = {
-    'WRONGTYPE': (redis.ResponseError, 'WRONGTYPE Operation against a key holding the wrong kind of value'),
-    'NOPERM': (redis.exceptions.NoPermissionError, "User app has no permissions to run the 'evalsha' command"),
-}
-
-
-@pytest.mark.parametrize('error', UNEXPECTED_SCRIPT_ERRORS)
-def test_redis_backend_propagates_unexpected_script_errors(error):
-    error_class, message = UNEXPECTED_SCRIPT_ERRORS[error]
-    storage = RedisBackend(fakeredis.FakeRedis())
-
-    def failing(keys, args):
-        raise error_class(message)
-
-    storage._release_script = failing
-    with pytest.raises(error_class, match=re.escape(message)):
-        storage.release_lock('k', token='a')
-    assert storage._scripting_supported is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('error', UNEXPECTED_SCRIPT_ERRORS)
-async def test_async_redis_backend_propagates_unexpected_script_errors(error):
-    error_class, message = UNEXPECTED_SCRIPT_ERRORS[error]
-    storage = AsyncRedisBackend(fakeredis.aioredis.FakeRedis())
-
-    async def failing(keys, args):
-        raise error_class(message)
-
-    storage._release_script = failing
-    with pytest.raises(error_class, match=re.escape(message)):
-        await storage.release_lock('k', token='a')
-    assert storage._scripting_supported is True
-
-
-WATCH_OPERATIONS = {
+REDIS_KINDS = ['fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async']
+FAKE_REDIS_KINDS, REAL_REDIS_KINDS = REDIS_KINDS[:2], REDIS_KINDS[2:]
+LOCK_OPERATIONS = {
+    'acquire': lambda storage: storage.acquire_lock('k', ttl=10, token='a'),
     'release': lambda storage: storage.release_lock('k', token='a'),
     'refresh': lambda storage: storage.refresh_lock('k', ttl=10, token='a'),
     'commit': lambda storage: storage.commit_result('k', {'v': 1}, ttl=10, token='a'),
 }
 
 
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-@pytest.mark.parametrize('rewritten_token', ['a', 'b'])
-def test_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(monkeypatch, operation, rewritten_token):
-    client = fakeredis.FakeRedis()
-    storage = RedisBackend(client)
-    storage._scripting_supported = False
-    assert storage.acquire_lock('k', ttl=10, token='a') is True
-    lock_key = storage._lock_key('k')
-    make_pipeline = client.pipeline
-    interfered = []
-
-    def pipeline_with_interference(*args, **kwargs):
-        pipe = make_pipeline(*args, **kwargs)
-        watched_get = pipe.get
-
-        def get(key):
-            value = watched_get(key)
-            if not interfered:  # someone rewrites the lock between WATCH and EXEC, aborting the transaction
-                interfered.append(key)
-                client.set(lock_key, rewritten_token, px=10_000)
-            return value
-
-        pipe.get = get
-        return pipe
-
-    monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
-
-    assert WATCH_OPERATIONS[operation](storage) is (rewritten_token == 'a')
-    assert interfered == [lock_key]
-    if rewritten_token == 'b':  # the new owner's lock and (absent) result are left alone
-        assert client.get(lock_key) == b'b'
-        assert client.get(storage._key('k')) is None
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', FAKE_REDIS_KINDS)
+@pytest.mark.parametrize('unknown', [('EVALSHA', 'SCRIPT'), ('SCRIPT',)], ids=['evalsha', 'script-load'])
+async def test_server_that_runs_no_scripts_fails_the_request_before_it_takes_the_lock(request, kind, unknown):
+    """Whether it knows no EVALSHA, or answers it with NOSCRIPT and then knows no SCRIPT LOAD."""
+    handler = Handler()
+    async with backend_of_kind(request, kind) as storage:
+        run_no_scripts(storage.redis, unknown)
+        async with client_for(build_app(storage, handler)) as client:
+            for _ in range(2):  # the retry gets the same error, not a 409 for a lock that nobody will release
+                with pytest.raises(redis.ResponseError, match=r'runs Lua scripts.*fakeredis\[lua\]') as raised:
+                    await send(client, 'k')
+                assert f"unknown command '{unknown[0]}'" in str(raised.value.__cause__)
+        assert handler.calls == 0
+        assert await resolve(storage.redis.keys('*')) == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-@pytest.mark.parametrize('rewritten_token', ['a', 'b'])
-async def test_async_watch_fallback_rechecks_owner_when_lock_changes_mid_transaction(
-    monkeypatch, operation, rewritten_token
-):
-    client = fakeredis.aioredis.FakeRedis()
-    storage = AsyncRedisBackend(client)
-    storage._scripting_supported = False
-    assert await storage.acquire_lock('k', ttl=10, token='a') is True
-    lock_key = storage._lock_key('k')
-    make_pipeline = client.pipeline
-    interfered = []
+@pytest.mark.parametrize('kind', FAKE_REDIS_KINDS)
+@pytest.mark.parametrize('operation', LOCK_OPERATIONS)
+async def test_error_that_redis_py_has_a_class_for_comes_out_as_it_is(request, kind, operation):
+    async with backend_of_kind(request, kind) as storage:
+        error = redis.exceptions.NoPermissionError('this user may not run an unknown command')
+        run_no_scripts(storage.redis, error=error)
 
-    def pipeline_with_interference(*args, **kwargs):
-        pipe = make_pipeline(*args, **kwargs)
-        watched_get = pipe.get
+        with pytest.raises(redis.ResponseError) as raised:
+            await resolve(LOCK_OPERATIONS[operation](storage))
 
-        async def get(key):
-            value = await watched_get(key)
-            if not interfered:  # someone rewrites the lock between WATCH and EXEC, aborting the transaction
-                interfered.append(key)
-                await client.set(lock_key, rewritten_token, px=10_000)
-            return value
-
-        pipe.get = get
-        return pipe
-
-    monkeypatch.setattr(client, 'pipeline', pipeline_with_interference)
-
-    assert await WATCH_OPERATIONS[operation](storage) is (rewritten_token == 'a')
-    assert interfered == [lock_key]
-    if rewritten_token == 'b':
-        assert await client.get(lock_key) == b'b'
-        assert await client.get(storage._key('k')) is None
-
-
-REAL_REDIS_KINDS = ['real-redis', 'real-redis-async']
+        assert raised.value is error
 
 
 @pytest.mark.asyncio
@@ -3769,7 +3637,15 @@ REAL_REDIS_KINDS = ['real-redis', 'real-redis-async']
 async def test_lock_scripts_are_loaded_again_after_script_flush(request, kind):
     """After SCRIPT FLUSH (or a restart), EVALSHA answers NOSCRIPT and the client loads the script again."""
     async with backend_of_kind(request, kind) as storage:
-        shas = [script.sha for script in (storage._release_script, storage._refresh_script, storage._commit_script)]
+        shas = [
+            script.sha
+            for script in (
+                storage._acquire_script,
+                storage._release_script,
+                storage._refresh_script,
+                storage._commit_script,
+            )
+        ]
         assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
         assert await resolve(storage.refresh_lock('k', ttl=10, token='a')) is True
 
@@ -3784,21 +3660,19 @@ async def test_lock_scripts_are_loaded_again_after_script_flush(request, kind):
 
         assert all(await resolve(storage.redis.script_exists(*shas)))
         assert await resolve(storage.get('k')) == {'v': 1}
-        assert storage._scripting_supported is True
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_error_inside_a_lock_script_raises_instead_of_falling_back_to_watch(request, kind, operation):
+@pytest.mark.parametrize('kind', REDIS_KINDS)
+@pytest.mark.parametrize('operation', LOCK_OPERATIONS)
+async def test_error_inside_a_lock_script_raises(request, kind, operation):
     async with backend_of_kind(request, kind) as storage:
         lock_key = storage._lock_key('k')
         await resolve(storage.redis.hset(lock_key, 'owner', 'a'))  # not a string: the script's GET fails
 
         with pytest.raises(redis.ResponseError, match='WRONGTYPE'):
-            await resolve(WATCH_OPERATIONS[operation](storage))
+            await resolve(LOCK_OPERATIONS[operation](storage))
 
-        assert storage._scripting_supported is True
         assert await resolve(storage.redis.hgetall(lock_key)) == {b'owner': b'a'}
 
 
@@ -3819,75 +3693,56 @@ def redis_acl_user(server_url: str, *rules: str):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-async def test_lock_scripts_denied_by_acl_raise_instead_of_falling_back_to_watch(request, redis_server_url, kind):
+async def test_lock_scripts_denied_by_acl_raise(request, redis_server_url, kind):
     # A user that may run every command but the scripting ones, as on a managed Redis whose ACL disallows Lua.
     with redis_acl_user(redis_server_url, '~*', '&*', '+@all', '-@scripting') as user_url:
         async with backend_of_kind(request, kind, url=user_url) as storage:
-            assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
+            await resolve(storage.redis.set(storage._lock_key('k'), 'a', px=10_000))
 
-            for operation in WATCH_OPERATIONS.values():
+            for operation in LOCK_OPERATIONS.values():
                 with pytest.raises(redis.exceptions.NoPermissionError):
                     await resolve(operation(storage))
 
-            assert storage._scripting_supported is True
             assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'a'  # neither released nor committed
             assert await resolve(storage.get('k')) is None
 
 
 # The permissions docs/redis-compatibility.md lists under "ACL permissions", besides the key pattern: the commands the
-# backends run, directly or inside their Lua scripts (Redis checks those against the user's ACL too), on each path.
-DOCUMENTED_ACL_RULES = {
-    'lua': ('+get', '+set', '+del', '+pexpire', '+exists', '+evalsha', '+script|load'),
-    'watch-fallback': ('+get', '+set', '+del', '+pexpire', '+exists', '+watch', '+multi', '+exec', '+unwatch'),
-}
-
-
-# Where it lists them: the rules of its `ACL SETUSER` example, and the permissions the WATCH/MULTI fallback needs "in
-# place of" the scripting ones.
+# backends run, directly or inside their Lua scripts (Redis checks those against the user's ACL too).
+DOCUMENTED_ACL_RULES = ('+get', '+set', '+del', '+pexpire', '+exists', '+evalsha', '+script|load')
+# Where it lists them: the rules of its `ACL SETUSER` example.
 DOCS_ACL_SETUSER = re.compile(r'^ *ACL SETUSER \S+ (.*)$', re.MULTILINE)
-DOCS_ACL_FALLBACK = re.compile(r'needs\s+`([^`]*)`\s+in\s+place\s+of\s+`([^`]*)`')
 
 
 def test_docs_list_the_acl_permissions_that_are_tested():
     """docs/redis-compatibility.md lists exactly the tested permissions: none missing and none extra, in any order."""
     documented = (Path(__file__).resolve().parents[1] / 'docs' / 'redis-compatibility.md').read_text(encoding='utf-8')
-    lua, fallback = set(DOCUMENTED_ACL_RULES['lua']), set(DOCUMENTED_ACL_RULES['watch-fallback'])
-
     examples = DOCS_ACL_SETUSER.findall(documented)
     assert len(examples) == 1, examples
     rules = examples[0].split()
     assert 'on' in rules
     default_prefix = inspect.signature(RedisBackend).parameters['prefix'].default
     assert [rule for rule in rules if rule.startswith('~')] == [f'~{default_prefix}*']
-    assert {rule for rule in rules if rule != 'on' and not rule.startswith(('>', '~'))} == lua
-
-    replacements = DOCS_ACL_FALLBACK.findall(documented)
-    assert len(replacements) == 1, replacements
-    added, replaced = (set(listed.split()) for listed in replacements[0])
-    assert (added, replaced) == (fallback - lua, lua - fallback)
+    assert {rule for rule in rules if rule != 'on' and not rule.startswith(('>', '~'))} == set(DOCUMENTED_ACL_RULES)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('path', DOCUMENTED_ACL_RULES)
-async def test_documented_acl_permissions_allow_every_backend_operation(request, redis_server_url, kind, path):
+async def test_documented_acl_permissions_allow_every_backend_operation(request, redis_server_url, kind):
     """A Redis user with only the documented permissions can take every branch of every backend operation."""
     prefix = f'idemptx-test:{uuid.uuid4().hex}:'
-    rules = [f'~{prefix}*', *DOCUMENTED_ACL_RULES[path]]
+    rules = [f'~{prefix}*', *DOCUMENTED_ACL_RULES]
     if urllib.parse.urlsplit(redis_server_url).path.strip('/') not in ('', '0'):
         rules.append('+select')  # redis-py selects a database other than 0 when it connects, as the docs say
     with redis_acl_user(redis_server_url, *rules) as user_url:
         async with backend_of_kind(request, kind, url=user_url, prefix=prefix) as storage:
-            if path == 'lua':
-                # Empty the script cache, so that the first script call answers NOSCRIPT and SCRIPT LOAD runs too. This
-                # affects the whole server, as in test_lock_scripts_are_loaded_again_after_script_flush.
-                admin = redis.Redis.from_url(redis_server_url)
-                try:
-                    admin.script_flush()
-                finally:
-                    close_client(admin)
-            else:
-                storage._scripting_supported = False  # as on a server without Lua scripting
+            # Empty the script cache, so that the first script call answers NOSCRIPT and SCRIPT LOAD runs too. This affects
+            # the whole server, as in test_lock_scripts_are_loaded_again_after_script_flush.
+            admin = redis.Redis.from_url(redis_server_url)
+            try:
+                admin.script_flush()
+            finally:
+                close_client(admin)
 
             steps = [
                 ('get, nothing stored', lambda: storage.get('k'), None),
@@ -3908,1338 +3763,6 @@ async def test_documented_acl_permissions_allow_every_backend_operation(request,
             results = {name: await resolve(step()) for name, step, _ in steps}
 
             assert results == {name: expected for name, _, expected in steps}
-            assert storage._scripting_supported is (path == 'lua')
-
-
-# --------------------------------------------------------------------------- the WATCH fallback keeps its connection
-
-# A WATCH belongs to the connection it was sent on. When that connection is dropped, by the application resetting the
-# client's pool say, redis-py connects again at the next command without saying so, and a transaction sent on the new
-# connection runs without the WATCH. fakeredis keeps the WATCH of each of its connections as Redis does, so it shows
-# the same.
-WATCH_FALLBACK_KINDS = ['fakeredis', 'fakeredis-async', *REAL_REDIS_KINDS]
-
-
-@contextlib.asynccontextmanager
-async def watch_fallback_backend(request, kind: str, **client_options):
-    """A Redis backend of `kind` whose lock uses the WATCH/MULTI fallback, as on a server without Lua scripting."""
-    async with backend_of_kind(request, kind, **client_options) as storage:
-        storage._scripting_supported = False
-        yield storage
-
-
-def record_watch_connections(storage) -> list:
-    """Make the lock's WATCH/MULTI transactions on `storage` record the connection of each WATCH, in a list."""
-    make_pipeline = storage.redis.pipeline
-    connections = []
-
-    def pipeline(*args, **kwargs):
-        pipe = make_pipeline(*args, **kwargs)
-        watch = pipe.watch
-
-        if isinstance(storage, AsyncRedisBackend):
-
-            async def recorded(*names):
-                reply = await watch(*names)
-                connections.append(pipe.connection)
-                return reply
-
-        else:
-
-            def recorded(*names):
-                reply = watch(*names)
-                connections.append(pipe.connection)
-                return reply
-
-        pipe.watch = recorded
-        return pipe
-
-    storage.redis.pipeline = pipeline
-    return connections
-
-
-def drop_connections_during_watch(storage, *, drop_at: str, change: Callable | None = None) -> list:
-    """
-    Make the first WATCH/MULTI transaction of the lock on `storage` lose its connection, as when the application calls
-    `disconnect()` on the client's pool while a request is in that transaction: every connection of the pool, those in
-    use included, is dropped right after the first WATCH (drop_at='watch') or right before the first MULTI ... EXEC is
-    sent, after the reads it compares (drop_at='exec'). `change(client)`, if given, then changes what the transaction
-    compared, right before the first MULTI ... EXEC is sent, through another connection of the client, as another
-    request would.
-
-    Returns the list of what happened, in order: 'watch' for each WATCH sent, 'drop' and 'change'.
-    """
-    make_pipeline = storage.redis.pipeline
-    events = []
-
-    def due(point: str) -> list:
-        """What to do at `point` ('watch' after a WATCH, 'exec' before a MULTI ... EXEC): each thing once only."""
-        actions = []
-        if point == drop_at and 'drop' not in events:
-            events.append('drop')
-            actions.append(storage.redis.connection_pool.disconnect)
-        if point == 'exec' and change is not None and 'change' not in events:
-            events.append('change')
-            actions.append(partial(change, storage.redis))
-        return actions
-
-    def pipeline(*args, **kwargs):
-        pipe = make_pipeline(*args, **kwargs)
-        hook = _hook_async_pipeline if isinstance(storage, AsyncRedisBackend) else _hook_pipeline
-        hook(pipe, events, due)
-        return pipe
-
-    storage.redis.pipeline = pipeline
-    return events
-
-
-def _hook_pipeline(pipe, events: list, due: Callable) -> None:
-    watch, execute = pipe.watch, pipe.execute
-
-    def watch_then(*names):
-        reply = watch(*names)
-        events.append('watch')
-        for action in due('watch'):
-            action()
-        return reply
-
-    def execute_after(*args, **kwargs):
-        for action in due('exec'):
-            action()
-        return execute(*args, **kwargs)
-
-    pipe.watch, pipe.execute = watch_then, execute_after
-
-
-def _hook_async_pipeline(pipe, events: list, due: Callable) -> None:
-    watch, execute = pipe.watch, pipe.execute
-
-    async def watch_then(*names):
-        reply = await watch(*names)
-        events.append('watch')
-        for action in due('watch'):
-            await resolve(action())
-        return reply
-
-    async def execute_after(*args, **kwargs):
-        for action in due('exec'):
-            await resolve(action())
-        return await execute(*args, **kwargs)
-
-    pipe.watch, pipe.execute = watch_then, execute_after
-
-
-def hand_lock_on(storage, ttl_ms: int = 10_000) -> Callable:
-    """A `change` that hands the lock on `k` to another request, as when its lease lapsed and another one took it."""
-    return lambda client: client.set(storage._lock_key('k'), 'b', px=ttl_ms)
-
-
-def store_newer_response(storage) -> Callable:
-    """A `change` that stores the response of another request for `k`."""
-    return lambda client: client.set(storage._key('k'), storage._encode({'v': 'newer'}), px=10_000)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_release_never_deletes_a_lock_handed_on_while_its_connection_was_replaced(request, kind):
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at='exec', change=hand_lock_on(storage))
-
-        assert await resolve(storage.release_lock('k', token='a')) is False
-
-        # The transaction was not sent on the new connection: the lock was read again, and found to be another's.
-        assert events == ['watch', 'drop', 'change', 'watch']
-        assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'b'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_refresh_never_extends_a_lock_handed_on_while_its_connection_was_replaced(request, kind):
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at='exec', change=hand_lock_on(storage, ttl_ms=5_000))
-
-        assert await resolve(storage.refresh_lock('k', ttl=60, token='a')) is False
-
-        assert events == ['watch', 'drop', 'change', 'watch']
-        assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'b'
-        assert await resolve(storage.redis.pttl(storage._lock_key('k'))) <= 5_000
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_commit_never_deletes_a_lock_handed_on_while_its_connection_was_replaced(request, kind):
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at='exec', change=hand_lock_on(storage))
-
-        assert await resolve(storage.commit_result('k', {'v': 'stale'}, ttl=10, token='a')) is False
-
-        assert events == ['watch', 'drop', 'change', 'watch']
-        assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'b'
-        assert await resolve(storage.get('k')) is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_commit_never_overwrites_a_response_stored_while_its_connection_was_replaced(request, kind):
-    async with watch_fallback_backend(request, kind) as storage:
-        # The lease lapsed and nobody claimed the key: the response is stored only if no other one is by then.
-        events = drop_connections_during_watch(storage, drop_at='exec', change=store_newer_response(storage))
-
-        assert await resolve(storage.commit_result('k', {'v': 'stale'}, ttl=10, token='a')) is False
-
-        assert events == ['watch', 'drop', 'change', 'watch']
-        assert await resolve(storage.get('k')) == {'v': 'newer'}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_watch_fallback_reads_again_when_its_connection_is_replaced_before_the_read(request, kind):
-    """A connection replaced between the WATCH and the read: the read and what follows never run without the WATCH."""
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at='watch', change=hand_lock_on(storage))
-
-        assert await resolve(storage.release_lock('k', token='a')) is False
-
-        # The first read found the connection replaced and started again. The second attempt's WATCH saw the change
-        # (EXEC answered that a watched key changed), and the third read the lock as another's.
-        assert events == ['watch', 'drop', 'watch', 'change', 'watch']
-        assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'b'
-
-
-# Each lock operation of the WATCH/MULTI fallback, on a state that nothing changes while its connection is replaced:
-# what it leaves, and that it still succeeds.
-UNCHANGED_STATE_OPERATIONS = {
-    'release': (True, lambda storage: storage.release_lock('k', token='a')),
-    'refresh': (True, lambda storage: storage.refresh_lock('k', ttl=60, token='a')),
-    'commit': (True, lambda storage: storage.commit_result('k', {'v': 1}, ttl=10, token='a')),
-    'commit-without-lock': (False, lambda storage: storage.commit_result('k', {'v': 1}, ttl=10, token='a')),
-}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('drop_at', ['watch', 'exec'])
-@pytest.mark.parametrize('operation', UNCHANGED_STATE_OPERATIONS)
-async def test_watch_fallback_completes_on_a_new_connection_when_nothing_changed(request, kind, drop_at, operation):
-    locked, run = UNCHANGED_STATE_OPERATIONS[operation]
-    async with watch_fallback_backend(request, kind) as storage:
-        lock_key = storage._lock_key('k')
-        if locked:
-            assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at=drop_at)
-
-        assert await resolve(run(storage)) is True
-
-        assert events == ['watch', 'drop', 'watch']  # it read and compared again on the new connection
-        if operation == 'refresh':
-            assert await resolve(storage.redis.pttl(lock_key)) > 10_000
-        else:
-            assert await resolve(storage.redis.get(lock_key)) is None
-        if operation.startswith('commit'):
-            assert await resolve(storage.get('k')) == {'v': 1}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('retry_on', [redis.RedisError, Exception], ids=['redis-errors', 'every-exception'])
-async def test_watch_fallback_keeps_its_connection_when_the_client_retries_errors(request, kind, retry_on):
-    """
-    The retry policy of a client that retries on redis-py's errors, or on any exception, takes no part in the
-    transaction: the new connection is refused, and the transaction starts over from the WATCH, with no retry.
-    """
-    backoff = BoundedBackoff()
-    async with watch_fallback_backend(request, kind, **client_retrying(kind, [retry_on], backoff=backoff)) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = drop_connections_during_watch(storage, drop_at='exec', change=hand_lock_on(storage))
-
-        assert await resolve(storage.release_lock('k', token='a')) is False
-
-        assert events == ['watch', 'drop', 'change', 'watch']
-        assert await resolve(storage.redis.get(storage._lock_key('k'))) == b'b'
-        assert backoff.retries == 0
-
-
-def guard_left_on(connection) -> set:
-    """What a WATCH/MULTI transaction still has replaced on `connection`: nothing, once it has given it back."""
-    left = {'connect', 'connect_check_health'} & set(vars(connection))
-    if isinstance(connection.retry, redis_backend._RetryNothing | redis_backend._AsyncRetryNothing):
-        left.add('retry')
-    return left
-
-
-def connections_in_use(storage) -> int:
-    return len(storage.redis.connection_pool._in_use_connections)
-
-
-def other_client(storage) -> redis.Redis:
-    """A sync client of its own to the server of `storage`, for changes that must not take a connection of its pool."""
-    options = storage.redis.connection_pool.connection_kwargs
-    if isinstance(storage.redis, fakeredis.FakeRedis | fakeredis.aioredis.FakeRedis):
-        return fakeredis.FakeRedis(host=options['host'], port=options['port'])
-    return redis.Redis(host=options['host'], port=options['port'], db=options.get('db', 0))
-
-
-def register_connect_callback(connection, callback) -> None:
-    """Registers a connect callback, as the application would: redis-py 5.0.1 has a private method for it only."""
-    register = getattr(connection, 'register_connect_callback', None) or connection._register_connect_callback
-    register(callback)
-
-
-def deregister_connect_callback(connection, callback) -> None:
-    """Removes a connect callback: redis-py 4 and 5.0.0 have no method for it, and 5.0.1 a private one only."""
-    deregister = getattr(connection, 'deregister_connect_callback', None) or getattr(
-        connection, '_deregister_connect_callback', None
-    )
-    if deregister is None:
-        connection._connect_callbacks.remove(weakref.WeakMethod(callback))
-    else:
-        deregister(callback)
-
-
-class OneShotConnectListener:
-    """
-    A connect callback of the application's that removes itself the first time it runs, which redis-py lets it do. The
-    connection then skips the callback registered after it, that time.
-    """
-
-    def __init__(self, connection):
-        self.calls = 0
-        register_connect_callback(connection, self.on_connect)
-
-    def on_connect(self, connection) -> None:
-        self.calls += 1
-        deregister_connect_callback(connection, self.on_connect)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('drop_at', ['watch', 'exec'])
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_keeps_its_connection_whatever_the_connect_callbacks_do(request, kind, drop_at, operation):
-    """
-    The connect callbacks of the application play no part in keeping a transaction on its connection: one that removes
-    itself as it runs, so that redis-py skips the next one, still sees the connection connect again, once.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        lock_key = storage._lock_key('k')
-        connections = record_watch_connections(storage)
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        assert await resolve(storage.refresh_lock('k', ttl=10, token='a')) is True
-        listener = OneShotConnectListener(connections[0])
-        drop_connections_during_watch(storage, drop_at=drop_at, change=hand_lock_on(storage, ttl_ms=5_000))
-
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is False
-
-        # Neither released, refreshed (to 10 seconds) nor committed: the lock is the other request's.
-        assert await resolve(storage.redis.get(lock_key)) == b'b'
-        assert await resolve(storage.redis.pttl(lock_key)) <= 5_000
-        assert await resolve(storage.get('k')) is None
-        assert listener.calls == 1
-        assert set(connections) == {connections[0]}
-        assert guard_left_on(connections[0]) == set()
-
-
-def hand_every_lock_on(storage) -> Callable:
-    """A `change` that hands each lock held on `storage`, whatever its key, to another request."""
-    pattern = storage._lock_key('*')
-
-    if isinstance(storage, AsyncRedisBackend):
-
-        async def change(client):
-            for key in await client.keys(pattern):
-                await client.set(key, 'b', px=10_000)
-
-    else:
-
-        def change(client):
-            for key in client.keys(pattern):
-                client.set(key, 'b', px=10_000)
-
-    return change
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_lock_handed_on_while_its_connection_is_replaced_before_the_endpoint_starts_never_runs_it(request, kind):
-    """The refresh that confirms the lock before the endpoint starts finds it handed on: 409, the endpoint never ran."""
-    async with watch_fallback_backend(request, kind) as storage:
-        connections = record_watch_connections(storage)
-        assert await resolve(storage.acquire_lock('warm-up', ttl=10, token='w')) is True
-        assert await resolve(storage.release_lock('warm-up', token='w')) is True
-        listener = OneShotConnectListener(connections[0])
-        events = drop_connections_during_watch(storage, drop_at='exec', change=hand_every_lock_on(storage))
-        handler = Handler()
-
-        async with client_for(build_app(storage, handler)) as client:
-            response = await send(client, 'k')
-
-        assert is_in_progress(response)
-        assert handler.calls == 0
-        # The refresh read the lock again on the new connection, found it handed on, and the release that followed did
-        # not touch it.
-        assert events == ['watch', 'drop', 'change', 'watch', 'watch']
-        assert await resolve(storage.redis.keys(storage._lock_key('*'))) != []
-        assert listener.calls == 1
-        assert guard_left_on(connections[0]) == set()
-
-
-class InterruptedReply:
-    """
-    Makes the reply to the first MULTI ... EXEC of the lock's WATCH/MULTI transactions on a backend fail to be read,
-    once the transaction was sent: the read raises ValueError ('error'), or waits until cancelled ('cancel'). As
-    redis-py does when reading a reply fails, the read closes the connection first, so that the connection has to
-    connect again for whatever is sent on it next, such as the UNWATCH of the pipeline's reset.
-    """
-
-    def __init__(self, storage, how: str):
-        self.how = how
-        self.reading = asyncio.Event()  # the transaction was sent, and its reply is being read
-        self.raised = []  # what the read raised
-        self.connection = None
-        self._watches = [0]
-        self._is_async = isinstance(storage, AsyncRedisBackend)
-        make_pipeline = storage.redis.pipeline
-
-        def pipeline(*args, **kwargs):
-            pipe = make_pipeline(*args, **kwargs)
-            self._hook(pipe)
-            return pipe
-
-        storage.redis.pipeline = pipeline
-
-    @property
-    def watches(self) -> int:
-        """The WATCHes that the pipeline whose reply was interrupted started to send, the first included."""
-        return self._watches[0]
-
-    def _hook(self, pipe) -> None:
-        watch, execute = pipe.watch, pipe.execute
-        watches = [0]
-
-        def interrupt() -> None:
-            if self.connection is None:
-                self._watches = watches
-                self.connection = pipe.connection
-                self.connection.read_response = self._read_async if self._is_async else self._read
-
-        if self._is_async:
-
-            async def watch_counted(*names):
-                watches[0] += 1
-                return await watch(*names)
-
-            async def execute_interrupted(*args, **kwargs):
-                interrupt()
-                return await execute(*args, **kwargs)
-
-        else:
-
-            def watch_counted(*names):
-                watches[0] += 1
-                return watch(*names)
-
-            def execute_interrupted(*args, **kwargs):
-                interrupt()
-                return execute(*args, **kwargs)
-
-        pipe.watch, pipe.execute = watch_counted, execute_interrupted
-
-    def _read(self, *args, **kwargs):
-        del self.connection.read_response
-        self.reading.set()
-        error = ValueError('the reply could not be read')
-        self.raised.append(error)
-        self.connection.disconnect()
-        raise error
-
-    async def _read_async(self, *args, **kwargs):
-        del self.connection.read_response
-        self.reading.set()
-        try:
-            if self.how == 'error':
-                raise ValueError('the reply could not be read')
-            await asyncio.Event().wait()
-        except BaseException as exc:
-            self.raised.append(exc)
-            await self.connection.disconnect(nowait=True)
-            raise
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_raises_an_error_that_comes_once_its_transaction_was_sent(request, kind, operation):
-    """
-    Once MULTI ... EXEC was sent, whether it ran is not known: an error while its reply is read is raised as it is, and
-    the transaction is not sent again, though the connection connects again for the UNWATCH of the pipeline's reset.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        reply = InterruptedReply(storage, 'error')
-
-        with pytest.raises(ValueError) as raised:
-            await resolve(WATCH_OPERATIONS[operation](storage))
-
-        assert raised.value is reply.raised[0]
-        assert reply.watches == 1
-        assert guard_left_on(reply.connection) == set()
-        assert connections_in_use(storage) == 0
-        assert await resolve(storage.redis.ping()) is True
-
-
-ASYNC_WATCH_FALLBACK_KINDS = ['fakeredis-async', 'real-redis-async']
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ASYNC_WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('source', ['task-cancel', 'cancel-scope'])
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_lets_a_cancellation_that_comes_once_its_transaction_was_sent_through(
-    request, kind, source, operation
-):
-    """
-    A cancellation while the reply to MULTI ... EXEC is read goes through: the transaction is not sent again.
-    Task.cancel() delivers it once, and the CancelledError it raised is the one that comes out; an anyio scope delivers
-    it again at each await until the operation leaves it, those of the pipeline's reset included.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await storage.acquire_lock('k', ttl=10, token='a') is True
-        reply = InterruptedReply(storage, 'cancel')
-        outcome = []
-        scopes = []
-
-        async def run():
-            with anyio.CancelScope() as scope:
-                scopes.append(scope)
-                try:
-                    outcome.append(await WATCH_OPERATIONS[operation](storage))
-                except BaseException as exc:
-                    outcome.append(exc)
-                    raise
-
-        task = asyncio.create_task(run())
-        await wait_for(reply.reading)
-        if source == 'task-cancel':
-            task.cancel()
-        else:
-            scopes[0].cancel()
-        await ended(task)
-
-        assert len(outcome) == 1
-        assert isinstance(outcome[0], asyncio.CancelledError)
-        if source == 'task-cancel':
-            assert task.cancelled()
-            assert outcome[0] is reply.raised[0]
-            assert connections_in_use(storage) == 0
-        else:
-            assert not task.cancelled()  # the scope caught its cancellation
-        assert reply.watches == 1
-        assert guard_left_on(reply.connection) == set()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', ASYNC_WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
-async def test_request_cancelled_while_the_reply_to_its_lock_refresh_is_read_never_runs_the_endpoint(
-    request, kind, source
-):
-    async with watch_fallback_backend(request, kind) as storage:
-        reply = InterruptedReply(storage, 'cancel')
-        handler = Handler()
-        cancel = CANCEL_SOURCES[source]()
-
-        async with client_for(cancel.install(build_app(storage, handler))) as client:
-            task = asyncio.create_task(send(client, 'k'))
-            await wait_for(reply.reading)  # the refresh that confirms the lock before the endpoint starts
-            cancel.cancel(task)
-            await cancel.issued()
-            await ended(task)
-            await cancel.ended_cancelled(task)
-            await wait_for_abandoned_tasks()
-
-        assert handler.calls == 0
-        assert reply.watches == 1
-        assert guard_left_on(reply.connection) == set()
-
-
-class Borrower:
-    """
-    Takes the connection that a WATCH/MULTI transaction gives back, the moment it is back in the pool, as the next user
-    of a pool of one connection would: it has the connection connect again first (`disconnect()` on the pool), then
-    sends a PING ('ping') or subscribes to a channel ('pubsub'). `results` holds 'ok', or what it raised.
-    """
-
-    def __init__(self, storage, use: str):
-        self.client = storage.redis
-        self.use = use
-        self.armed = True
-        self.results = []
-
-    def borrow(self) -> None:
-        if not self.armed:
-            return
-        self.armed = False
-        try:
-            self.client.connection_pool.disconnect()
-            if self.use == 'ping':
-                assert self.client.ping() is True
-            else:
-                pubsub = self.client.pubsub()
-                try:
-                    pubsub.subscribe('handover')
-                    assert pubsub.get_message(timeout=STEP_TIMEOUT)['type'] == 'subscribe'
-                finally:
-                    pubsub.reset()
-        except Exception as exc:
-            self.results.append(exc)
-        else:
-            self.results.append('ok')
-
-    async def borrow_async(self) -> None:
-        if not self.armed:
-            return
-        self.armed = False
-        try:
-            await self.client.connection_pool.disconnect()
-            if self.use == 'ping':
-                assert await self.client.ping() is True
-            else:
-                pubsub = self.client.pubsub()
-                try:
-                    await pubsub.subscribe('handover')
-                    assert (await pubsub.get_message(timeout=STEP_TIMEOUT))['type'] == 'subscribe'
-                finally:
-                    # aclose() only exists since redis-py 5.0.1, which deprecated reset() for it.
-                    await (getattr(pubsub, 'aclose', None) or pubsub.reset)()
-        except Exception as exc:
-            self.results.append(exc)
-        else:
-            self.results.append('ok')
-
-
-def borrow_once_released(storage, borrower: Borrower) -> None:
-    """Make `borrower` take the next connection that goes back to the pool of `storage`, from the pool's release()."""
-    pool = storage.redis.connection_pool
-    release = pool.release
-
-    if isinstance(storage, AsyncRedisBackend):
-
-        async def release_then_borrow(connection):
-            await release(connection)
-            await borrower.borrow_async()
-
-    else:
-
-        def release_then_borrow(connection):
-            release(connection)
-            borrower.borrow()
-
-    pool.release = release_then_borrow
-
-
-# The ways a transaction of the WATCH/MULTI fallback can end, each with what releasing a lock held by 'a' returns: it
-# completes; it finds the lock another's; EXEC answers that a watched key changed (the transaction starts over); the
-# connection has to connect again before MULTI ... EXEC is sent (the transaction starts over); reading the reply to
-# MULTI ... EXEC fails (ValueError).
-HANDOVER_PATHS = {
-    'completed': True,
-    'lock-of-another': False,
-    'watched-key-changed': True,
-    'connection-replaced': True,
-    'reply-failed': ValueError,
-}
-
-
-async def end_transaction_by(storage, path: str, other: redis.Redis):
-    """Releases the lock of 'a' on `storage`, ending its first transaction by `path`; returns its result, or error."""
-    lock_key = storage._lock_key('k')
-    other.set(lock_key, 'b' if path == 'lock-of-another' else 'a', px=10_000)
-    if path == 'watched-key-changed':
-        interfere_with_watch_attempts(storage, [{'exec': ['touch']}], client=other)
-    elif path == 'connection-replaced':
-        interfere_with_watch_attempts(storage, [{'exec': ['drop']}])
-    elif path == 'reply-failed':
-        InterruptedReply(storage, 'error')
-    try:
-        return await resolve(storage.release_lock('k', token='a'))
-    except ValueError:
-        return ValueError
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('path', HANDOVER_PATHS)
-@pytest.mark.parametrize('use', ['ping', 'pubsub'])
-async def test_watch_fallback_gives_its_connection_back_as_redis_py_has_it(request, kind, path, use):
-    """
-    Whatever ends a transaction, its connection goes back to the pool as redis-py has it: whoever takes it next, the
-    moment it is back, can have it connect again, to send a command or to subscribe.
-    """
-    async with watch_fallback_backend(request, kind, max_connections=1) as storage:
-        other = other_client(storage)
-        try:
-            borrower = Borrower(storage, use)
-            borrow_once_released(storage, borrower)
-
-            assert await end_transaction_by(storage, path, other) is HANDOVER_PATHS[path]
-
-            assert borrower.results == ['ok']
-            assert connections_in_use(storage) == 0
-            assert await resolve(storage.redis.ping()) is True
-        finally:
-            close_client(other)
-
-
-class BorrowOnRelease:
-    """A listener of the pool's release events, as an application registers with an EventDispatcher of redis-py."""
-
-    def __init__(self, borrower: Borrower):
-        self.borrower = borrower
-
-    def listen(self, event) -> None:
-        self.borrower.borrow()
-
-
-class BorrowOnReleaseAsync(BorrowOnRelease):
-    async def listen(self, event) -> None:
-        await self.borrower.borrow_async()
-
-
-class ReleaseListenerProbe:
-    """
-    A listener of the pool's release events that finds out whether another listener could use the pool the moment it
-    is called: `cannot` holds why not, if so. redis-py 7 calls listeners while it holds a lock of the dispatcher (a
-    `threading.Lock`, an `asyncio.Lock`) that the release of the listener's own command waits for, forever; redis-py
-    8.2 sends the event before the connection is back in the pool.
-    """
-
-    def __init__(self, storage, dispatcher):
-        self.pool = storage.redis.connection_pool
-        self.dispatcher = dispatcher
-        self.cannot = None
-
-    def listen(self, event) -> None:
-        dispatcher_lock = self.dispatcher._lock
-        if dispatcher_lock.acquire(blocking=False):
-            dispatcher_lock.release()
-        else:
-            self.cannot = 'redis-py holds a lock of its dispatcher, which a listener that uses the pool would wait for'
-        self.check(event)
-
-    def check(self, event) -> None:
-        if event.connection not in self.pool._available_connections:
-            self.cannot = 'redis-py sends the event before the connection is back in the pool'
-
-
-class ReleaseListenerProbeAsync(ReleaseListenerProbe):
-    async def listen(self, event) -> None:
-        if self.dispatcher._async_lock.locked():
-            self.cannot = 'redis-py holds a lock of its dispatcher, which a listener that uses the pool would wait for'
-        self.check(event)
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    not hasattr(EventDispatcher, 'register_listeners'), reason='redis-py before 7 takes no listeners of its events'
-)
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('path', HANDOVER_PATHS)
-async def test_watch_fallback_gives_its_connection_back_as_redis_py_has_it_to_a_release_listener(request, kind, path):
-    """The same, for whoever takes the connection from a listener of the event that redis-py sends once it is back."""
-    dispatcher = EventDispatcher()
-    async with watch_fallback_backend(request, kind, max_connections=1, event_dispatcher=dispatcher) as storage:
-        if kind == 'real-redis-async':
-            event, probe, use = AsyncAfterConnectionReleasedEvent, ReleaseListenerProbeAsync, BorrowOnReleaseAsync
-        else:
-            event, probe, use = AfterConnectionReleasedEvent, ReleaseListenerProbe, BorrowOnRelease
-        probe = probe(storage, dispatcher)
-        dispatcher.register_listeners({event: [probe]})
-        assert await resolve(storage.redis.ping()) is True
-        if probe.cannot:
-            pytest.skip(f'a listener of release events cannot use the pool: {probe.cannot}')
-        other = other_client(storage)
-        try:
-            borrower = Borrower(storage, 'ping')
-            dispatcher.register_listeners({event: [use(borrower)]})
-
-            assert await end_transaction_by(storage, path, other) is HANDOVER_PATHS[path]
-
-            assert borrower.results == ['ok']
-            assert await resolve(storage.redis.ping()) is True
-        finally:
-            close_client(other)
-
-
-class RetriedWithoutEnd(BaseException):
-    """Raised by `BoundedBackoff` past its limit: a BaseException, which a client that retries on Exception lets out."""
-
-
-class BoundedBackoff(redis.backoff.NoBackoff):
-    """
-    No wait between retries, as `NoBackoff`, for a client's retry policy: it counts the retries of every connection of
-    the client (copies of the policy share it), and makes a test fail, rather than hang, when a retry loop does not end.
-    """
-
-    def __init__(self, limit: int = 20):
-        super().__init__()
-        self.retries = 0
-        self.limit = limit
-
-    def __deepcopy__(self, memo):
-        return self
-
-    def compute(self, failures: int) -> float:
-        self.retries += 1
-        if self.retries > self.limit:
-            raise RetriedWithoutEnd(f'the client retried {self.retries} times')
-        return super().compute(failures)
-
-
-def client_retrying(kind: str, errors: list, *, retries: int = 3, backoff=None) -> dict:
-    """Client options that retry on `errors`, `retries` times (-1: without end), with `backoff` (no wait by default)."""
-    retry_class = redis.asyncio.retry.Retry if kind.endswith('-async') else redis.retry.Retry
-    return {'retry': retry_class(backoff or redis.backoff.NoBackoff(), retries), 'retry_on_error': errors}
-
-
-def client_retrying_every_exception(kind: str) -> dict:
-    return client_retrying(kind, [Exception])
-
-
-# Retry policies of a client: the client's own default, and one that retries three times on each of these errors.
-CLIENT_RETRIES = {
-    'default': None,
-    'every-exception': [Exception],
-    'redis-error': [redis.RedisError],
-    'watch-error': [redis.WatchError],
-}
-
-
-def client_retry_options(kind: str, retry_on: str, backoff=None) -> dict:
-    errors = CLIENT_RETRIES[retry_on]
-    return {} if errors is None else client_retrying(kind, errors, backoff=backoff)
-
-
-class CountingRetry(redis.retry.Retry):
-    """A retry policy that counts the commands it runs, in `runs`."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.runs = 0
-
-    def call_with_retry(self, *args, **kwargs):
-        self.runs += 1
-        return super().call_with_retry(*args, **kwargs)
-
-
-class AsyncCountingRetry(redis.asyncio.retry.Retry):
-    """An asyncio retry policy that counts the commands it runs, in `runs`."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.runs = 0
-
-    async def call_with_retry(self, *args, **kwargs):
-        self.runs += 1
-        return await super().call_with_retry(*args, **kwargs)
-
-
-def counting_retry(kind: str, *, retries: int = 0, errors: tuple | None = None, backoff=None):
-    """A retry policy for a client of `kind` that counts the commands it runs, retrying on `errors` if given."""
-    retry_class = AsyncCountingRetry if kind.endswith('-async') else CountingRetry
-    if errors is None:
-        return retry_class(backoff or redis.backoff.NoBackoff(), retries)
-    return retry_class(backoff or redis.backoff.NoBackoff(), retries, errors)
-
-
-def set_retry_at_first_read(storage, retry) -> None:
-    """
-    Make the application set `retry` on the client of `storage`, with its public `set_retry()`, which sets it on the
-    connections in use as well, the moment the first read of the lock's transaction gets its reply.
-    """
-    reads = []
-
-    def set_once(reply, **options):
-        if not reads:
-            storage.redis.set_retry(retry)
-        reads.append(reply)
-        return reply
-
-    storage.redis.set_response_callback('GET', set_once)
-
-
-def lose_reply_to_exec(pipe) -> None:
-    """
-    Makes the reply to the MULTI ... EXEC about to be sent on `pipe` get lost once Redis ran it: the read gets the
-    reply, then closes the connection and raises ConnectionError, as a connection that broke right then would.
-    """
-    connection = pipe.connection
-    read = connection.read_response
-
-    def lost(reply):
-        if not isinstance(reply, list):
-            return reply
-        del connection.read_response
-        raise redis.ConnectionError('the reply to EXEC was lost')
-
-    if inspect.iscoroutinefunction(read):
-
-        async def read_async(*args, **kwargs):
-            reply = await read(*args, **kwargs)
-            if isinstance(reply, list):
-                await connection.disconnect(nowait=True)
-            return lost(reply)
-
-        connection.read_response = read_async
-    else:
-
-        def read_sync(*args, **kwargs):
-            reply = read(*args, **kwargs)
-            if isinstance(reply, list):
-                connection.disconnect()
-            return lost(reply)
-
-        connection.read_response = read_sync
-
-
-def interfere_with_watch_attempts(storage, plan: list, *, client=None, actions: dict | None = None) -> list:
-    """
-    Make the attempts of the lock's WATCH/MULTI transactions on `storage` follow `plan`, one entry per attempt (each
-    WATCH starts one), in order; attempts past its end run undisturbed. An entry maps a point of the attempt ('watch',
-    right after its WATCH, or 'exec', right before its MULTI ... EXEC is sent) to what to do there, in order:
-
-    - 'drop' every connection of the pool, those in use included, as when the application calls `disconnect()` on the
-      client's pool;
-    - 'touch' the lock of `k` (its expiry, not its owner), so that EXEC answers that a watched key changed;
-    - 'hand-on' the lock of `k` to another request;
-    - 'lose-reply': the reply to the MULTI ... EXEC about to be sent is lost once Redis ran it (`lose_reply_to_exec`);
-    - an action of `actions`, which maps more names to what to do, given the pipeline.
-
-    Changes go through `client` if given (sync), else through another connection of the backend's client.
-
-    Returns the list of what happened, in order: 'watch' for each WATCH sent, and each thing done.
-    """
-    events = []
-    lock_key = storage._lock_key('k')
-    changes = client or storage.redis
-    do = {
-        'drop': lambda pipe: storage.redis.connection_pool.disconnect(),
-        'touch': lambda pipe: changes.pexpire(lock_key, 20_000),
-        'hand-on': lambda pipe: changes.set(lock_key, 'b', px=10_000),
-        'lose-reply': lose_reply_to_exec,
-        **(actions or {}),
-    }
-
-    def due(pipe, point: str) -> list:
-        attempt = events.count('watch') - 1
-        actions = plan[attempt].get(point, []) if attempt < len(plan) else []
-        events.extend(actions)
-        return [partial(do[action], pipe) for action in actions]
-
-    make_pipeline = storage.redis.pipeline
-
-    def pipeline(*args, **kwargs):
-        pipe = make_pipeline(*args, **kwargs)
-        hook = _hook_async_pipeline if isinstance(storage, AsyncRedisBackend) else _hook_pipeline
-        hook(pipe, events, partial(due, pipe))
-        return pipe
-
-    storage.redis.pipeline = pipeline
-    return events
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_starts_over_three_times_when_its_connection_is_replaced(request, kind, operation):
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{'watch': ['drop']}, {'exec': ['drop']}, {'exec': ['drop']}])
-
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is True
-
-        assert events == ['watch', 'drop'] * 3 + ['watch']
-
-
-def assert_nothing_ran_and_the_pool_is_as_it_was(storage, lock_ttl_ms: int):
-    """The lock of 'a' was neither released, refreshed nor committed, and the pool has every connection as it was."""
-
-    async def check():
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.redis.get(lock_key)) == b'a'
-        assert await resolve(storage.redis.pttl(lock_key)) <= lock_ttl_ms
-        assert await resolve(storage.get('k')) is None
-        pool = storage.redis.connection_pool
-        assert connections_in_use(storage) == 0
-        assert all(guard_left_on(connection) == set() for connection in pool._available_connections)
-        assert await resolve(storage.redis.ping()) is True
-
-    return check()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('drop_at', ['watch', 'exec'])
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_gives_up_when_its_connection_is_replaced_at_each_attempt(
-    request, kind, drop_at, operation
-):
-    """
-    A connection replaced at each attempt makes the operation fail, as a Redis that cannot be reached does, at the
-    fourth attempt, without any of them having sent its transaction on a new connection. The pool works as before.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=5, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{drop_at: ['drop']}] * 10)
-
-        with pytest.raises(redis.ConnectionError, match='4 times'):
-            await resolve(WATCH_OPERATIONS[operation](storage))
-
-        assert events == ['watch', 'drop'] * 4
-        await assert_nothing_ran_and_the_pool_is_as_it_was(storage, lock_ttl_ms=5_000)
-        del storage.redis.pipeline  # no more interference
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-@pytest.mark.parametrize('replaced', [3, 4])
-@pytest.mark.parametrize('retry_on', CLIENT_RETRIES)
-async def test_watch_fallback_counts_replaced_connections_apart_from_watched_key_changes(
-    request, kind, operation, replaced, retry_on
-):
-    """
-    A watched key that changes starts the transaction over as often as it happens, as it always did, and uses up none
-    of the attempts that replaced connections have, whatever the client retries: three of them in between still let
-    the operation complete, and a fourth makes it give up.
-    """
-    async with watch_fallback_backend(request, kind, **client_retry_options(kind, retry_on)) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{'exec': ['drop']}, {'exec': ['touch']}] * replaced)
-
-        if replaced == 3:
-            assert await resolve(WATCH_OPERATIONS[operation](storage)) is True
-            assert events == ['watch', 'drop', 'watch', 'touch'] * 3 + ['watch']
-        else:
-            with pytest.raises(redis.ConnectionError, match='4 times'):
-                await resolve(WATCH_OPERATIONS[operation](storage))
-            assert events == ['watch', 'drop', 'watch', 'touch'] * 3 + ['watch', 'drop']
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('drop_at', ['watch', 'exec'])
-@pytest.mark.parametrize('retries', [3, -1], ids=['three-retries', 'retries-without-end'])
-async def test_watch_fallback_gives_up_as_well_when_the_client_retries_every_exception(request, kind, drop_at, retries):
-    """
-    A client that retries on any exception, a few times or without end, and without waiting, takes no part in the
-    transaction: each refusal to connect again counts as a replaced connection, and the fourth makes the operation give
-    up, with no retry of the client in between (a retry without end, which never waits, would hold an event loop).
-    """
-    backoff = BoundedBackoff()
-    options = client_retrying(kind, [Exception], retries=retries, backoff=backoff)
-    async with watch_fallback_backend(request, kind, **options) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=5, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{drop_at: ['drop']}] * 10)
-
-        with pytest.raises(redis.ConnectionError, match='4 times'):
-            await resolve(storage.release_lock('k', token='a'))
-
-        assert events == ['watch', 'drop'] * 4
-        assert backoff.retries == 0
-        await assert_nothing_ran_and_the_pool_is_as_it_was(storage, lock_ttl_ms=5_000)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-@pytest.mark.parametrize('retries', [3, -1], ids=['three-retries', 'retries-without-end'])
-async def test_watch_fallback_never_runs_a_transaction_that_a_client_retrying_every_exception_sends_again(
-    request, kind, operation, retries
-):
-    """
-    Once EXEC answered that a watched key changed, redis-py no longer watches, and a client that retries on any
-    exception would send MULTI ... EXEC again, without the WATCH (redis-py 6 and later do). Its retry policy takes no
-    part in the transaction: the operation reads the lock again, finds it another's, and ends, in a few steps whatever
-    the client's retries, a policy that retries without end and never waits included.
-    """
-    backoff = BoundedBackoff()
-    options = client_retrying(kind, [Exception], retries=retries, backoff=backoff)
-    async with watch_fallback_backend(request, kind, **options) as storage:
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{'exec': ['hand-on']}])
-
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is False
-
-        assert events == ['watch', 'hand-on', 'watch']
-        assert backoff.retries == 0
-        # Neither released, refreshed nor committed: the lock is the other request's.
-        assert await resolve(storage.redis.get(lock_key)) == b'b'
-        assert await resolve(storage.redis.pttl(lock_key)) <= 10_000
-        assert await resolve(storage.get('k')) is None
-        assert connections_in_use(storage) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-@pytest.mark.parametrize('retry_on', CLIENT_RETRIES)
-async def test_watch_fallback_starts_over_for_each_watched_key_change_whatever_the_client_retries(
-    request, kind, operation, retry_on
-):
-    """
-    A watched key that changes before EXEC (the lock's expiry, not its owner) starts the transaction over as often as
-    it happens, and uses up none of the attempts that replaced connections have, whatever the client retries: its retry
-    policy takes no part in the transaction.
-    """
-    backoff = BoundedBackoff()
-    async with watch_fallback_backend(request, kind, **client_retry_options(kind, retry_on, backoff)) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{'exec': ['touch']}] * 6)
-
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is True
-
-        assert events == ['watch', 'touch'] * 6 + ['watch']
-        assert backoff.retries == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('retry_on', CLIENT_RETRIES)
-async def test_watch_fallback_may_have_run_a_transaction_whose_reply_was_lost_when_it_gives_up(request, kind, retry_on):
-    """
-    The reply to a MULTI ... EXEC that Redis ran is lost: redis-py, still watching, raises WatchError for it, and the
-    transaction starts over. A connection that failed so counts as a connection problem, as a replaced one does: after
-    three replaced connections, the operation gives up, and its ConnectionError leaves the outcome unknown: the refresh
-    sent first took effect.
-    """
-    async with watch_fallback_backend(request, kind, **client_retry_options(kind, retry_on)) as storage:
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [{'exec': ['lose-reply']}] + [{'exec': ['drop']}] * 10)
-
-        with pytest.raises(redis.ConnectionError, match='outcome is unknown.* 4 times'):
-            await resolve(storage.refresh_lock('k', ttl=60, token='a'))
-
-        assert events == ['watch', 'lose-reply'] + ['watch', 'drop'] * 3
-        assert await resolve(storage.redis.get(lock_key)) == b'a'
-        assert await resolve(storage.redis.pttl(lock_key)) > 10_000
-        assert connections_in_use(storage) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('retry_on', CLIENT_RETRIES)
-async def test_watch_fallback_raises_a_value_error_of_a_response_callback_once(request, kind, retry_on):
-    """
-    A ValueError that a response callback of the application raises once Redis ran MULTI ... EXEC comes out once,
-    whatever the client retries: the transaction is neither sent again nor started over, and it took effect. How
-    another error comes out is redis-py's: a WatchError starts the transaction over (see the test below).
-    """
-    backoff = BoundedBackoff()
-    async with watch_fallback_backend(request, kind, **client_retry_options(kind, retry_on, backoff)) as storage:
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [])
-        replies = []
-
-        def refuse_reply(reply, **options):
-            replies.append(reply)
-            raise ValueError('the application cannot take this reply')
-
-        storage.redis.set_response_callback('PEXPIRE', refuse_reply)
-
-        with pytest.raises(ValueError, match='cannot take this reply'):
-            await resolve(storage.refresh_lock('k', ttl=60, token='a'))
-
-        assert events == ['watch']
-        assert replies == [1]
-        assert backoff.retries == 0
-        assert await resolve(storage.redis.pttl(lock_key)) > 10_000
-        assert connections_in_use(storage) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('retry_on', CLIENT_RETRIES)
-async def test_watch_fallback_starts_over_when_a_response_callback_raises_watch_error(request, kind, retry_on):
-    """
-    A WatchError that a response callback of the application raises once Redis ran MULTI ... EXEC starts the
-    transaction over, as any WatchError does, whatever the client retries: the refresh runs a second time, and the
-    operation completes.
-    """
-    async with watch_fallback_backend(request, kind, **client_retry_options(kind, retry_on)) as storage:
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        events = interfere_with_watch_attempts(storage, [])
-        replies = []
-
-        def watch_error_once(reply, **options):
-            replies.append(reply)
-            if len(replies) == 1:
-                raise redis.WatchError('raised by the application')
-            return reply
-
-        storage.redis.set_response_callback('PEXPIRE', watch_error_once)
-
-        assert await resolve(storage.refresh_lock('k', ttl=60, token='a')) is True
-
-        assert events == ['watch', 'watch']
-        assert replies == [1, 1]
-        assert await resolve(storage.redis.pttl(lock_key)) > 10_000
-        assert connections_in_use(storage) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_keeps_a_retry_policy_set_on_the_client_during_its_transaction(request, kind, operation):
-    """
-    A retry policy that the application sets on the client while a transaction runs (`set_retry()`, which sets it on
-    the connections in use as well) runs the rest of the transaction, and stays once it is over: the next command on
-    that connection runs through it, and the client still has it.
-    """
-    async with watch_fallback_backend(request, kind, max_connections=1) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        connections = record_watch_connections(storage)
-        retry = counting_retry(kind)
-        set_retry_at_first_read(storage, retry)
-
-        assert await resolve(WATCH_OPERATIONS[operation](storage)) is True
-
-        assert retry.runs > 0
-        assert storage.redis.get_retry() is retry
-        assert connections[0].retry is retry
-        assert guard_left_on(connections[0]) == set()
-        runs = retry.runs
-        assert await resolve(storage.redis.ping()) is True
-        assert retry.runs > runs
-        assert connections_in_use(storage) == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_gives_up_at_the_fourth_refusal_when_a_retry_policy_set_during_it_retries_every_exception(
-    request, kind, operation
-):
-    """
-    A retry policy that retries three times on any exception, set on the client while a transaction runs, turns the
-    refusal to connect again that follows into a WatchError (redis-py raises one for a connection that fails while
-    watching). That refusal counts all the same: the fourth makes the operation give up, without a fifth WATCH, and
-    nothing ran. The policy stays on the client.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        retry = counting_retry(kind, retries=3, errors=(Exception,), backoff=BoundedBackoff())
-        set_retry_at_first_read(storage, retry)
-        events = interfere_with_watch_attempts(storage, [{'exec': ['drop']}] * 4)
-
-        with pytest.raises(redis.ConnectionError, match='4 times'):
-            await resolve(WATCH_OPERATIONS[operation](storage))
-
-        assert events == ['watch', 'drop'] * 4
-        assert storage.redis.get_retry() is retry
-        await assert_nothing_ran_and_the_pool_is_as_it_was(storage, lock_ttl_ms=10_000)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_may_not_end_in_a_client_retry_without_end_set_during_it_but_never_overwrites_the_lock(
-    request, kind, operation
-):
-    """
-    A limit of the client's settings, not a promise of idemptx: a retry policy that retries any exception without end,
-    set on the client while a transaction runs, runs the rest of it, and once EXEC answered that a watched key changed
-    (the lock was handed on), redis-py 5.0.2 and later retry the transaction, whose refusals to connect again they
-    retry in turn, without end: idemptx does not get control back, and the operation may not end (`BoundedBackoff`
-    ends it here). What does hold: the transaction is never sent on a new connection, so the lock of the other request
-    is neither released, refreshed nor overwritten.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        lock_key = storage._lock_key('k')
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        retry = counting_retry(kind, retries=-1, errors=(Exception,), backoff=BoundedBackoff())
-        set_retry_at_first_read(storage, retry)
-        interfere_with_watch_attempts(storage, [{'exec': ['hand-on']}])
-
-        try:
-            result = await resolve(WATCH_OPERATIONS[operation](storage))
-        except RetriedWithoutEnd:
-            result = None  # the client's retries did not end
-
-        assert result in (False, None)
-        assert await resolve(storage.redis.get(lock_key)) == b'b'
-        assert await resolve(storage.redis.pttl(lock_key)) <= 10_000
-        assert await resolve(storage.get('k')) is None
-
-
-class ConnectionWithFixedConnect(redis.Connection):
-    """A connection whose connect() cannot be replaced on the object, as idemptx needs to keep it from connecting."""
-
-    @property
-    def connect(self):
-        return super().connect
-
-
-class AsyncConnectionWithFixedConnect(aioredis.Connection):
-    """An asyncio connection whose connect() cannot be replaced on the object."""
-
-    @property
-    def connect(self):
-        return super().connect
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
-@pytest.mark.parametrize('operation', WATCH_OPERATIONS)
-async def test_watch_fallback_fails_instead_of_running_on_a_connection_it_cannot_keep(request, kind, operation):
-    """A transaction that could go on without its WATCH is not run: the operation fails, as any storage failure."""
-    connection_class = AsyncConnectionWithFixedConnect if kind == 'real-redis-async' else ConnectionWithFixedConnect
-    async with watch_fallback_backend(request, kind, connection_class=connection_class) as storage:
-        assert await resolve(storage.acquire_lock('k', ttl=5, token='a')) is True
-
-        with pytest.raises(TypeError, match='connect cannot be replaced'):
-            await resolve(WATCH_OPERATIONS[operation](storage))
-
-        await assert_nothing_ran_and_the_pool_is_as_it_was(storage, lock_ttl_ms=5_000)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('kind', WATCH_FALLBACK_KINDS)
-async def test_watch_fallback_puts_back_a_connect_that_the_connection_has_of_its_own(request, kind):
-    """
-    A connect method that the application set on the connection object itself, to count connections say, is put back
-    once the transaction is over, and runs when the connection connects again for the next attempt.
-    """
-    async with watch_fallback_backend(request, kind) as storage:
-        connections = record_watch_connections(storage)
-        assert await resolve(storage.acquire_lock('k', ttl=10, token='a')) is True
-        assert await resolve(storage.refresh_lock('k', ttl=10, token='a')) is True
-        connection = connections[0]
-        connects = []
-        connect = connection.connect
-
-        def counted(*args, **kwargs):
-            connects.append(args)
-            return connect(*args, **kwargs)
-
-        connection.connect = counted
-        events = drop_connections_during_watch(storage, drop_at='exec')
-
-        assert await resolve(storage.refresh_lock('k', ttl=10, token='a')) is True
-
-        assert events == ['watch', 'drop', 'watch']
-        assert set(connections) == {connection}
-        assert vars(connection)['connect'] is counted
-        assert connects != []
-        assert 'connect_check_health' not in vars(connection)
 
 
 # --------------------------------------------------------------------------- sync backends stay off the event loop
