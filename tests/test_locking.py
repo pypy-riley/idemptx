@@ -2985,7 +2985,7 @@ async def test_refresh_that_its_thread_was_about_to_start_never_starts_once_the_
             assert pause.returned.wait(STEP_TIMEOUT)
 
     heartbeat.stop = stop_then
-    await asyncio.wait_for(decorator_module._settle_lock(heartbeat, lease, 'release'), STEP_TIMEOUT)
+    await asyncio.wait_for(decorator_module._settle_lock(heartbeat, lease, 'release')(), STEP_TIMEOUT)
     if order == 'task-first':
         await let_paused_thread_go(pause)
 
@@ -3048,11 +3048,11 @@ async def test_finished_detached_work_frees_the_context_of_its_request_without_t
         refs.append(weakref.ref(data))
         try:
             if step == 'lock-cleanup':
-                await decorator_module._run_cleanup(asyncio.sleep(0), None)
+                await decorator_module._run_cleanup(partial(asyncio.sleep, 0), None)
             else:
                 lease = decorator_module._Lease(InMemoryBackend(), 'freed', ttl=60)
                 heartbeat = decorator_module._Detached(decorator_module._keep_lock_alive(lease))
-                await decorator_module._settle_lock(heartbeat, lease, 'none')
+                await decorator_module._settle_lock(heartbeat, lease, 'none')()
         finally:
             request_data.reset(token)
 

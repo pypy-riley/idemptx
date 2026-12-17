@@ -43,10 +43,11 @@ passed by name; `user_scope` stands for a function such as the one in
 - `cache_status_codes` (default `range(100, 500)`, i.e. everything but 5xx): Status codes whose responses are cached
   and replayed. A response with another status is still returned, but not cached, so a retry with the same key runs
   the endpoint again. For example `range(200, 300)` caches only successes and `range(100, 600)` caches everything.
-- `lock_ttl` (default `30`): Lifetime of the lock a request holds on its key while the endpoint runs, in seconds
-  (> 0). The lock is refreshed every `lock_ttl / 3` seconds for as long as the request works on it, so the endpoint
-  may run longer than `lock_ttl`; `lock_ttl` only bounds how long a crashed or stalled process keeps the key blocked.
-  After that, a retry with the same key runs the endpoint again.
+- `lock_ttl` (default `30`): Lifetime of the lock a request holds on its key while the endpoint runs, in seconds (> 0).
+  The lock is refreshed every `lock_ttl / 3` seconds for as long as the request works on it, so the endpoint may run
+  longer than `lock_ttl`. A process that stops refreshing a lock, e.g. because it crashed or stalls, may leave it
+  behind. If the lock remains, retries may be blocked until it expires, measured from the last successful acquisition or
+  renewal. A retry can run the endpoint again if no lock or stored response remains.
 - `on_cache_error` (default `'hold_lock'`): What happens to the lock when the endpoint returned a response to cache
   but storing it was not confirmed, because the backend raised or the request was cancelled meanwhile (see *Storage
   failures* below). `'hold_lock'` tries to keep the lock until `lock_ttl` expires, so retries in that window get
@@ -126,13 +127,15 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
   a stored response or, until its `wait_timeout` has passed, claims the key again, up to three times in all, and
   otherwise answers with `RequestInProgressException` (409). This is checked again when a plain `def` endpoint gets
   its worker thread, since it may have waited for one.
-- If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error`
-  applies as for a storage error. An `async def` endpoint cancelled while it runs is interrupted and the lock is
-  released, so a retry runs it again. A plain `def` endpoint cannot be interrupted in its worker thread: the request
-  keeps the lock until the endpoint returns, tries to store its response within a time limit (see *Storage
-  failures*), and only then lets the cancellation through. A retry replays that response only if it was stored; if
-  storing it cannot be confirmed, `on_cache_error` applies.
-- Besides the server, which cancels a request once (e.g. when it shuts down), an anyio cancel scope around the
+- If the request is cancelled after the endpoint returned but before its response was stored, `on_cache_error` applies
+  as for a storage error. If a cancellation interrupts an `async def` endpoint, the request goes on trying to refresh
+  the lock while the endpoint cleans up (in a `finally` block, say), then tries to release it; once it is released, a
+  retry runs the endpoint again. Work that the endpoint started in another thread may still be running then. An endpoint
+  that catches the cancellation and returns a value is handled as any other that returns. A plain `def` endpoint cannot
+  be interrupted in its worker thread: the request goes on trying to refresh the lock until the endpoint returns, tries
+  to store its response within a time limit (see *Storage failures*), and only then lets the cancellation through. A
+  retry replays that response only if it was stored; if storing it cannot be confirmed, `on_cache_error` applies.
+- Besides the server, which may cancel a request (e.g. when it shuts down), an anyio cancel scope around the
   request can cancel it: a request-timeout middleware built on one, or Starlette's `BaseHTTPMiddleware` when its
   `dispatch` gives up on `call_next` (e.g. `asyncio.wait_for(call_next(request), timeout)` raising `TimeoutError`).
   anyio does not interrupt what runs in a worker thread, `run_in_threadpool` included, but once that work is done,
@@ -143,6 +146,22 @@ from evicting idemptx's keys: see *Memory limit and eviction* under [Redis Compa
   it is built.
 - A client that disconnects does not cancel the request under uvicorn: the endpoint runs to the end and its response
   is stored, so the client's retry gets `409` while the endpoint runs and the replayed response afterwards.
+- When an event loop shuts down, `asyncio.run` cancels every task that is left: the requests still in progress, e.g.
+  once a server's graceful shutdown ran out of time, and the tasks that idemptx runs for them. For a request with an
+  `Idempotency-Key`, as long as the event loop runs and the backend answers:
+  - A plain `def` endpoint that has started in a worker thread goes on. The request waits for the thread to return and
+    tries to renew its lock meanwhile, then tries to store a cacheable response, as above. An endpoint that still waits
+    for a thread does not start.
+  - If the endpoint returns an awaitable, such as a coroutine, after shutdown has cancelled the task that waits for its
+    thread, the request does not start awaiting it, since shutdown would not cancel that work any more. It closes a
+    coroutine, leaves a task or another future to the code that owns it, and tries to release the lock. Shutdown
+    interrupts an awaitable that is being awaited already, as it does an `async def` endpoint. In both cases, a retry
+    may repeat work already done.
+  - Shutdown may also interrupt a request that is storing its response or settling its lock: see *Storage failures*.
+
+  During normal shutdown, `asyncio.run` waits for the tasks it cancelled. It may close the loop with tasks started later
+  still pending. Other tasks can delay shutdown, and non-daemon worker threads can delay process exit. A process that
+  ends sooner stops refreshing the lock and may leave it behind: see `lock_ttl` above.
 - The lock is a lease, not a guarantee that the endpoint's side effects happen exactly once: see
   [Known limitations of the lock](limitations.md#known-limitations-of-the-lock).
 
@@ -178,18 +197,23 @@ to another command that happens to look right. See *What is at the other end mus
   none succeeds before the lock expires, a retry can run the endpoint at the same time.
 - If releasing the lock fails, the error is logged and the response is returned as usual; a lock that is still held
   expires after `lock_ttl`.
-- A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). If it was cancelled
-  while its endpoint ran, it first waits at most 5 seconds for serializing and storing the endpoint's response, so at
-  most 10 seconds in all once the endpoint has returned, not counting the time the endpoint itself runs. Then the
-  request stops waiting, even if the backend does not give in to being cancelled, and goes on as if storing or settling
-  had failed; a lock that is still held expires after `lock_ttl`. These limits hold while the event loop can run other
-  work. Code that blocks the event loop, such as a response class whose `render` runs for a long time, delays them: the
-  request cannot stop waiting before that code returns, so the response may still be stored once the time is up, and
-  the lock is settled that much later. Giving up does not take back a write already sent: it may still complete later,
-  but never overwrites a response that another request stored. A call of a sync backend such as `RedisBackend` that
-  has not started by then never does, and one that has keeps its worker thread until it returns: it still counts
-  toward the 40 threads per event loop, so while that many are stuck, other backend calls, lock refreshes included,
-  wait for a thread.
+- A request waits at most 5 seconds for settling the lock when it ends (releasing or holding it). When the request
+  observes cancellation while the endpoint runs and receives a cacheable result, it waits up to 5 seconds to render and
+  store it and up to 5 more seconds for lock cleanup, while the event loop can run. Then the request stops waiting, even
+  if the backend does not give in to being cancelled, and goes on as if storing or settling had failed; a lock that is
+  still held expires after `lock_ttl`. These limits are those of the request's own waits: other tasks and worker threads
+  may delay the shutdown of the event loop and the exit of the process further. Code that blocks the event loop, such as
+  a response class whose `render` runs for a long time, delays them: the request cannot stop waiting before that code
+  returns, so the response may still be stored once the time is up, and the lock is settled that much later.
+- If shutdown of the event loop (see *Lock and concurrency*) interrupts the storing of a response, the request does not
+  try that again, and `on_cache_error` applies. If shutdown interrupts both the request and its lock cleanup while the
+  request is waiting, the request retries cleanup at most once, only if the cleanup ended as cancelled and time remains
+  in the original 5-second budget. If the retry also ends as cancelled, idemptx logs a warning. A lock that remains may
+  block retries until it expires.
+- Giving up, or being interrupted, does not take back a write already sent: it may still complete later, but never
+  overwrites a response that another request stored. A call of a sync backend such as `RedisBackend` that has not
+  started by then never does, and one that has keeps its worker thread until it returns: it still counts toward the 40
+  threads per event loop, so while that many are stuck, other backend calls, lock refreshes included, wait for a thread.
 
 ## Logging
 

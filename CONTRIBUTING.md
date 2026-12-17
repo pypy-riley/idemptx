@@ -88,6 +88,14 @@ thread stacks. A separate test simulates a failure to start the reader thread an
 and removes its Redis keys. Use it for every change to the threads that `@coalesce` starts, or to what it sends to Redis
 in the background.
 
+`tests/test_loop_shutdown.py` checks what a request does with its lock as its event loop shuts down, when `asyncio.run`
+cancels every task that is left. With the helpers of `tests/loop_shutdown_helpers.py`, each app runs under a real
+`asyncio.run` in a thread of its own, and the test, which runs in no event loop, waits for what happens there and lets
+it go on with events. The lease of the lock measures time with a clock that the test moves, so that no test waits for a
+lock to expire or for the next refresh. Run cases that could prevent the loop from closing or the process from exiting
+in a child process (`tests/loop_shutdown_child.py`) with a deadline enforced by its parent, 30 seconds. Use these for
+every change to a task that `@idempotent` makes, or to what a request does once it was cancelled.
+
 Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11:
 install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. idemptx itself can
 still be developed on Python 3.10: to give its environment that Python, run `poetry env use python3.10` before

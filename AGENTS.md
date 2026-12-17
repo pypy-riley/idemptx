@@ -142,24 +142,50 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   in-memory, fakeredis sync and fakeredis async backends (plus real Redis when `IDEMPTX_TEST_REDIS_URL` is set).
 - `test_request_in_progress_returns_409_with_retry_after` in `tests/test_exception_handlers.py` shows how to hold the
   first request inside the handler with `asyncio.Event`.
-- Test cancellation both ways a request gets cancelled: by the server's `Task.cancel()`, delivered once, and by an
-  anyio cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which
-  cancels again at every await until the request leaves the scope. `CANCEL_SOURCES` in `tests/test_locking.py`
-  provides both. Code that keeps going after catching a cancellation must wait inside `anyio.CancelScope(shield=True)`
-  and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does not let its scope catch. After
-  the shield, it takes the cancellation that an anyio scope has pending (`_take_pending_cancellation` in
-  `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it, and the request may never reach
-  one. A wait with a time limit waits for a task of its own with `asyncio.wait(..., timeout=...)`, not
-  `asyncio.wait_for`, which waits for the cancelled work to finish: `ignoring_cancellation` in `tests/test_locking.py`
-  makes a backend call that does not give in to being cancelled. A task that nothing waits for any more stays
-  referenced until it ends (`_keep_until_done`). Call backends through `_call_backend`: a sync call keeps its worker
-  thread and its token of the backend limiter until it returns (`_run_in_backend_thread`), whereas cancelling a task
-  that waits in `anyio.to_thread.run_sync` gives the token back while the thread still runs. The tokens come from
-  `_BackendLimiter`, first come, first served, not from anyio's `CapacityLimiter`, which in anyio 3 can lose a token
-  handed to a call cancelled at that moment, or let another call take it. A plain-function `key_scope` runs the same
-  way, with a `_BackendLimiter` of its own (`_run_key_scope_in_thread`). Run work that makes backend calls and that
-  the request may stop in a `_Detached` task, and stop it with `_Detached.stop` (`_abandon` when the request stops
-  waiting for it): `Task.cancel()` alone lets a worker thread start a call before the task sees the cancellation.
+- Test cancellation in each way a request gets cancelled: by the server's `Task.cancel()`, delivered once; by an anyio
+  cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which cancels again
+  at every await until the request leaves the scope; and by `asyncio.run`, which, as it ends, cancels every task that is
+  left, once, the tasks that idemptx made for the request included, also after one of the other two. `CANCEL_SOURCES` in
+  `tests/test_locking.py` provides the first two, `tests/loop_shutdown_helpers.py` the third, with a real `asyncio.run`
+  (see "Shutdown of the event loop" below). Code that keeps going after catching a cancellation must wait inside
+  `anyio.CancelScope(shield=True)` and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does
+  not let its scope catch. After the shield, it takes the cancellation that an anyio scope has pending
+  (`_take_pending_cancellation` in `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it,
+  and the request may never reach one. A wait with a time limit waits for a task of its own with
+  `asyncio.wait(..., timeout=...)`, not `asyncio.wait_for`, which waits for the cancelled work to finish:
+  `ignoring_cancellation` in `tests/test_locking.py` makes a backend call that does not give in to being cancelled. A
+  task that nothing waits for any more stays referenced until it ends (`_keep_until_done`). Call backends through
+  `_call_backend`: a sync call keeps its worker thread and its token of the backend limiter until it returns
+  (`_run_in_backend_thread`), whereas cancelling a task that waits in `anyio.to_thread.run_sync` gives the token back
+  while the thread still runs. The tokens come from `_BackendLimiter`, first come, first served, not from anyio's
+  `CapacityLimiter`, which in anyio 3 can lose a token handed to a call cancelled at that moment, or let another call
+  take it. A plain-function `key_scope` runs the same way, with a `_BackendLimiter` of its own
+  (`_run_key_scope_in_thread`). Run work that makes backend calls and that the request may stop in a `_Detached` task,
+  and stop it with `_Detached.stop` (`_abandon` when the request stops waiting for it): `Task.cancel()` alone lets a
+  worker thread start a call before the task sees the cancellation.
+- Shutdown of the event loop: a task that may be cancelled, which is every task, must not be the only one to know or to
+  do something that the lock depends on. The end of the wait for a worker thread is not the end of the endpoint: the
+  thread says so itself, through a plain Future (`_ThreadRun.returned`). An exception of the endpoint goes through the
+  task that waits for it, as ever, so that a `KeyboardInterrupt` or `SystemExit` ends the event loop; only if that task
+  was cancelled itself is it handed over as a value. The heartbeat is replaced from its done callback when somebody else
+  cancels it (`_Heartbeat`), and never ignores a cancellation: `asyncio.run` waits for the tasks that it cancelled, so
+  that a heartbeat that went on would keep the process from exiting. The one that takes over is not among those tasks:
+  only its request waits for it, within the time limit of its lock cleanup. If an async backend does not give in to
+  being cancelled by then, the loop may close while that heartbeat is still pending, and it stays in `_abandoned_tasks`.
+  This is an accepted limit, since it never runs again: don't add a task that supervises it. What ends it
+  (`lease.settled`, `stop`) and what becomes of the lock (`_LockDecision`) is set in the request's own step
+  (`_settle_lock`), before a task is made for the rest, which may be cancelled before its first step; that task makes
+  the coroutine of the rest itself, so that one that never starts leaves none behind. If shutdown interrupts both the
+  request and its lock cleanup while the request is waiting, the request retries cleanup at most once, only if the
+  cleanup ended as cancelled and time remains in the original five-second budget (`_run_cleanup`). It does not tell who
+  ended the cleanup: a backend that raises `CancelledError` itself is called a second time too, if its request is
+  cancelled while it waits, which is accepted, since both attempts use the same token. Don't tell the sources of a
+  cancellation apart with a task class of our own: the cleanup is made with `asyncio.create_task`, by the task factory
+  of the application. The time limits are those of the request's own waits. Don't document them as limits for the event
+  loop or the process: a backend call that does not give in to a cancellation, or a worker thread, goes on for as long
+  as it takes. `tests/test_loop_shutdown.py` has the tests, whose clock and steps the test moves itself. Run cases that
+  could prevent the loop from closing or the process from exiting in a child process (`tests/loop_shutdown_child.py`)
+  with a deadline enforced by its parent.
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 Without `key_scope`, the storage key and the Redis key names of a method, path and `Idempotency-Key` value (the value
@@ -292,21 +318,23 @@ that prove them under concurrency:
   while a plain-function endpoint runs stops it then (`_Coalescer._cancelled`, through the `on_cancelled` of
   `_call_endpoint_to_completion`) and never sends FINISH, and a driver cancelled while it closes its flight stops it the
   same way (the `on_cancelled` of `_RedisOps.run`, from `_finalize`): a heartbeat goes on only while the drive role can
-  still be handed on to another request. Between the moment a cancellation is issued and the moment `@coalesce` sees it
-  (a driver whose wait was over already, and which has not resumed yet), the heartbeat may start a REFRESH, or the
-  SCRIPT LOAD of one, which can still reach Redis: an accepted boundary, harmless, since the RELEASE, or FINISH and
-  PUBLISH, that follows ends the generation as it would have. Don't close it by reading the pending cancellation of
-  another task (`Task.cancelling()` or anyio's internals) or by having the driver run the heartbeat; the
-  `..._harmlessly` tests in `tests/test_coalescing_faults.py` pin that it stays harmless. The response goes to the
-  requests of its event loop, and RELEASE gives the generation up once the flight closed (as when the drive role was
-  handed on too many times). Only a FINISH it had sent already is followed by PUBLISH, as usual, if it came to a known
-  end and another process joined. Two cases are accepted and documented, not guarded against: an endpoint that cancels
-  its own task and then returns, and one that catches the cancellation and raises another exception, which `@coalesce`
-  handles as that exception; don't read `Task.cancelling()` or run the endpoint in a task of its own for them. The reply
-  to a command sent already is still waited for, and applied; a command already handed to redis-py may still reach Redis
-  late, or be sent again by the client's retries, which the scripts allow for. A server that runs no scripts makes
-  coalescing local for its backend object, never an error, and only an answer that it does not know the EVALSHA or
-  SCRIPT just sent says so.
+  still be handed on to another request. When `asyncio.run` cancels every task as the event loop shuts down, it cancels
+  the heartbeat too, and nothing replaces it, unlike that of `@idempotent`: unless released or closed sooner, the claim
+  expires `_REDIS_LEASE` seconds after the last successful CLAIM or REFRESH, including a REFRESH already in transit that
+  succeeds later. Between the moment a cancellation is issued and the moment `@coalesce` sees it (a driver whose wait
+  was over already, and which has not resumed yet), the heartbeat may start a REFRESH, or the SCRIPT LOAD of one, which
+  can still reach Redis: an accepted boundary, harmless, since the RELEASE, or FINISH and PUBLISH, that follows ends the
+  generation as it would have. Don't close it by reading the pending cancellation of another task (`Task.cancelling()`
+  or anyio's internals) or by having the driver run the heartbeat; the `..._harmlessly` tests in
+  `tests/test_coalescing_faults.py` pin that it stays harmless. The response goes to the requests of its event loop, and
+  RELEASE gives the generation up once the flight closed (as when the drive role was handed on too many times). Only a
+  FINISH it had sent already is followed by PUBLISH, as usual, if it came to a known end and another process joined. Two
+  cases are accepted and documented, not guarded against: an endpoint that cancels its own task and then returns, and
+  one that catches the cancellation and raises another exception, which `@coalesce` handles as that exception; don't
+  read `Task.cancelling()` or run the endpoint in a task of its own for them. The reply to a command sent already is
+  still waited for, and applied; a command already handed to redis-py may still reach Redis late, or be sent again by
+  the client's retries, which the scripts allow for. A server that runs no scripts makes coalescing local for its
+  backend object, never an error, and only an answer that it does not know the EVALSHA or SCRIPT just sent says so.
 - No thread that `@coalesce` starts may need the event loop to tell it to end. Each call of a sync Redis backend runs in
   a new thread that ends with it (`_run_in_own_thread`), with the tokens of a `_BackendLimiter` of its own, never in
   `anyio.to_thread.run_sync`. anyio keeps its worker threads until a callback of the root task stops them, or of the
