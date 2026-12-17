@@ -1267,12 +1267,12 @@ async def test_reaper_of_a_call_that_ended_does_nothing() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', TWO_SOURCES)
 async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
-    shared: Shared, monkeypatch: pytest.MonkeyPatch, source: str, coalescing_state: Any
+    real: Shared, monkeypatch: pytest.MonkeyPatch, source: str, coalescing_state: Any
 ) -> None:
     monkeypatch.setattr(coalescing, '_CLEANUP_TIMEOUT', 0.05)
     handler = Handler('def')  # runs to its end once its request is cancelled: its response is handed out
     cancel = TWO_SOURCES[source]()
-    (a,) = processes(shared, handler, count=1)
+    a = Process(real, handler.endpoint(), backend=through_proxy(real, socket_timeout=STEP_TIMEOUT))
     a.install(cancel)
     watch = Watch(a.wrapper)
     stopped, resume = asyncio.Event(), asyncio.Event()
@@ -1280,11 +1280,11 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
     async def stalls_until_resumed(flight: Any) -> None:
         if REQUEST_NAME.get() != 'a1':
             return
-        while not resume.is_set():
-            try:
-                await resume.wait()
-            except asyncio.CancelledError:
-                stopped.set()  # swallowed, as code that cleans up after a cancellation may
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            stopped.set()  # swallowed, as code that cleans up after a cancellation may
+            await resume.wait()  # ends if it is cancelled again, as the event loop of a test that failed closes
 
     a.hooks.before_seal = stalls_until_resumed
     sent = {
@@ -1303,24 +1303,18 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
     assert a2.result().json() == {'ran': 'a2'}
     await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
     a3 = await leading(handler, a, 'a3')  # the next generation
-    (active,) = shared.admin.keys(f'{shared.prefix}coalesce:*:active')
-    claim, before = shared.admin.get(active), command_calls(shared)
+    (active,) = real.admin.keys(f'{real.prefix}coalesce:*:active')
+    claim, before = real.admin.get(active), len(real.proxy.commands)
     resume.set()
     await wait_for_abandoned_tasks()
     assert sent == {'finish': [], 'publish': []} and a.sent('finish') == []  # its request was cancelled
-    assert command_calls(shared) == before  # what reached the server meanwhile: nothing
-    assert shared.admin.get(active) == claim
+    # What the client of a sent meanwhile: nothing. The server's own counts would have the commands of others in them, a
+    # health check's PING say.
+    assert real.proxy.commands[before:] == []
+    assert real.admin.get(active) == claim
     handler.gates['a3'].open()
     await ended(a3)
     assert handler.calls == ['a1', 'a2', 'a3']
-
-
-def command_calls(shared: Shared) -> dict[str, int] | None:
-    """How many times the real server ran each command but INFO so far, or None on fakeredis."""
-    if shared.server is not None:
-        return None
-    stats = shared.admin.info('commandstats')
-    return {name: int(value['calls']) for name, value in stats.items() if name != 'cmdstat_info'}
 
 
 @pytest.mark.asyncio

@@ -18,6 +18,7 @@ import logging
 import sys
 import typing
 import weakref
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
 from typing import Annotated, Any, ForwardRef, Generic, Literal, Optional, TypeVar, Union
@@ -31,13 +32,14 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from idemptx import coalesce, coalescing
 from idemptx.backend import InMemoryBackend
-from idemptx.backend._coalescing import _encode_payload
+from idemptx.backend._coalescing import _SCRIPTS, _encode_payload
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from pydantic import BaseModel, Field, create_model
 
 from tests import first_models, second_models
 from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named, stop_requests
 from tests.coalescing_redis_helpers import FAKE_KINDS, REDIS_KINDS, Process, Shared, coalescer_of, text
+from tests.redis_fault_proxy import RedisFaultProxy
 from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
     STEP_TIMEOUT,
     redis_server_url,
@@ -1655,26 +1657,29 @@ async def test_backend_whose_lock_found_no_scripts_still_coalesces_across_proces
 # ------------------------------------------------------------------------------------------------ rounds
 
 
-def command_stats(shared: Shared) -> dict[str, int]:
-    """How many times each command ran without an error on the server."""
-    info = shared.admin.info('commandstats')
-    return {
-        name.removeprefix('cmdstat_'): stats['calls'] - stats.get('failed_calls', 0) - stats.get('rejected_calls', 0)
-        for name, stats in info.items()
-    }
+@pytest.fixture
+def proxy(shared: Shared) -> Iterator[RedisFaultProxy]:
+    """
+    A way to the server of `shared` that counts the commands of the clients that take it, and of no others. The server
+    holds every script, so that each operation is one command, EVALSHA.
+    """
+    for script in _SCRIPTS.values():
+        shared.admin.script_load(script)
+    with RedisFaultProxy(shared.url) as made:
+        yield made
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('handed_on', [False, True])
 async def test_flight_claims_three_times_at_most_then_runs_within_its_process(
-    shared: Shared, handler: Handler, handed_on: bool, coalescing_state: Any
+    shared: Shared, proxy: RedisFaultProxy, handler: Handler, handed_on: bool, coalescing_state: Any
 ) -> None:
-    a, b = processes(shared, handler)
+    (a,) = processes(shared, handler, count=1)
+    b = Process(shared, handler.endpoint(), backend=shared.backend(url=proxy.url))
     watch_b = Watch(b.wrapper)
     a1 = await leading(handler, a, 'a1')
     (active,) = (text(name) for name in shared.admin.keys(f'{shared.prefix}coalesce:*:active'))
     gen = int(active_gen(shared))
-    before = command_stats(shared)
     b1 = await following(b, 'b1')
     b2 = named('b2', b.send())
     await watch_b.joined_by('b2')
@@ -1693,13 +1698,12 @@ async def test_flight_claims_three_times_at_most_then_runs_within_its_process(
             await ended(b1)
             await b.polls.holding()  # b2 drives, with the rounds that b1 used
     await ended(b1, b2)
-    after = command_stats(shared)
 
     assert b.sent('claim') == ['follower'] * 3 and b.sent('poll') == ['lost'] * 3
     driver = 'b2' if handed_on else 'b1'
     assert handler.calls == ['a1', driver]
     assert b2.result().json() == {'ran': driver}
-    assert after.get('evalsha', 0) - before.get('evalsha', 0) == 6  # three claims and three polls reached Redis
+    assert proxy.count('EVALSHA') == 6  # three claims and three polls reached Redis
     handler.gates['a1'].open()
     await ended_in_redis(a1)
 
