@@ -382,10 +382,27 @@ run in Redis 3 times at most; after that, it runs the endpoint within its worker
 
 **The client.** Give the client of a sync `RedisBackend` a `socket_timeout`: a call to a Redis that stops answering
 keeps one of 40 worker threads per event loop until it times out, and a warning is logged when the decorator is applied
-to a client without one. The backend may be the one of `@idempotent`, whose connection pool coalescing then shares; the
-keys of the two stay apart (`coalesce:` after the `prefix`). With a `BlockingConnectionPool`, the polls of coalescing
-and the lock refreshes of `@idempotent` then wait for the same connections: give coalescing a backend on a client of its
-own.
+to a client without one. The 100 ms above only limit how long idemptx waits for an operation, not how long a call to
+redis-py takes once it has started. If the event loop does not run in a daemon thread, a process that exits still waits
+for the calls that have started: limit the total time that one can take, which connecting, reading and writing, waiting
+for a connection of the pool, and the client's retries with their backoff add up to (`socket_connect_timeout`,
+`socket_timeout`, the `timeout` of a `BlockingConnectionPool`, `retry`), or the process may wait for ever for a Redis
+that does not answer. If the event loop runs in a daemon thread, the process does not wait, and a call may be cut short.
+In both cases, the claim of a run may still be in Redis once the process has exited, for example because its release was
+never sent, was cut short, or took a further command, such as loading a script that Redis had lost, which is not sent
+once the event loop has closed. The processes whose requests wait for that run then claim it only once the claim has
+expired.
+
+Each of these calls runs in a thread of its own, which is not one of AnyIO's worker threads. Code of the application
+that redis-py calls in it, such as a credential provider or a response callback, cannot use `anyio.from_thread`: it
+raises an error there, which counts as a Redis error, so that requests are coalesced within their worker instead. Use
+code that needs no event loop there, or `asyncio.run`. To run a coroutine on the event loop of the application, use
+`asyncio.run_coroutine_threadsafe(coroutine, loop).result(timeout)`, with a timeout, since a loop that has closed never
+runs it. The calls of `@idempotent` to a sync backend run in AnyIO's worker threads, where `anyio.from_thread` works.
+
+The backend may be the one of `@idempotent`, whose connection pool coalescing then shares; the keys of the two stay
+apart (`coalesce:` after the `prefix`). With a `BlockingConnectionPool`, the polls of coalescing and the lock refreshes
+of `@idempotent` then wait for the same connections: give coalescing a backend on a client of its own.
 
 **When it pays off.** A request that nobody else joins costs two Redis round trips (a claim, and the step that closes
 the run, which it waits for before it gets its response), and one more each second while its endpoint runs; a run that

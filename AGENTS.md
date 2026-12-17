@@ -307,13 +307,28 @@ that prove them under concurrency:
   late, or be sent again by the client's retries, which the scripts allow for. A server that runs no scripts makes
   coalescing local for its backend object, never an error, and only an answer that it does not know the EVALSHA or
   SCRIPT just sent says so.
+- No thread that `@coalesce` starts may need the event loop to tell it to end. Each call of a sync Redis backend runs in
+  a new thread that ends with it (`_run_in_own_thread`), with the tokens of a `_BackendLimiter` of its own, never in
+  `anyio.to_thread.run_sync`. anyio keeps its worker threads until a callback of the root task stops them, or of the
+  current task when it finds no root task, as while `asyncio.run` cancels what is left once its main coroutine has ended:
+  that task is then one that `asyncio.run` does not wait for, the loop closes before the callback runs, and the process
+  never exits. This is so for every operation, not only for the RELEASE and PUBLISH sent in the background: a FINISH that
+  its request gave up on leaves such a thread too. Don't give the thread a `daemon` value: it takes that of the thread of
+  the event loop, as anyio's do. `daemon=True` would cut short the calls of every application as it exits, and
+  `daemon=False` would make an application whose loop runs in a daemon thread wait for a Redis that does not answer. The
+  thread hands over a result or an exception as a value (`_Outcome`), never with `Future.set_exception`, which refuses a
+  StopIteration and leaves an exception that nobody retrieves once the loop has closed. It sends the one command of its
+  step: what follows NOSCRIPT is the request's to start, so a claim may outlive a process that exits, and the
+  documentation promises neither that it is released nor that the process exits while a call goes on.
 - Tests of `@coalesce` live in `tests/test_coalescing.py` and `tests/test_coalescing_stacking.py`, with the helpers of
   `tests/coalescing_helpers.py`; those of Redis in `tests/test_coalescing_redis.py` (the adapters, on a real Redis with
   both protocols and `decode_responses`, and on fakeredis, which runs no scripts), `tests/test_coalescing_two_level.py`
   (two "processes" in one event loop), `tests/test_coalescing_faults.py` (the breaker, time limits, and faults of the
   network through `tests/redis_fault_proxy.py`, a proxy for tests only that listens on 127.0.0.1) and
   `tests/test_coalescing_processes.py` (real processes, with a real Redis only), with the helpers of
-  `tests/coalescing_redis_helpers.py`. They order every step with events, gates and the hooks of `_Hooks`, never with
+  `tests/coalescing_redis_helpers.py`; and that a process exits in `tests/test_coalescing_exit.py`, which runs
+  `tests/coalescing_exit_child.py` in a process of its own, with a limit of time, and holds one operation until the event
+  loop has closed. They order every step with events, gates and the hooks of `_Hooks`, never with
   `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation sources (and
   `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
   `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
