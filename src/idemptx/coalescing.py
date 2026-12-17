@@ -2599,9 +2599,9 @@ def _new_layer(storage_backend: RedisBackend | AsyncRedisBackend) -> tuple[_Redi
         adapter = _SyncRedisCoalescing(client, prefix, name)
         if _no_socket_timeout(client):
             logger.warning(
-                '@coalesce: the Redis client of a %s has no socket_timeout: a call to a Redis that stops answering '
-                'keeps one of %d worker threads per event loop until the operating system gives up on its connection. '
-                'Set socket_timeout on the client.',
+                '@coalesce: the Redis client of a %s has no socket_timeout: each event loop has at most %d calls of '
+                '@coalesce to sync backends in progress at once, and a call to a Redis that stops answering is one of '
+                'them until the operating system gives up on its connection. Set socket_timeout on the client.',
                 type(storage_backend).__name__,
                 _COALESCE_THREAD_LIMIT,
             )

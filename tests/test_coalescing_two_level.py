@@ -1762,9 +1762,9 @@ async def test_sync_client_without_a_socket_timeout_is_warned_about_once_per_bac
         coalesce(storage_backend=RedisBackend(fakeredis.FakeRedis(socket_timeout=1)), namespace='d')
     warnings = [r.getMessage() for r in caplog.records if 'has no socket_timeout' in r.getMessage()]
     assert warnings == [
-        '@coalesce: the Redis client of a RedisBackend has no socket_timeout: a call to a Redis that stops answering '
-        'keeps one of 40 worker threads per event loop until the operating system gives up on its connection. Set '
-        'socket_timeout on the client.'
+        '@coalesce: the Redis client of a RedisBackend has no socket_timeout: each event loop has at most 40 calls of '
+        '@coalesce to sync backends in progress at once, and a call to a Redis that stops answering is one of them '
+        'until the operating system gives up on its connection. Set socket_timeout on the client.'
     ]
 
 
