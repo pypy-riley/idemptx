@@ -64,6 +64,16 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   count, though, so that the operation may start over more than three times: the limit of three restarts holds only
   while the client's settings stay as they are. A new policy that retries every exception without end may keep the
   operation in the client's own retries, out of idemptx's reach, as that setting does for any command.
+- **Cancelled requests without Lua scripting**: with `AsyncRedisBackend`, redis-py 8.0.0 or earlier and a server without
+  Lua scripting, a request that is cancelled while it waits for Redis in one of the transactions above may never give
+  its connection back to the client's pool. A middleware that gives up on a request after a time limit can cancel it
+  there; in a test with Uvicorn, a client that only closed its connection did not. Each connection lost this way still
+  counts towards `max_connections`. Once they use up the limit, a `ConnectionPool` refuses every request that needs a
+  connection, and a `BlockingConnectionPool` lets it wait until its `timeout` has passed, or for ever with
+  `timeout=None`. To recover, restart the process or replace the pool. Calling `disconnect()` alone does not free the
+  lost slots. By default, a `ConnectionPool` allows 100 connections in redis-py 8.0.0 and 2,147,483,648 in earlier
+  versions, where it only keeps growing, and a `BlockingConnectionPool` allows 50. To avoid this, use redis-py 8.0.1 or
+  later (for a server that does not support `HELLO` either, see below).
 - **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
   `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
   runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for
@@ -158,9 +168,9 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   for each command: `[DEL]` when it releases the lock, `[PEXPIRE]` when it refreshes it, and, when it stores a response,
   `[SET, DEL]` if the request holds the lock and `[SET]` if nobody does.
 
-- **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections (`max_connections`; earlier
-  versions have no limit), and a command that needs one more fails at once with `MaxConnectionsError`, a storage
-  failure for idemptx (see [*Storage failures*](advanced-usage.md#storage-failures)). `AsyncRedisBackend` does not limit how many requests use the client
+- **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections by default (`max_connections`;
+  2,147,483,648 in earlier versions), and a command that needs one more fails at once with `MaxConnectionsError`, a
+  storage failure for idemptx (see [*Storage failures*](advanced-usage.md#storage-failures)). `AsyncRedisBackend` does not limit how many requests use the client
   at the same time (`RedisBackend` runs its calls in at most 40 worker threads per event loop). If more than 100
   commands can be in flight on one client, your application's own included, raise `max_connections`, or use a
   `BlockingConnectionPool` so that extra commands wait for a connection, with a `timeout` so they do not wait
@@ -170,6 +180,9 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   pool = aioredis.BlockingConnectionPool.from_url('redis://localhost:6379/0', max_connections=100, timeout=2)
   async_client = aioredis.Redis(connection_pool=pool)
   ```
+
+  With redis-py 8.0.0, cancelled requests can use up this limit for good: see *Cancelled requests without Lua scripting*
+  above.
 
 - **Retries and timeouts** depend on the redis-py version and on how the client is created (sync and async alike;
   the timeouts are `socket_connect_timeout` and `socket_timeout`):

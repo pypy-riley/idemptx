@@ -14,6 +14,9 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 - [docs/coalescing.md](docs/coalescing.md#freshness-and-scope) no longer says that a response of `@coalesce` is at most
   one run of the endpoint old: newer runs may start and end while a request waits for its response. Nothing changes in
   how idemptx behaves.
+- [docs/redis-compatibility.md](docs/redis-compatibility.md) describes a known problem (*Cancelled requests without Lua
+  scripting*): with `AsyncRedisBackend`, redis-py 8.0.0 or earlier and a server without Lua scripting, a cancelled
+  request may not give its connection back to the client's pool. Nothing changes in how idemptx behaves.
 - The calls that `@coalesce` makes to a sync `RedisBackend` no longer run in AnyIO's worker threads, but each in a new
   thread (see *Fixed*). This matters to an application whose own code runs in these calls, such as a credential provider
   or a response callback that it gave redis-py, if that code relies on the worker thread. `anyio.from_thread.run` and
