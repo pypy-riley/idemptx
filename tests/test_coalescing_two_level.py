@@ -18,6 +18,7 @@ import logging
 import sys
 import typing
 import weakref
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import partial
@@ -1265,13 +1266,17 @@ async def test_request_that_arrives_while_a_generation_ends_waits_for_it_then_cl
     handler.gates['a1'].open()
     await wait_for(terminal.entered)
     b1 = await following(b, 'b1')  # joins the generation, which has not ended yet
+    gen = active_gen(shared)
     finish, claim = a.hold_reply('finish'), a.hold('claim')
+    shared.admin.script_load(_SCRIPTS['finish'])  # so that the reply held is that of FINISH, not a NOSCRIPT before it
     a3 = named('a3', a.send())  # a new flight, after the sealed one
     await wait_until(lambda: len(watch_a.drove) == 2)
     assert not a2.done() and not a3.done()  # nobody has the response before the generation ended
     terminal.opened.set()
     await wait_for(finish.entered)
     # The generation ended in Redis, but a does not know it yet: a3 has not tried to claim, and nobody has the response.
+    keys = shared.keys()
+    assert 'active' not in keys and f'result:{gen}' in keys
     assert not claim.entered.is_set() and not a1.done() and not a2.done()
     finish.open()
     await wait_for(claim.entered)
@@ -1282,8 +1287,9 @@ async def test_request_that_arrives_while_a_generation_ends_waits_for_it_then_cl
     await ended(b1)
     assert handler.calls == ['a1', 'a3']
     assert bodies(a2.result(), a3.result(), b1.result()) == [{'ran': 'a1'}, {'ran': 'a3'}, {'ran': 'a1'}]
-    # The outcome of a1 is published in the background, before or after a3 claims (see the next test).
-    assert [a.sent(op) for op in ('claim', 'finish', 'publish')] == [['owner'] * 2, ['value'] * 2, ['value']]
+    # The outcome of a1 is published in the background, before or after a3 claims (see the next test). That of a3 is
+    # not, as no other process joined its generation, and nothing else is sent.
+    assert Counter(a.replies) == Counter({('claim', 'owner'): 2, ('finish', 'value'): 2, ('publish', 'value'): 1})
 
 
 @pytest.mark.asyncio
