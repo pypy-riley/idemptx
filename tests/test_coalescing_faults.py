@@ -468,6 +468,223 @@ async def test_sync_call_whose_thread_never_started_says_stopped(monkeypatch: py
     await ops.close()
 
 
+# ------------------------------------------------------------------------------------------------ threads of sync calls
+
+
+def own_threads() -> list[threading.Thread]:
+    """The threads that run the calls of a sync adapter."""
+    return [thread for thread in threading.enumerate() if thread.name == 'idemptx-coalesce']
+
+
+async def own_threads_ended() -> None:
+    await wait_until(lambda: own_threads() == [])
+
+
+class Held:
+    """A call of a sync adapter, `number`, held in its thread until the test lets it go; then it ends as `outcome`."""
+
+    def __init__(self, number: int = 0, outcome: Any = None) -> None:
+        self.number = number
+        self.outcome = outcome
+        self.loop = asyncio.get_running_loop()
+        self.started = asyncio.Event()
+        self.go = threading.Event()
+
+    def __call__(self) -> Any:
+        self.loop.call_soon_threadsafe(self.started.set)
+        assert self.go.wait(STEP_TIMEOUT)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.number
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['task-cancel', 'cancel-scope'])
+async def test_forty_sync_calls_run_at_once_and_each_keeps_its_place_until_it_returns(source: str) -> None:
+    limiter = coalescing._coalesce_limiter()
+    calls = [Held(number) for number in range(42)]
+    scopes: dict[int, anyio.CancelScope] = {}
+
+    async def wait_for_call(call: Held) -> Any:
+        with anyio.CancelScope() as scopes[call.number]:
+            return await coalescing._run_in_own_thread(call, limiter)
+
+    def cancel(number: int) -> None:
+        if source == 'task-cancel':
+            waits[number].cancel()
+        else:
+            scopes[number].cancel()
+
+    def started() -> list[int]:
+        return [call.number for call in calls if call.started.is_set()]
+
+    waits = [asyncio.create_task(wait_for_call(call)) for call in calls]
+    for call in calls[:40]:
+        await wait_for(call.started)
+    await wait_until(lambda: limiter.statistics().tasks_waiting == 2)
+    assert started() == list(range(40)) and len(own_threads()) == 40 and limiter.borrowed_tokens == 40
+
+    cancel(40)  # it waits for a place: it never runs
+    await ended(waits[40])
+    cancel(0)  # it runs: it keeps its place, whether its request still waits for it (shielded) or not
+    if source == 'task-cancel':
+        await ended(waits[0])
+    assert limiter.borrowed_tokens == 40 and limiter.statistics().tasks_waiting == 1 and len(started()) == 40
+
+    calls[0].go.set()
+    await wait_for(calls[41].started)  # the place that the first call gave back as it returned
+    assert limiter.borrowed_tokens == 40 and not calls[40].started.is_set()
+    for call in calls:
+        call.go.set()
+    results = await asyncio.wait_for(asyncio.gather(*waits, return_exceptions=True), STEP_TIMEOUT)
+    assert results[1:40] + results[41:] == [*range(1, 40), 41]
+    await wait_until(lambda: limiter.borrowed_tokens == 0)
+    await own_threads_ended()
+    assert not calls[40].started.is_set()
+
+
+@pytest.mark.asyncio
+async def test_sync_call_runs_in_the_context_of_its_request_and_changes_nothing_in_it() -> None:
+    REQUEST_NAME.set('a')
+
+    def call() -> tuple[str, str]:
+        found = REQUEST_NAME.get()
+        REQUEST_NAME.set('changed')
+        return found, REQUEST_NAME.get()
+
+    assert await coalescing._run_in_own_thread(call, coalescing._coalesce_limiter()) == ('a', 'changed')
+    assert REQUEST_NAME.get() == 'a'
+
+
+@pytest.mark.parametrize('daemon', [False, True])
+def test_thread_of_a_sync_call_is_a_daemon_if_that_of_its_event_loop_is(daemon: bool) -> None:
+    found: list[bool] = []
+
+    async def main() -> None:
+        limiter = coalescing._coalesce_limiter()
+        found.append(await coalescing._run_in_own_thread(lambda: threading.current_thread().daemon, limiter))
+
+    thread = threading.Thread(target=lambda: asyncio.run(main()), daemon=daemon)
+    thread.start()
+    thread.join(STEP_TIMEOUT)
+    assert found == [daemon]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raised', [ConnectionError('gone'), StopIteration('used up'), StopAsyncIteration('used up')])
+async def test_exception_of_a_sync_call_is_a_failure_and_gives_its_place_back(
+    raised: Exception, coalescing_state: Any
+) -> None:
+    ops, limiter, call = Ops('sync'), coalescing._coalesce_limiter(), Held(outcome=raised)
+    call.go.set()
+    with pytest.raises(RuntimeError if isinstance(raised, StopIteration) else type(raised)) as caught:
+        await asyncio.wait_for(coalescing._run_in_own_thread(call, limiter), STEP_TIMEOUT)
+    assert raised in (caught.value, caught.value.__cause__)  # a StopIteration is the cause of the RuntimeError
+    assert limiter.borrowed_tokens == 0
+    result = await ops.ops.run('claim', ops.answering(raised), admit=True)
+    assert result == (_Reply('error'), None) and ops.breaker.state == 'open'
+    assert limiter.borrowed_tokens == 0
+    await wait_for_abandoned_tasks()
+    await own_threads_ended()
+    await ops.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('raised', [None, ConnectionError('gone'), StopIteration('used up'), SystemExit(3)])
+async def test_outcome_of_a_sync_call_that_nothing_waits_for_any_more_is_dropped_and_its_place_given_back(
+    raised: BaseException | None, coalescing_state: Any
+) -> None:
+    limiter, call = coalescing._coalesce_limiter(), Held(outcome=raised)
+    wait = asyncio.create_task(coalescing._run_in_own_thread(call, limiter))
+    await wait_for(call.started)
+    wait.cancel()
+    await ended(wait)
+    assert wait.cancelled() and limiter.borrowed_tokens == 1
+    call.go.set()
+    await wait_until(lambda: limiter.borrowed_tokens == 0)
+    await own_threads_ended()  # coalescing_state checks that asyncio reported nothing
+
+
+@pytest.mark.asyncio
+async def test_sync_call_whose_thread_cannot_start_is_a_failure_and_gives_its_place_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ops, limiter = Ops('sync'), coalescing._coalesce_limiter()
+
+    def start(thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, 'start', start)
+        result = await ops.ops.run('claim', ops.answering(_Reply('owner')), admit=True)
+    assert result == (_Reply('error'), None) and ops.calls == 0 and limiter.borrowed_tokens == 0
+    await ops.close()
+
+
+@pytest.mark.parametrize('raised', [KeyboardInterrupt(), SystemExit(3)])
+@pytest.mark.parametrize('waited_for', [True, False])
+def test_interrupt_raised_by_a_sync_call_ends_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch, raised: BaseException, waited_for: bool
+) -> None:
+    # Never an 'error' of Redis: asyncio raises it out of the loop, also once its request gave up on the call.
+    found: list[Any] = []
+    if not waited_for:
+        monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', 0.01)
+
+    async def main() -> None:
+        ops = Ops('sync')
+        found.extend([ops, coalescing._coalesce_limiter()])
+        ops.go.set() if waited_for else None
+        result = await ops.ops.run('claim', ops.answering(raised, wait=True), admit=True)
+        assert not waited_for and result.reply.kind == 'timeout'
+        ops.go.set()
+        await asyncio.Event().wait()
+
+    with pytest.raises(type(raised)) as caught:
+        asyncio.run(main())
+    assert caught.value is raised
+    ops, limiter = found
+    assert limiter.borrowed_tokens == 0
+    if waited_for:
+        assert ops.breaker.state == 'closed' and ops.breaker.probe is None
+    for thread in own_threads():
+        thread.join(STEP_TIMEOUT)
+    assert own_threads() == []
+    close_client(ops.client)
+
+
+@pytest.mark.parametrize('raised', [None, ConnectionError('gone'), StopIteration('used up'), SystemExit(3)])
+def test_sync_call_that_returns_once_its_event_loop_has_closed_ends_its_thread_and_takes_no_place_of_the_next(
+    monkeypatch: pytest.MonkeyPatch, raised: BaseException | None
+) -> None:
+    failed: list[Any] = []
+    monkeypatch.setattr(threading, 'excepthook', failed.append)
+    reported: list[str] = []
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda loop, context: reported.append(context['message']))
+
+    async def start() -> tuple[Held, Any]:
+        call = Held(outcome=raised)
+        wait = asyncio.create_task(coalescing._run_in_own_thread(call, coalescing._coalesce_limiter()))
+        await wait_for(call.started)
+        return call, wait
+
+    call, wait = loop.run_until_complete(start())
+    loop.close()  # with the call in its thread, and a task that waits for it
+    (thread,) = own_threads()
+    call.go.set()
+    thread.join(STEP_TIMEOUT)
+    assert not thread.is_alive() and failed == [] and reported == []
+    wait._log_destroy_pending = False  # a task of a closed loop: it can only be thrown away
+
+    async def next_loop() -> int:
+        limiter = coalescing._coalesce_limiter()
+        assert limiter.borrowed_tokens == 0
+        return await coalescing._run_in_own_thread(lambda: 7, limiter)
+
+    assert asyncio.run(next_loop()) == 7
+
+
 # ------------------------------------------------------------------------------------------------ two processes
 
 

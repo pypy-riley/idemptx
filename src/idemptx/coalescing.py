@@ -34,6 +34,7 @@ starts before then, or the SCRIPT LOAD of one, can still reach Redis (see _Coale
 
 import asyncio
 import collections
+import contextlib
 import enum
 import hashlib
 import itertools
@@ -51,11 +52,13 @@ import typing
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Collection, Container, Coroutine
+from contextvars import copy_context
 from dataclasses import dataclass, fields, is_dataclass
 from functools import partial, wraps
 from operator import itemgetter
 from typing import Annotated, Any, Generic, NamedTuple, NoReturn, ParamSpec, TypeAlias, TypeVar, cast, overload
 
+import anyio
 from anyio.lowlevel import RunVar, checkpoint, checkpoint_if_cancelled
 from fastapi import Request, Response
 from fastapi.datastructures import DefaultPlaceholder
@@ -106,7 +109,6 @@ from .decorator import (
     _own_attribute,
     _resolve_key_scope,
     _route_template,
-    _run_in_backend_thread,
     _take_pending_cancellation,
     _type_name,
     _wait_shielded,
@@ -171,8 +173,9 @@ _REDIS_OP_TIMEOUT = 0.1
 _BREAKER_OPEN = 5.0
 # How many times a flight claims its digest: it then runs the endpoint within its event loop.
 _MAX_REDIS_ROUNDS = 3
-# Worker threads available per event loop to the calls of a sync Redis backend for @coalesce, apart from those of
-# @idempotent (see idemptx.decorator._backend_limiter): a call keeps its thread until it returns.
+# How many calls of a sync Redis backend for @coalesce may run at once per event loop, each in a thread of its own (see
+# _run_in_own_thread), apart from those of @idempotent (see idemptx.decorator._backend_limiter): a call that has started
+# counts until it returns.
 _COALESCE_THREAD_LIMIT = 40
 _coalesce_thread_limiter: RunVar[_BackendLimiter] = RunVar('idemptx_coalesce_backend_limiter')
 # How long, in seconds, an async Redis call that its caller stopped waiting for may go on before its task is asked to
@@ -2238,7 +2241,7 @@ class _RedisCall:
             if step == _RUN and hooks.before_redis is not None:  # once for each operation
                 await hooks.before_redis(op)
             if self.sync:
-                reply = await _run_in_backend_thread(send, limiter=_coalesce_limiter())
+                reply = await _run_in_own_thread(send, _coalesce_limiter())
             else:
                 reply = await send()
         except _CoalesceUnavailable as exc:
@@ -2436,6 +2439,83 @@ def _coalesce_limiter() -> _BackendLimiter:
         limiter = _BackendLimiter(_COALESCE_THREAD_LIMIT)
         _coalesce_thread_limiter.set(limiter)
         return limiter
+
+
+class _Outcome(NamedTuple):
+    """What a call in a thread of its own came to: its result, or the exception it raised."""
+
+    value: Any = None
+    error: BaseException | None = None
+
+
+async def _run_in_own_thread(func: Callable[[], Any], limiter: _BackendLimiter) -> Any:
+    """
+    Runs `func` in a new thread, which ends once `func` has returned, holding a token of `limiter` until then, and
+    returns its result or raises its exception: idemptx.decorator._run_in_backend_thread, but for the thread.
+
+    anyio.to_thread.run_sync keeps its worker threads for later calls until the event loop tells them to end, in a
+    callback of the task that anyio takes for the root task, or of the current task if it finds none. It finds none once
+    the main coroutine of asyncio.run has ended and asyncio.run cancels the tasks that are left: a thread started then,
+    for the RELEASE that a cancelled request leaves behind (see _RedisOps.later) or a FINISH that it stopped waiting
+    for, is to be told by a task that asyncio.run does not wait for. If the loop closes first, the thread waits for its
+    next call for ever, and so does Python, which waits for its threads as it exits. A thread that ends with its call
+    needs nobody to tell it.
+
+    Whether the thread is a daemon is left to threading, which gives it what the thread of the event loop is, as it does
+    anyio's worker threads: don't set it. An application whose loop runs in a daemon thread does not wait for the loop
+    as it exits, so it must not wait for a Redis that does not answer either: a call may be cut short there. Any other
+    waits, as it exits, for each call that has started, as long as that takes. Once the loop has closed, nothing that it
+    had to do with a reply is done, such as the next step of an operation.
+
+    As with anyio, the wait is shielded from anyio cancel scopes, whereas a native Task.cancel() ends it at once,
+    although the thread goes on, and `func` runs in a copy of the context. But anyio.from_thread does not work in the
+    thread, which is none of anyio's.
+    """
+    call = _BackendCall(func, limiter)
+    work = _current_detached.get()
+    if work is not None:
+        work.calls.add(call)
+    try:
+        await checkpoint()
+        async with call:
+            returned: asyncio.Future[_Outcome] = call.loop.create_future()
+            threading.Thread(
+                target=copy_context().run, args=(_deliver, call, returned), name='idemptx-coalesce'
+            ).start()
+            with anyio.CancelScope(shield=True):
+                outcome = await returned
+    finally:
+        if work is not None:
+            work.calls.discard(call)
+    if outcome.error is None:
+        return outcome.value
+    try:
+        raise outcome.error  # Python makes a RuntimeError of a StopIteration that leaves a coroutine
+    finally:
+        del outcome, returned  # they hold the exception, whose traceback holds this frame
+
+
+def _deliver(call: _BackendCall, returned: 'asyncio.Future[_Outcome]') -> None:
+    """
+    Runs `call`, in its thread, and has the event loop settle `returned` with what it came to. An exception is handed
+    over as a value, never set on the Future: a StopIteration cannot be (the Future would never be done), and nobody may
+    be left to retrieve it, once the loop has closed, say, so that asyncio would report it.
+    """
+    outcome = _outcome_of(call)
+    with contextlib.suppress(RuntimeError):  # the event loop is closed: nothing waits for it any more
+        call.loop.call_soon_threadsafe(_settle, returned, outcome)
+
+
+def _outcome_of(call: _BackendCall) -> _Outcome:
+    try:
+        return _Outcome(value=call.run())
+    except BaseException as exc:  # a KeyboardInterrupt or a SystemExit too: raised where the call is waited for
+        return _Outcome(error=exc)
+
+
+def _settle(returned: 'asyncio.Future[_Outcome]', outcome: _Outcome) -> None:
+    if not returned.done():  # cancelled: the call was given up on
+        returned.set_result(outcome)
 
 
 class _IdentityMap(Generic[_V]):
