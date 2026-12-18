@@ -2,7 +2,7 @@
 Tests of the Redis side of @coalesce (idemptx.backend._coalescing): its keys, its six operations and its payloads, on a
 real server (see tests.test_locking.redis_server_url; skipped without one), sync and async, with replies as bytes and as
 str, over every protocol that the installed redis-py speaks; and what a server that runs no scripts comes to, on
-fakeredis without lupa. Each step asserts what Redis answers and holds.
+fakeredis. Each step asserts what Redis answers and holds.
 """
 
 import asyncio
@@ -785,7 +785,7 @@ async def test_a_valid_result_beside_an_active_claim_that_cannot_be_decoded(side
 async def test_a_server_that_runs_no_scripts_makes_each_operation_unsupported_and_is_warned_about_once(
     request: Any, kind: str, caplog: Any
 ) -> None:
-    async with side_of(request, kind) as side:  # fakeredis without lupa: EVALSHA is an unknown command
+    async with side_of(request, kind) as side:
         assert side.adapter.lua is True
         sent = recording(side)
         with caplog.at_level(logging.WARNING, logger='idemptx.coalescing'):
@@ -793,7 +793,6 @@ async def test_a_server_that_runs_no_scripts_makes_each_operation_unsupported_an
             assert side.adapter.lua is False
             assert await side.op('poll', digest(), '1', LIMIT) == _Reply('unsupported')
         assert sent == ['EVALSHA', 'EVALSHA'] and await side.redis('keys', '*') == []
-        assert side.backend._scripting_supported is True  # the backend's lock finds out for itself
     warnings = [r.getMessage() for r in caplog.records if r.name == 'idemptx.coalescing']
     assert warnings == [
         f'@coalesce: the Redis server of a {type(side.backend).__name__} does not run Lua scripts (it answered that '
@@ -963,7 +962,7 @@ DOCS_COALESCE_ACL = re.compile(r'also\s+needs\s+`([^`]*)`')
 def test_docs_list_the_permissions_that_coalescing_needs_besides_those_of_the_backend() -> None:
     documented = (Path(__file__).resolve().parents[1] / 'docs' / 'redis-compatibility.md').read_text(encoding='utf-8')
     (found,) = DOCS_COALESCE_ACL.findall(documented)
-    assert set(found.split()) == set(COALESCE_ACL_RULES) - set(DOCUMENTED_ACL_RULES['lua'])
+    assert set(found.split()) == set(COALESCE_ACL_RULES) - set(DOCUMENTED_ACL_RULES)
 
 
 # For each command that the scripts need: the state to start from, and the operation that needs it, which a user

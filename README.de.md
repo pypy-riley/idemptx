@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
+<!-- source: README.md sha256:eecba2a812d00a984c7ec980cebf0cd6f3ec281617351f4c700b7827e21d7eef -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -221,7 +221,7 @@ Auch dieser Client wird mit den Standardwerten von redis-py erstellt: Was in der
 | Unterstützt | In der CI getestet |
 |---|---|
 | redis-py `>=4.5.5,<9` | 4.5.5, die neueste 5.x, 6.x und 7.x sowie das neueste Release, das der Bereich zulässt |
-| Redis-Server 7.x, 8.x | `redis:7-alpine` und `redis:8-alpine`, Standalone |
+| Redis-Server 7.x, 8.x, der Lua-Skripte ausführt | `redis:7-alpine` und `redis:8-alpine`, Standalone |
 | Backends | `RedisBackend` (synchron) und `AsyncRedisBackend` (`redis.asyncio`) |
 | Client-Einstellungen | RESP2 und RESP3 (`protocol=2` / `3`), `decode_responses` an oder aus |
 

@@ -264,7 +264,6 @@ async def test_server_cancellation_that_key_scope_never_awaited_ends_the_request
             assert status(await send_as(client, 'alice')) == 'new'
             storage.counts.clear()
             calls.clear()
-            caplog.clear()  # what the backend logged on its first call, a fallback from Lua say
         cancelling = True
         task = asyncio.create_task(send_as(client, 'alice'))
         await asyncio.wait({task}, timeout=STEP_TIMEOUT)

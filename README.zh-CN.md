@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
+<!-- source: README.md sha256:eecba2a812d00a984c7ec980cebf0cd6f3ec281617351f4c700b7827e21d7eef -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -221,7 +221,7 @@ async_backend = AsyncRedisBackend(async_client)
 | 支持范围 | CI 中测试的版本 |
 |---|---|
 | redis-py `>=4.5.5,<9` | 4.5.5、最新的 5.x、6.x 和 7.x，以及版本范围允许的最新版本 |
-| Redis 服务器 7.x、8.x | `redis:7-alpine` 和 `redis:8-alpine`，单机模式 |
+| 能执行 Lua 脚本的 Redis 服务器 7.x、8.x | `redis:7-alpine` 和 `redis:8-alpine`，单机模式 |
 | 后端 | `RedisBackend`（同步）和 `AsyncRedisBackend`（`redis.asyncio`） |
 | 客户端配置 | RESP2 和 RESP3（`protocol=2` / `3`），`decode_responses` 开启或关闭 |
 

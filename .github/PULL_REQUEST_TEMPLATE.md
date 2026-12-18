@@ -15,18 +15,13 @@
       event loop shuts down. The storage keys pinned in
       `tests/test_storage_keys.py`, and the storage keys and signatures pinned in `tests/test_request_headers.py`, pass
       unchanged. A change to the values of redis-py that a Redis backend accepts, or a command that it starts to use,
-      updates the table of `tests/test_redis_replies.py` and the accepted values in `docs/redis-compatibility.md`. The
-      `WATCH`/`MULTI` fallback of the lock sends no read or command of a transaction on a connection that had to connect
-      again after its `WATCH`. While the client's settings stay as they are, it gives up after a few connection problems
-      (refusals, and connections that failed during the transaction) whatever error comes out of them, but never for a
-      watched key that changed, and lets the client's retry policy send nothing again. It gives the connection back as
-      redis-py has it, with a retry policy set during the transaction kept. A change to
-      `@coalesce` keeps its invariants (AGENTS.md, "Coalescing"): no response for a request with
-      another key or that arrived once it was handed out, no shared exception or `Set-Cookie`, no coalescing of a
-      request with an `Idempotency-Key`, one deadline per request; with Redis, no response across namespaces,
-      prefixes, routes or Redis servers, and no request that fails because Redis does; and it is tested with
-      `async def` and plain `def` endpoints and both ways a request gets cancelled, and, with Redis, on the sync and
-      the async adapter of a real Redis, and on one that runs no scripts.
+      updates the table of `tests/test_redis_replies.py` and the accepted values in `docs/redis-compatibility.md`. A
+      change to `@coalesce` keeps its invariants (AGENTS.md, "Coalescing"): no response for a request with another key
+      or that arrived once it was handed out, no shared exception or `Set-Cookie`, no coalescing of a request with an
+      `Idempotency-Key`, one deadline per request; with Redis, no response across namespaces, prefixes, routes or Redis
+      servers, and no request that fails because Redis does; and it is tested with `async def` and plain `def` endpoints
+      and both ways a request gets cancelled, and, with Redis, on the sync and the async adapter of a real Redis, and on
+      one that runs no scripts.
 - [ ] `make lint` and `make typecheck` pass. A change to a public signature updates `tests/typing/`.
 - [ ] A user-visible change (behavior, public API, options, dependencies, supported versions) has an entry under
       `## [Unreleased]` in `CHANGELOG.md`; a breaking change is also under "Breaking changes", with the steps users

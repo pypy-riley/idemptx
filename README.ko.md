@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:75a90c079b8ee44c2cf7eba2615c59235a0e6a3c05ba1ce6a8a24a7af8a6862f -->
+<!-- source: README.md sha256:eecba2a812d00a984c7ec980cebf0cd6f3ec281617351f4c700b7827e21d7eef -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -221,7 +221,7 @@ async_backend = AsyncRedisBackend(async_client)
 | 지원 | CI에서 테스트 |
 |---|---|
 | redis-py `>=4.5.5,<9` | 4.5.5, 최신 5.x·6.x·7.x, 그리고 범위가 허용하는 최신 릴리스 |
-| Redis 서버 7.x, 8.x | `redis:7-alpine` 및 `redis:8-alpine`, 단독(standalone) 구성 |
+| Lua 스크립트를 실행하는 Redis 서버 7.x, 8.x | `redis:7-alpine` 및 `redis:8-alpine`, 단독(standalone) 구성 |
 | 백엔드 | `RedisBackend`(동기) 및 `AsyncRedisBackend`(`redis.asyncio`) |
 | 클라이언트 설정 | RESP2 및 RESP3(`protocol=2` / `3`), `decode_responses` 켜기 또는 끄기 |
 

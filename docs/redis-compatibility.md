@@ -2,78 +2,30 @@
 
 # 🧩 Redis Compatibility
 
-| Supported             | Tested in CI                                                                |
-|-----------------------|-----------------------------------------------------------------------------|
-| redis-py `>=4.5.5,<9` | 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range allows |
-| Redis server 7.x, 8.x | `redis:7-alpine` and `redis:8-alpine`, standalone                           |
-| Backends              | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
-| Client settings       | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
+| Supported                                   | Tested in CI                                                                |
+|---------------------------------------------|-----------------------------------------------------------------------------|
+| redis-py `>=4.5.5,<9`                       | 4.5.5, the newest 5.x, 6.x and 7.x, and the newest release the range allows |
+| Redis server 7.x, 8.x that runs Lua scripts | `redis:7-alpine` and `redis:8-alpine`, standalone                           |
+| Backends                                    | `RedisBackend` (sync) and `AsyncRedisBackend` (`redis.asyncio`)             |
+| Client settings                             | RESP2 and RESP3 (`protocol=2` / `3`), `decode_responses` on or off          |
 
-idemptx uses the client you pass in as it is: it never changes the settings of the client or of its pool. Only on a
-server that cannot run Lua scripts does it change a connection, the one that a transaction of the lock is using: until
-the transaction is over, that connection refuses to connect again, and its `retry` is replaced, so that the client's
-retry policy takes no part (see *Lua scripting* below). What follows is what the client's settings mean for idemptx.
+idemptx uses the client you pass in as it is: it never changes the settings of the client, of its pool or of its
+connections. What follows is what the client's settings mean for idemptx.
 
 - **Why 4.5.5**: idemptx cancels Redis commands in flight in normal operation, e.g. a lock refresh still waiting for
   its reply when the request ends. In earlier redis-py versions, cancelling an async command can let a later command
   on the same connection read its reply, so that a request gets another request's cached response (4.2.0 to 4.4.3
   and 4.5.0 to 4.5.3, [CVE-2023-28858](https://github.com/advisories/GHSA-24wv-mv5m-xv4h) and
   [CVE-2023-28859](https://github.com/advisories/GHSA-8fww-64cx-x8p5)), or leave the connection unusable (4.4.4 and
-  4.5.4, on the `WATCH`/`MULTI` fallback of the lock described below).
-- **Lua scripting**: lock operations run as Lua scripts (`EVALSHA`, and `SCRIPT LOAD` when the server
-  answers `NOSCRIPT`, e.g. after `SCRIPT FLUSH` or a restart). A server that answers one of these with an error that has
-  `unknown command` in it, whichever command that names, is taken not to know them and gets the fallback, for the lock
-  only: a warning is logged once and equivalent `WATCH`/`MULTI`/`EXEC` transactions run instead. An ACL that denies them
-  (`NOPERM`) is not worked around: the operation raises. *ACL permissions* below lists what a Redis user needs.
-  `@coalesce` has no fallback: see its item below.
-
-  The fallback sends the reads and commands of each transaction on the connection that its `WATCH` was sent on, or not
-  at all. When that connection has to connect again in between (the application called `disconnect()` on the client's
-  connection pool, say), idemptx refuses, so that nothing it refused is sent on a new connection, and starts the
-  operation over from the `WATCH`. It starts it over as well when the connection fails during the transaction (a
-  connection error or a timeout, which redis-py raises `WatchError` for while watching). These connection problems count
-  together, three restarts at most: the fourth makes the operation raise `redis.ConnectionError`, a storage failure (see
-  [*Storage failures*](advanced-usage.md#storage-failures)). A watched key that changed, or a `WatchError` that a response callback of the application raised,
-  does not count: it starts the operation over as often as it happens, as before. That `redis.ConnectionError` does not
-  mean that nothing was written: each `MULTI` ... `EXEC` sent before may have run, under its own `WATCH` and on the
-  connection of that `WATCH`, and only its reply been lost (up to four, one per `WATCH`, when every reply is lost), so
-  the outcome is unknown.
-
-  For the time of a transaction, idemptx sets `connect`, `connect_check_health` and `retry` on its connection object:
-  the connection refuses to connect, and the client's retry policy takes no part, so that redis-py sends no command of
-  the transaction again on its own (from redis-py 5.0.2 on, a client that retries on `WatchError`, or on any exception,
-  sends `MULTI` ... `EXEC` again without the `WATCH` once `EXEC` found a watched key changed). This also changes which
-  errors redis-py turns into a `WatchError` during the transaction: a connection error or a timeout while watching,
-  whatever errors the client's policy lists, so that a reply lost then is a connection problem, which makes the
-  operation start over, even when the client retries on `TimeoutError` only, say. How other errors come out is up to
-  redis-py: a `ValueError` that a response callback of the application raises once `MULTI` ... `EXEC` ran comes out
-  once, and the transaction took effect once. The rest is left to redis-py: the commands that set up a new connection,
-  those of the application's connect callbacks, the `UNWATCH` that ends the transaction, and the client's retry policy
-  once the connection is back in the pool. A `connection_class` of your own must connect through `connect` and
-  `connect_check_health` only, as redis-py's connections do, and let these and `retry` be set on its objects. If they
-  cannot be set, the operation raises `TypeError` right after its `WATCH`, before it reads or writes anything; a request
-  may hold its lock by then (taken with `SET NX`, which needs no transaction) and fail when it confirms or releases it,
-  and the lock then stays until its `lock_ttl` ends, as for any storage failure.
-
-  Changing the client's retry policy during a transaction is not supported: call `set_retry()` on the client when no
-  lock operation is in progress. `set_retry()` sets the policy on the connections in use too, so that one called during
-  a transaction applies to the rest of it, and stays once it is over. Each refusal still counts, even when the new
-  policy turns it into a `WatchError`, and a watched key that changed may then count as well: the new policy may run
-  into several refusals before it gives control back, each of which counts, so that the operation may give up sooner. A
-  connection that fails (a connection error or a timeout) during the transaction in which the policy changed may not
-  count, though, so that the operation may start over more than three times: the limit of three restarts holds only
-  while the client's settings stay as they are. A new policy that retries every exception without end may keep the
-  operation in the client's own retries, out of idemptx's reach, as that setting does for any command.
-- **Cancelled requests without Lua scripting**: with `AsyncRedisBackend`, redis-py 8.0.0 or earlier and a server without
-  Lua scripting, a request that is cancelled while it waits for Redis in one of the transactions above may never give
-  its connection back to the client's pool. A middleware that gives up on a request after a time limit can cancel it
-  there; in a test with Uvicorn, a client that only closed its connection did not. Each connection lost this way still
-  counts towards `max_connections`. Once they use up the limit, a `ConnectionPool` refuses every request that needs a
-  connection, and a `BlockingConnectionPool` lets it wait until its `timeout` has passed, or for ever with
-  `timeout=None`. To recover, restart the process or replace the pool. Calling `disconnect()` alone does not free the
-  lost slots. By default, a `ConnectionPool` allows 100 connections in redis-py 8.0.0 and 2,147,483,648 in earlier
-  versions, where it only keeps growing, and a `BlockingConnectionPool` allows 50. To avoid this, use redis-py 8.0.1 or
-  later (for a server that does not support `HELLO` either, see below).
+  4.5.4).
+- **Lua scripting**: each operation on the lock, taking it included, is one Lua script, which idemptx runs with
+  `EVALSHA`, and loads with `SCRIPT LOAD` first when the server answers `NOSCRIPT`, e.g. after a restart or a
+  `SCRIPT FLUSH`. So the server must run Lua scripts. On one that does not know these commands (they are renamed or
+  disabled, say), a request that needs the lock fails before it takes it, and its endpoint does not run: the operation
+  raises a `redis.ResponseError` that says what idemptx needs, a storage failure (see
+  [*Storage failures*](advanced-usage.md#storage-failures)). fakeredis does not know them either unless its Lua support
+  is installed: in the tests of your application, use `fakeredis[lua]`. If the ACL refuses `EVALSHA` or `SCRIPT LOAD`
+  itself, redis-py's `NoPermissionError` comes out instead: *ACL permissions* below lists what a Redis user needs.
 - **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
   `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
   runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for
@@ -83,18 +35,17 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   ACL SETUSER idemptx on >password ~idempotency:* +get +set +del +pexpire +exists +evalsha +script|load
   ```
 
-  On a server without Lua scripting, the fallback of the lock runs `WATCH`, `MULTI`, `EXEC` and `UNWATCH` instead of
-  the scripts, so it needs `+watch +multi +exec +unwatch` in place of `+evalsha +script|load`. These are the commands of
-  idemptx itself. To connect, redis-py needs no further permission (`AUTH` and `HELLO` need none). redis-py 5 and
-  later also send `CLIENT SETINFO`, and ignore it if it is refused; Redis then records the refusal in `ACL LOG`,
-  which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
-  `health_check_interval` needs `+select`, `+client|setname` or `+ping` as well. Anything else your application
-  does with the same client needs its own permissions.
+  These are the commands of idemptx itself. To connect, redis-py needs no further permission (`AUTH` and `HELLO` need
+  none). redis-py 5 and later also send `CLIENT SETINFO`, and ignore it if it is refused; Redis then records the refusal
+  in `ACL LOG`, which `+client|setinfo` avoids. A client created with a database other than 0, a `client_name` or a
+  `health_check_interval` needs `+select`, `+client|setname` or `+ping` as well. Anything else your application does
+  with the same client needs its own permissions.
 
-  A missing permission does not always show as an error response. Without `EVALSHA` (or `SCRIPT LOAD`, once the
-  server has no scripts loaded, e.g. after a restart), a request takes the lock but can neither refresh nor release
-  it: it fails with a `500` before the endpoint runs, retries with the same key get `409` until `lock_ttl` expires,
-  and then `500` again. Without `DEL`, responses are stored and replayed as usual, but storing each one logs an error
+  Without `EVALSHA`, or without `SCRIPT LOAD` while the server does not hold the script that takes the lock (after a
+  restart, say), each request that needs the lock fails with a `500` and takes no lock. If the server holds only that
+  script and the user cannot load the others, the request takes the lock and then fails with a `500` before the endpoint
+  runs, and retries with the same key get `409` until `lock_ttl` expires. A missing permission does not always show as
+  an error response: without `DEL`, responses are stored and replayed as usual, but storing each one logs an error
   (`Could not confirm storing the response ...`) and its lock stays until `lock_ttl` expires.
 - **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
   `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
@@ -106,12 +57,11 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   returns any other value to `RedisBackend` or `AsyncRedisBackend`, the operation raises `redis.InvalidResponse`, a
   storage failure whose outcome is unknown (see [*Storage failures*](advanced-usage.md#storage-failures)).
 
-  The backends check what redis-py returns to them, not what came over the connection. They cannot tell when redis-py
-  has already turned an invalid reply into one of these values (its default callback for `PEXPIRE`, for example, makes a
-  bool of any value that it receives), when the reply to another command happens to have the type and the value that
-  they expect, or when the server is the wrong Redis. redis-py can also raise an error of its own first, e.g. when it
-  connects (`HELLO`), when `EXEC` returns another number of replies than there were commands, or when it loads a script
-  (`SCRIPT LOAD`): that is a storage failure as well.
+  The backends check what redis-py returns to them, not what came over the connection. They cannot tell when a response
+  callback has already turned an invalid reply into one of these values, when the reply to another command happens to
+  have the type and the value that they expect, or when the server is the wrong Redis. redis-py can also raise an error
+  of its own first, e.g. when it connects (`HELLO`) or when it loads a script (`SCRIPT LOAD`): that is a storage failure
+  as well.
 
   idemptx does not send the command again after such an error, and does not remove the connection from the client's
   pool. If what is wrong with the connection persists, an operation that gets the same connection again may fail again.
@@ -145,28 +95,15 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   equal to and whether they are true. So leave the callbacks of these commands as they are on the client that you give
   to idemptx, or give it a client of its own.
 
-  The table has what the methods `get`, `set`, `acquire_lock`, `release_lock`, `refresh_lock` and `commit_result` of
-  `RedisBackend` and `AsyncRedisBackend` accept. It is not about `@coalesce`, which runs `EVALSHA` on the same client
-  and gets arrays from some of its scripts: a callback must not make a `1` or a `0` of every reply to `EVALSHA`. With
-  Lua scripting, these methods run `GET`, `SET` and `EVALSHA`; without it, the other commands take the place of
-  `EVALSHA`.
+  The table has what the methods of `RedisBackend` and `AsyncRedisBackend` accept. It is not about `@coalesce`, which
+  runs `EVALSHA` on the same client and gets arrays from some of its scripts: a callback must not make a `1` or a `0` of
+  every reply to `EVALSHA`.
 
-  | Command         | Used for                                             | Accepted values                                 |
-  |-----------------|------------------------------------------------------|-------------------------------------------------|
-  | `GET`           | reading a stored response, or who holds the lock     | `None`, or any `bytes` or `str`                 |
-  | `SET`           | storing a response                                   | `True`, `b'OK'` or `'OK'`                       |
-  | `SET` with `NX` | taking the lock                                      | the same, or `None` when the lock is taken      |
-  | `EVALSHA`       | releasing or refreshing the lock, storing a response | the integers `1` and `0`                        |
-  | `WATCH`         | the same                                             | `True`, `b'OK'` or `'OK'`                       |
-  | `EXISTS`        | storing a response when nobody holds the lock        | the integers `1` and `0`                        |
-  | `PEXPIRE`       | refreshing the lock                                  | `True` and `False`, or the integers `1` and `0` |
-  | `DEL`           | releasing the lock                                   | the integers `1` and `0`                        |
-  | `DEL`           | storing a response while the request holds the lock  | the integer `1` only                            |
-
-  Without Lua scripting, `PEXPIRE`, `DEL` and the `SET` that stores the response of a request run in a `MULTI` ...
-  `EXEC`, for which the client's pipeline must return a built-in `list` itself, not a subclass, with one of these values
-  for each command: `[DEL]` when it releases the lock, `[PEXPIRE]` when it refreshes it, and, when it stores a response,
-  `[SET, DEL]` if the request holds the lock and `[SET]` if nobody does.
+  | Command   | Used by                                                         | Accepted values                 |
+  |-----------|-----------------------------------------------------------------|---------------------------------|
+  | `GET`     | `get`                                                           | `None`, or any `bytes` or `str` |
+  | `SET`     | `set`, which `@idempotent` does not call                        | `True`, `b'OK'` or `'OK'`       |
+  | `EVALSHA` | `acquire_lock`, `release_lock`, `refresh_lock`, `commit_result` | the integers `1` and `0`        |
 
 - **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections by default (`max_connections`;
   2,147,483,648 in earlier versions), and a command that needs one more fails at once with `MaxConnectionsError`, a
@@ -180,9 +117,6 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   pool = aioredis.BlockingConnectionPool.from_url('redis://localhost:6379/0', max_connections=100, timeout=2)
   async_client = aioredis.Redis(connection_pool=pool)
   ```
-
-  With redis-py 8.0.0, cancelled requests can use up this limit for good: see *Cancelled requests without Lua scripting*
-  above.
 
 - **Retries and timeouts** depend on the redis-py version and on how the client is created (sync and async alike;
   the timeouts are `socket_connect_timeout` and `socket_timeout`):
@@ -268,7 +202,7 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   `ResponseError` (redis-py 4.5.5 raises a plain `ResponseError`):
 
   - A request that needs the lock fails with a `500` and does not run the endpoint. So does a retry of a request that
-    still holds its lock: Redis refuses its `SET NX` too, so it gets `500` instead of `409`.
+    still holds its lock: Redis refuses the script that takes the lock, so it gets `500` instead of `409`.
   - Stored responses are still replayed.
   - A request whose endpoint is already running keeps its lock (refreshing it still works), but storing its response
     fails. That is a storage failure (see [*Storage failures*](advanced-usage.md#storage-failures)): the client still gets the response, the error is
@@ -282,16 +216,15 @@ retry policy takes no part (see *Lua scripting* below). What follows is what the
   server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
   ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
   check `CONFIG GET maxmemory-policy`, or your service's settings.
-- **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well, and nothing else: no transaction, and no
-  fallback on a server without Lua scripting, where it coalesces within each worker only (a warning is logged once; see
-  [*Across workers and pods*](coalescing.md#across-workers-and-pods)). It uses only keys under the backend's `prefix`, and runs `EVALSHA`, `SCRIPT LOAD`
-  (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`, `DEL`, `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`,
-  `PTTL` and `TIME`: a Redis user for it also needs `+type +strlen +pttl +time`, besides those above. It needs no
-  `INCR`, nor `WATCH`, `MULTI` or `EXEC`. A refused command makes the operation fail, which coalescing handles as any
+- **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well. On a server that runs none, it coalesces
+  within each worker only (a warning is logged once; see
+  [*Across workers and pods*](coalescing.md#across-workers-and-pods)). It uses only keys under the backend's `prefix`,
+  and runs `EVALSHA`, `SCRIPT LOAD` (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`, `DEL`,
+  `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`, `PTTL` and `TIME`: a Redis user for it also needs `+type +strlen +pttl +time`,
+  besides those above. It needs no `INCR`. A refused command makes the operation fail, which coalescing handles as any
   Redis failure, never as a server without scripts: without `SCRIPT LOAD`, say, coalescing works until the server loses
   its scripts (a restart, a `SCRIPT FLUSH`), then fails at each operation whose script it has to load again.
 - **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and client-side
-  caching, for `@coalesce` as for `@idempotent`. On Redis Cluster in particular, the `WATCH`/`MULTI` fallback of the
-  lock does not work, and the lock scripts need a request's cache entry and lock in the same slot: keys put the
-  idempotency key in a `{...}` hash tag for that, which a `prefix` containing `{` or `}` breaks. Keep braces out of
-  `prefix`.
+  caching, for `@coalesce` as for `@idempotent`. On Redis Cluster in particular, the lock scripts need a request's cache
+  entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag for that, which a `prefix`
+  containing `{` or `}` breaks. Keep braces out of `prefix`.

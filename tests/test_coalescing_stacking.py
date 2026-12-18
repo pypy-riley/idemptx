@@ -14,7 +14,6 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-import fakeredis
 import pytest
 from fastapi import FastAPI, Request, Response
 from idemptx import coalesce, coalescing, idempotent, install_exception_handlers
@@ -119,9 +118,7 @@ async def test_coalesce_on_redis_below_idempotent_claims_for_requests_without_a_
     async with client_for(app) as client:
         a, b = await together(handler, Watch(inner), lambda: client.get('/r'), lambda: client.get('/r'))
         assert (a.json(), b.json()) == ({'ran': 'a'}, {'ran': 'a'})
-        # A real Redis runs the scripts: the run is claimed, then closed. fakeredis runs none: within the event loop.
-        real = not isinstance(backend.redis, fakeredis.FakeRedis | fakeredis.aioredis.FakeRedis)
-        assert sent == ([('claim', 'owner'), ('finish', 'value')] if real else [('claim', 'unsupported')])
+        assert sent == [('claim', 'owner'), ('finish', 'value')]
         assert sum(storage.counts.values()) == 0
         sent.clear()
         keyed = await named('c', lambda: client.get('/r', headers=KEY))
