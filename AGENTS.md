@@ -42,15 +42,14 @@ idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler 
   without the object the method is bound to.
 - `src/idemptx/backend/_coalescing.py`: the Redis side of `@coalesce`, private: its keys, Lua scripts and payload
   format, and its six operations (claim, refresh, release, finish, publish, poll), each a Lua script, in a sync and an
-  async adapter. Keep the two adapters symmetric: a change to one needs the matching change, and test, in the other.
-  An operation sends EVALSHA and, only when Redis answers NOSCRIPT, SCRIPT LOAD once and EVALSHA once more, one command
-  for each call of the adapter, which checks the operation's `_OpBudget` before it sends it and never goes on to the
-  next on its own: the request starts each of them, once it took a cancellation that is pending (`_RedisOps.run`), and
-  the worker thread of a sync adapter never sends two. It never sends a command again on its own for a reply that did
-  not come. A server that answers that it does not know EVALSHA or SCRIPT (`_NO_SCRIPTING`: an error that starts so,
-  with the name whole, in a pair of quotes, and that of the command just sent; nothing looser) turns the adapter's `lua`
-  off, with a warning logged once, and from then on that backend object coalesces within each event loop only; any other
-  error, `NOPERM` included, is a failure like any other.
+  async adapter. Keep the two adapters symmetric: a change to one needs the matching change, and test, in the other. An
+  operation sends EVALSHA and, only when Redis answers NOSCRIPT, SCRIPT LOAD once and EVALSHA once more, one command for
+  each call of the adapter, which checks the operation's `_OpBudget` before it sends it and never goes on to the next on
+  its own: the request starts each of them, once it took a cancellation that is pending (`_RedisOps.run`), and the
+  worker thread of a sync adapter never sends two. It never sends a command again on its own for a reply that did not
+  come. Unknown-command errors for EVALSHA or SCRIPT and permission errors count as ordinary operation failures
+  (`_classified`). Only claims and polls go through the circuit breaker. An error or timeout on an admitted claim or
+  poll can open it. Refresh, finish, publish and release bypass it even while it is open.
 - `src/idemptx/responses.py`: turns the handler's return value into the `Response` FastAPI would send, captures it
   as a versioned cache record and rebuilds it on replay.
 - `src/idemptx/backend/`: storage backends, in two parallel families that the decorator both accepts: sync
@@ -205,20 +204,19 @@ would also succeed on a server that runs no scripts, and leave a lock there that
 check for such a server (`_runs_no_scripts`) may be loose, since it decides the message of the `redis.ResponseError`
 only; an error that redis-py has a class of its own for, such as `NoPermissionError`, comes out as it is.
 
-The six methods of the Redis backends take a lock as held, extended or released, and a response as stored, only on a
+The five methods of the Redis backends take a lock as held, extended or released, and a response as stored, only on a
 value that redis-py returns when Redis did so, never on one that is merely true: redis-py returns a list, the command
 itself, when a TCP connection that connected to itself sends it back. Every value that redis-py returns to them goes
-through the helpers of `src/idemptx/backend/redis.py` (`_value` for `GET`, `_check_ok` for `SET`, `_flag` for
-`EVALSHA`), which accept what redis-py's own response callback makes of Redis's reply, and that reply as it is, and
-raise `redis.InvalidResponse` for anything else. They accept a built-in type itself only (`_is_exactly`), never a
-subclass, whose `__eq__` and `__bool__` could turn a 0 of Redis into a success, and never make a bool of a reply. They
-cannot see what came over the connection: an invalid reply that a response callback turned into an accepted value, or
-the reply to another command that looks right, passes, and the documentation promises no more. Nothing is sent again
-after such an error, which never names the reply, a key or a token. `tests/test_redis_replies.py` has the table of the
-values of each command: a command that a backend starts to use needs its check and its entries there.
-`docs/redis-compatibility.md` lists the accepted values for applications that set response callbacks: change the two
-together. `@coalesce` checks the replies to its own scripts, some of them arrays, in
-`src/idemptx/backend/_coalescing.py`.
+through the helpers of `src/idemptx/backend/redis.py` (`_value` for `GET`, `_flag` for `EVALSHA`), which accept what
+redis-py's own response callback makes of Redis's reply, and that reply as it is, and raise `redis.InvalidResponse` for
+anything else. They accept a built-in type itself only (`_is_exactly`), never a subclass, whose `__eq__` and `__bool__`
+could turn a 0 of Redis into a success, and never make a bool of a reply. They cannot see what came over the connection:
+an invalid reply that a response callback turned into an accepted value, or the reply to another command that looks
+right, passes, and the documentation promises no more. Nothing is sent again after such an error, which never names the
+reply, a key or a token. `tests/test_redis_replies.py` has the table of the values of each command: a command that a
+backend starts to use needs its check and its entries there. `docs/redis-compatibility.md` lists the accepted values for
+applications that set response callbacks: change the two together. `@coalesce` checks the replies to its own scripts,
+some of them arrays, in `src/idemptx/backend/_coalescing.py`.
 
 ### Coalescing
 
@@ -250,15 +248,15 @@ that prove them under concurrency:
 - With Redis, a response never goes to a request in another namespace, under another `prefix`, on another route identity
   or another Redis. A request joins a group that claims or follows a generation in Redis only if it would claim that
   same digest itself (`_may_join`): one whose route can no longer be coalesced across processes (`_Coalescer._remote`: a
-  class of its identity no longer found under its name, or a server found to run no scripts) goes to a group beside it,
-  and each claim, that of a next round included, checks it again (`_claim`). A group of requests in several processes
-  closes in Redis, atomically, before anybody gets its response (FINISH), and its outcome reaches Redis only once it
-  closed, after the response was handed out, over the mark that FINISH left (PUBLISH): if FINISH does not come to a
-  known end, nothing is published, and RELEASE gives the generation up. No generation may be joined and have an outcome
-  to read at once, whichever command of a script fails (Redis does not roll a script back). A request in another process
-  gets the outcome only once a reply sent after it joined confirmed it (a claim that follows, or a poll that says
-  'pending'; 'closed' confirms nobody). This rests on Redis never handing out a generation number twice: a Redis whose
-  state goes back in time is a documented exception, not a case to guard against.
+  class of its identity no longer found under its name) goes to a group beside it, and each claim, that of a next round
+  included, checks it again (`_claim`). A group of requests in several processes closes in Redis, atomically, before
+  anybody gets its response (FINISH), and its outcome reaches Redis only once it closed, after the response was handed
+  out, over the mark that FINISH left (PUBLISH): if FINISH does not come to a known end, nothing is published, and
+  RELEASE gives the generation up. No generation may be joined and have an outcome to read at once, whichever command of
+  a script fails (Redis does not roll a script back). A request in another process gets the outcome only once a reply
+  sent after it joined confirmed it (a claim that follows, or a poll that says 'pending'; 'closed' confirms nobody).
+  This rests on Redis never handing out a generation number twice: a Redis whose state goes back in time is a documented
+  exception, not a case to guard against.
 - A failure of Redis never makes a request fail, nor answers with an error of `@coalesce` (no `503`): every operation
   goes through `_RedisOps.run`, which returns a reply and never raises, within `_REDIS_OP_TIMEOUT` (for the whole
   operation, all of its round trips); what fails is coalesced within the event loop instead. The cancellation rule is
@@ -289,8 +287,8 @@ that prove them under concurrency:
   one that catches the cancellation and raises another exception, which `@coalesce` handles as that exception; don't
   read `Task.cancelling()` or run the endpoint in a task of its own for them. The reply to a command sent already is
   still waited for, and applied; a command already handed to redis-py may still reach Redis late, or be sent again by
-  the client's retries, which the scripts allow for. A server that runs no scripts makes coalescing local for its
-  backend object, never an error, and only an answer that it does not know the EVALSHA or SCRIPT just sent says so.
+  the client's retries, which the scripts allow for. A server that runs no scripts is a failure of Redis like any other:
+  the breaker opens, with its warning, and lets a probe through again later, and no request fails because of it.
 - No thread that `@coalesce` starts may need the event loop to tell it to end. Each call of a sync Redis backend runs in
   a new thread that ends with it (`_run_in_own_thread`), with the tokens of a `_BackendLimiter` of its own, never in
   `anyio.to_thread.run_sync`. anyio keeps its worker threads until a callback of the root task stops them, or of the

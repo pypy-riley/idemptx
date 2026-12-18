@@ -15,8 +15,25 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   `WATCH`/`MULTI`/`EXEC` transactions that the lock fell back to on a server without them are gone: on such a server,
   each request that needs the lock now fails before it takes the lock and before its endpoint runs, with a
   `redis.ResponseError` that says what idemptx needs (a `500`, unless your application handles it). This also affects
-  tests that use fakeredis without its `lua` extra. `@coalesce` is as before: on such a server, it coalesces within each
-  worker only. Read [Upgrading from 0.5.x](#upgrading-from-05x) before you upgrade.
+  tests that use fakeredis without its `lua` extra. `@coalesce` no longer treats such a server apart: each of its claims
+  and polls fails there as when Redis fails, so it coalesces within each worker only and its circuit breaker opens, with
+  the warning of a Redis failure (`@coalesce: Redis of a <backend class> failed (error); for the next 5s, requests are
+  coalesced within each event loop only.`). After 5 seconds, the next eligible claim or poll probes Redis. A failed
+  probe opens the breaker again and logs another warning. 0.5.x logged that the server does not run Lua scripts, once,
+  and left Redis alone for as long as the backend object was used. Requests never fail because of it.
+  Read [Upgrading from 0.5.x](#upgrading-from-05x) before you upgrade.
+- `set` is no longer part of the backend interface: `StorageBackend.set` and `AsyncStorageBackend.set` are removed, and
+  so is `set` of `RedisBackend`, `AsyncRedisBackend` and `InMemoryBackend`. `@idempotent` has not called it since 0.3.0.
+  A backend of your own no longer has to define it, and may keep it: idemptx never calls it. Code that calls `set` must
+  change: read with `get`, and write with `commit_result(key, value, ttl=..., token=...)`, which does not overwrite
+  unconditionally. It stores `value` only if `token` holds the lock on `key`, which it then releases, or if nobody holds
+  the lock and no response is stored for `key`; otherwise it changes nothing and returns `False`.
+- A cached response in the unversioned 0.2.x format is no longer replayed. If signature validation rejects the record,
+  the request still gets a 422. Otherwise, reading the record raises `IdempotencyException`
+  (`Unsupported cached response format version: None`, HTTP 500 with the built-in handlers). In both cases the endpoint
+  does not run. The same holds for an empty record, which was taken for a missing response before. idemptx has stored
+  only records of the current format since 0.3.0, under keys that 0.2.x never used: only a record that something else
+  stored under a key of idemptx is affected.
 
 ### Changed
 
@@ -25,12 +42,21 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
   them now takes no lock: each attempt gets a `500`, where retries got `409` until `lock_ttl` had passed. If the
   permission for `SET` is missing, taking the lock now raises a plain `redis.ResponseError`, no longer its subclass
   `NoPermissionError`.
+- `@idempotent` raises `MissingKeyException`, `ConflictRequestException` and `RequestInProgressException` without a
+  detail, so that they carry the `default_detail` of their class, which holds the text that it gave them before: the
+  responses do not change. If your application sets `default_detail` on one of these classes, the response now carries
+  your text.
+- The errors logged when releasing, extending or cleaning up a lock fails no longer say that the lock will expire after
+  `lock_ttl`, as if it were held still, which idemptx cannot tell: they now say
+  `Failed to release idempotency lock <key>. If this request still holds it, it will expire when its TTL runs out.`,
+  `Failed to extend idempotency lock <key>. If this request still holds it, it will expire when its TTL runs out.` and
+  `Idempotency lock cleanup failed. If this request still holds the lock, it will expire when its TTL runs out.`, at the
+  same level and with the traceback as before. If you match these messages in your logs, change the patterns.
 
 ### Upgrading from 0.5.x
 
-If your Redis runs Lua scripts, also for the user that your application connects as, you have nothing to change but,
-maybe, your tests: the public API, the options and their defaults, the backend interface and the supported versions of
-Python, redis-py and FastAPI are those of 0.5.3.
+The options and their defaults and the supported versions of Python, redis-py and FastAPI are those of 0.5.3, and the
+backend interface is that of 0.5.3 without `set`.
 
 1. **Check that your Redis runs Lua scripts**, with the connection settings and the user of your application. Load a
    script, then run it by the SHA that this prints:
@@ -42,7 +68,8 @@ Python, redis-py and FastAPI are those of 0.5.3.
 
    The second command must print `1`. `unknown command` from either means that the server runs no scripts, and `NOPERM`
    that the user lacks `+script|load` or `+evalsha`. 0.5.x also logs a warning when it uses the transactions:
-   `Redis server does not support Lua scripting`.
+   `Redis server does not support Lua scripting`. To have your application check this as it starts, see *Lua scripting*
+   in [docs/redis-compatibility.md](docs/redis-compatibility.md).
 
    If another user loads the scripts for your application, run `SCRIPT LOAD` as that user and `EVALSHA` as the user of
    your application, and have the new script, the one that takes the lock, loaded too.
@@ -54,11 +81,19 @@ Python, redis-py and FastAPI are those of 0.5.3.
    once found no scripts uses the transactions for as long as its process runs, also after you allow the scripts.
    Without these permissions, it would take locks that it cannot release.
 4. **In tests with fakeredis**, install `fakeredis[lua]`.
+5. **If your code calls `set` of a backend**, write with `commit_result` instead, and read with `get` (see *Breaking
+   changes*).
+6. **If you write cached responses yourself**, ensure that records under current keys use format version 2 before you
+   upgrade. Preserve their remaining TTL and do not discard live idempotency records.
+7. **If you override `default_detail` or match lock errors in logs**, check the response text and log patterns listed
+   under *Changed*.
 
 This version computes the same storage keys and signatures as 0.5.x and uses the same Redis key names, locks and cache
-records. On a Redis that runs Lua scripts, it replays the responses that 0.5.x stored, and instances of both can serve
-the same requests at the same time, as during a rolling deploy or when you roll back. On one that does not, don't deploy
-it: its instances answer each request that needs the lock with a `500`.
+records of format version 2. On a Redis that runs Lua scripts, it replays the responses that 0.5.x stored, and instances
+of both can serve the same requests at the same time, as during a rolling deploy or when you roll back; a record in the
+unversioned 0.2.x format, which 0.5.x can still replay if signature validation is disabled or the signature matches, it
+refuses (see *Breaking changes*). On a Redis that does not run them, don't deploy it: each request that needs the lock
+fails with a `redis.ResponseError` (a `500`, unless your application handles it).
 
 If you upgrade from a version before 0.5.3, read [Upgrading from 0.5.2](#upgrading-from-052) as well, which also says
 what to read when you upgrade from an earlier version.

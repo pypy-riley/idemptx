@@ -59,11 +59,6 @@ class InMemoryBackend(StorageBackend):
             entry = self._live_entry(key, self._tick())
             return None if entry is None else entry[1]
 
-    def set(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float) -> None:
-        with self._lock:
-            now = self._tick()
-            self._store[key] = (now + ttl, value)
-
     def acquire_lock(self, key: Annotated[str, 'Lock key'], ttl: float, token: str) -> bool:
         with self._lock:
             now = self._tick()

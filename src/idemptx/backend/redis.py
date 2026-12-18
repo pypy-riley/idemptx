@@ -104,13 +104,6 @@ def _value(reply: Any) -> bytes | str | None:
     raise _invalid_reply('GET', 'bytes, str or None')
 
 
-def _check_ok(reply: Any) -> None:
-    """Checks that the reply to a SET is OK, which redis-py makes True."""
-    if reply is True or (_is_exactly(reply, bytes) and reply == b'OK') or (_is_exactly(reply, str) and reply == 'OK'):
-        return
-    raise _invalid_reply('SET', 'True or OK')
-
-
 def _flag(reply: Any) -> bool:
     """Returns the reply of a script, 1 or 0, as a bool."""
     if _is_exactly(reply, int) and reply in (0, 1):
@@ -130,8 +123,8 @@ class BaseRedisBackend:
     Each lock operation is one Lua script, so the server must run Lua scripts: on one that runs
     none, they raise redis.ResponseError, and no lock is taken.
 
-    What redis-py returns for each command is checked before it counts (see ``_value``,
-    ``_check_ok`` and ``_flag``): any value but those they accept makes the operation raise
+    What redis-py returns for each command is checked before it counts (see ``_value`` and
+    ``_flag``): any value but those they accept makes the operation raise
     redis.InvalidResponse, a storage failure, with an outcome unknown. Nothing is sent again for
     it, and the connection is left to the client. An invalid reply that redis-py turned into one
     of these values cannot be told from a valid one.
@@ -139,6 +132,13 @@ class BaseRedisBackend:
 
     def __init__(self, prefix: Annotated[str, 'Key prefix namespace'] = 'idempotency:'):
         self.prefix = prefix
+
+    def _register_scripts(self, client: redis.Redis | aioredis.Redis) -> None:
+        """Registers the scripts of the lock with `client`, which runs each with EVALSHA, and loads it on NOSCRIPT."""
+        self._acquire_script: Any = client.register_script(_ACQUIRE_LOCK_SCRIPT)
+        self._release_script: Any = client.register_script(_RELEASE_LOCK_SCRIPT)
+        self._refresh_script: Any = client.register_script(_REFRESH_LOCK_SCRIPT)
+        self._commit_script: Any = client.register_script(_COMMIT_RESULT_SCRIPT)
 
     def _key(self, key: str) -> str:
         return f'{self.prefix}cache:{{{key}}}'
@@ -171,16 +171,10 @@ class RedisBackend(StorageBackend, BaseRedisBackend):
     ):
         self.redis = redis_instance
         super().__init__(prefix=prefix)
-        self._acquire_script = redis_instance.register_script(_ACQUIRE_LOCK_SCRIPT)
-        self._release_script = redis_instance.register_script(_RELEASE_LOCK_SCRIPT)
-        self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
-        self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
+        self._register_scripts(redis_instance)
 
     def get(self, key: str) -> dict[str, Any] | None:
         return self._decode(_value(self.redis.get(self._key(key))))
-
-    def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        _check_ok(self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl)))
 
     def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         return self._run_script(self._acquire_script, [self._lock_key(key)], [token, _ttl_ms(ttl)])
@@ -218,16 +212,10 @@ class AsyncRedisBackend(AsyncStorageBackend, BaseRedisBackend):
     ):
         self.redis = redis_instance
         super().__init__(prefix=prefix)
-        self._acquire_script = redis_instance.register_script(_ACQUIRE_LOCK_SCRIPT)
-        self._release_script = redis_instance.register_script(_RELEASE_LOCK_SCRIPT)
-        self._refresh_script = redis_instance.register_script(_REFRESH_LOCK_SCRIPT)
-        self._commit_script = redis_instance.register_script(_COMMIT_RESULT_SCRIPT)
+        self._register_scripts(redis_instance)
 
     async def get(self, key: str) -> dict[str, Any] | None:
         return self._decode(_value(await self.redis.get(self._key(key))))
-
-    async def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        _check_ok(await self.redis.set(self._key(key), self._encode(value), px=_ttl_ms(ttl)))
 
     async def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         return await self._run_script(self._acquire_script, [self._lock_key(key)], [token, _ttl_ms(ttl)])

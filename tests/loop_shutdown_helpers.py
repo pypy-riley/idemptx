@@ -281,7 +281,7 @@ def observed(inner: Any, journal: Journal, gates: dict[tuple[str, int, str], Gat
 
         return call if is_async else call_in_thread
 
-    names = ['get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result']
+    names = ['get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result']
     base = AsyncStorageBackend if is_async else StorageBackend
     return type('Observed', (base,), {name: method(name) for name in names})()
 

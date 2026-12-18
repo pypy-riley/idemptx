@@ -22,8 +22,7 @@ from .exceptions import IdempotencyException
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-# Version of the cache record written by `ResponseCapture`. Records without a version were written by
-# idemptx <= 0.2.x and only hold a decoded JSON body (`data`).
+# Version of the cache record written by `ResponseCapture`. A record of any other version, or of none, is refused.
 CACHE_FORMAT_VERSION = 2
 
 # Every status code except 5xx: server errors are usually transient, so a retry should run again.
@@ -212,11 +211,9 @@ def dump_response(response: Response, request_signature: str | None) -> dict[str
 
 def load_response(record: dict[str, Any]) -> Response:
     """
-    Rebuild the cached response from a record written by `dump_response` (or by idemptx <= 0.2.x).
+    Rebuild the cached response from a record written by `dump_response`.
     """
     version = record.get('version')
-    if version is None:
-        return _load_legacy_response(record)
     if version != CACHE_FORMAT_VERSION:
         raise IdempotencyException(f'Unsupported cached response format version: {version!r}')
 
@@ -226,14 +223,6 @@ def load_response(record: dict[str, Any]) -> Response:
     response.raw_headers = [*cached_headers, *response.raw_headers]
     response.media_type = record.get('media_type')
     return response
-
-
-def _load_legacy_response(record: dict[str, Any]) -> Response:
-    """
-    Replay a record of the pre-versioned format: a decoded JSON body and a flat header dict.
-    """
-    headers = {name: value for name, value in record.get('headers', {}).items() if name.lower() != 'content-length'}
-    return JSONResponse(content=record['data'], status_code=record['status_code'], headers=headers)
 
 
 class ResponseCapture:

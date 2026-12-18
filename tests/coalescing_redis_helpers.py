@@ -122,7 +122,7 @@ class Side:
         self.client = backend.redis
         self.is_async = isinstance(backend, AsyncRedisBackend)
         kind = _AsyncRedisCoalescing if self.is_async else _SyncRedisCoalescing
-        self.adapter: Any = kind(backend.redis, backend.prefix, type(backend).__name__)
+        self.adapter: Any = kind(backend.redis, backend.prefix)
 
     async def op(self, name: str, *args: Any, budget: _OpBudget | None = None) -> _Reply:
         """Runs an operation of the adapter, and returns its reply, or that of what it raised (see _RedisCall._run)."""

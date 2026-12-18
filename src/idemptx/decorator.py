@@ -149,14 +149,17 @@ def hash_request(request: Request, body: bytes, headers: Iterable[str] = DEFAULT
     return digest.hexdigest()
 
 
-def _find_request(args: tuple, kwargs: dict[str, Any]) -> Request | None:
+def _find_request(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Request:
     """
-    Finds the endpoint's `Request` argument, whatever the parameter is called.
+    Finds the endpoint's `Request` argument, whatever the parameter is called. Raises ValueError if it has none.
     """
     for value in (*kwargs.values(), *args):
         if isinstance(value, Request):
             return value
-    return None
+    raise ValueError(
+        'Missing Request in endpoint parameters. Please add a parameter annotated as "Request" '
+        '(any name, e.g. "request: Request") to your FastAPI route function.'
+    )
 
 
 def _is_async_callable(func: Any) -> bool:
@@ -172,15 +175,6 @@ async def _maybe_await(result: Any) -> Any:
     if inspect.isawaitable(result):
         return await result
     return result
-
-
-def _backend_limiter() -> '_BackendLimiter':
-    try:
-        return _backend_thread_limiter.get()
-    except LookupError:
-        limiter = _BackendLimiter(_BACKEND_THREAD_LIMIT)
-        _backend_thread_limiter.set(limiter)
-        return limiter
 
 
 class _BackendLimiter:
@@ -230,19 +224,27 @@ class _BackendLimiter:
                 return
         self.borrowed_tokens -= 1
 
-    def statistics(self) -> anyio.CapacityLimiterStatistics:
-        """What anyio's CapacityLimiter.statistics() says, except the borrowers."""
-        waiting = sum(not waiter.done() for waiter in self._waiters)
-        return anyio.CapacityLimiterStatistics(self.borrowed_tokens, self.total_tokens, (), waiting)
+    def waiting(self) -> int:
+        """How many calls wait for a token: a cancelled call that has not left the queue yet does not count."""
+        return sum(not waiter.done() for waiter in self._waiters)
+
+
+def _limiter_of(var: RunVar[_BackendLimiter], total_tokens: int) -> _BackendLimiter:
+    """The limiter that `var` holds for the running event loop, made with `total_tokens` the first time it is asked."""
+    try:
+        return var.get()
+    except LookupError:
+        limiter = _BackendLimiter(total_tokens)
+        var.set(limiter)
+        return limiter
+
+
+def _backend_limiter() -> _BackendLimiter:
+    return _limiter_of(_backend_thread_limiter, _BACKEND_THREAD_LIMIT)
 
 
 def _key_scope_limiter() -> _BackendLimiter:
-    try:
-        return _key_scope_thread_limiter.get()
-    except LookupError:
-        limiter = _BackendLimiter(_KEY_SCOPE_THREAD_LIMIT)
-        _key_scope_thread_limiter.set(limiter)
-        return limiter
+    return _limiter_of(_key_scope_thread_limiter, _KEY_SCOPE_THREAD_LIMIT)
 
 
 async def _call_backend(storage_backend: StorageBackend | AsyncStorageBackend, method: str, *args, **kwargs) -> Any:
@@ -835,11 +837,11 @@ async def _get_cached_response(
     Returns the replayed Response if valid cache exists, else None.
     """
     cached = await _call_backend(storage_backend, 'get', cache_key)
-    if not cached:
+    if cached is None:  # only None is a miss: a record of another format, even {}, is refused below, never run again
         return None
 
     if validate and cached.get('request_signature') != req_signature:
-        raise ConflictRequestException('Request payload does not match previous Idempotency-Key usage.')
+        raise ConflictRequestException()
 
     response = load_response(cached)
     response.headers['X-Idempotency-Status'] = 'hit'
@@ -917,7 +919,37 @@ async def _resolve_key_scope(
     format, not one of its arguments: with the default, the line and its format are those of idemptx 0.4.0). The result
     is checked from its actual type alone: whatever it overrides, `__class__` included, the request fails the same way.
     """
-    result, error = await _call_key_scope(key_scope, is_async, request)
+    scope, problem, type_name = await _call_and_check(key_scope, is_async, request, _key_scope_problem)
+    if problem is None:
+        return cast(str, scope)
+    logger.error(
+        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before ' + before + '.',
+        name,
+        request.method,
+        _route_template(request),
+        problem,
+        type_name,
+    )
+    raise RuntimeError(_KEY_SCOPE_FAILED) from None
+
+
+async def _call_and_check(
+    func: KeyScope, is_async: bool, request: Request, problem_of: Callable[[object], str | None]
+) -> tuple[str | None, str | None, str]:
+    """
+    Calls func(request) once (see _call_key_scope) and checks what it gave, for _resolve_key_scope and for the key_func
+    of @coalesce, in this order: a cancel scope's cancellation that the call or what it returned held back is taken, the
+    request yields once, and either cancellation is raised instead of what func gave, which is disposed of (see
+    _dispose); an HTTPException that func, or what it returned, raised is passed on. The result is checked separately,
+    with `problem_of`, so that an exception reported by _call_key_scope, other than an HTTPException passed through
+    above, is classified as 'raised' even if result validation could raise the same exception.
+
+    Returns the result, as a plain str whatever a subclass of str overrides, or None if `problem_of` takes None as
+    valid, with None as the problem; otherwise None, what is wrong ('raised', what `problem_of` says, or 'invalid
+    result' if it raises) and the name of the actual type of the exception or of the result, which is disposed of. The
+    caller logs it and fails the request.
+    """
+    result, error = await _call_key_scope(func, is_async, request)
     cancellation = await _take_pending_cancellation()  # a cancel scope's, which it delivers here once it is cancelled
     if cancellation is not None:
         _dispose(result)
@@ -931,28 +963,17 @@ async def _resolve_key_scope(
         error_cls = type(error)
         if issubclass(error_cls, StarletteHTTPException):
             raise error
-        problem: str | None = 'raised'
         type_name = cast(_WaitFailed, error).type_name if error_cls is _WaitFailed else _type_name(error)
-    else:
-        # Checked apart from the call: a UnicodeEncodeError raised by key_scope itself is 'raised', not 'invalid unicode'.
-        type_name = _type_name(result)
-        try:
-            problem = _key_scope_problem(result)
-            if problem is None:
-                # A plain str with the same characters, whatever a subclass of str overrides.
-                return str.__str__(cast(str, result))
-        except Exception:
-            problem = 'invalid result'
-        _dispose(result)
-    logger.error(
-        'key_scope %s failed for %s %s: %s (%s). The request was answered with an error before ' + before + '.',
-        name,
-        request.method,
-        _route_template(request),
-        problem,
-        type_name,
-    )
-    raise RuntimeError(_KEY_SCOPE_FAILED) from None
+        return None, 'raised', type_name
+    type_name = _type_name(result)
+    try:
+        problem = problem_of(result)
+        if problem is None:
+            return (None if result is None else str.__str__(cast(str, result))), None, type_name
+    except Exception:
+        problem = 'invalid result'
+    _dispose(result)
+    return None, problem, type_name
 
 
 async def _call_key_scope(key_scope: KeyScope, is_async: bool, request: Request) -> tuple[object, BaseException | None]:
@@ -1067,7 +1088,10 @@ async def _try_cleanup(
         try:
             await cleanup()
         except Exception:
-            logger.exception('Idempotency lock cleanup failed; the lock will expire after lock_ttl.')
+            logger.exception(
+                'Idempotency lock cleanup failed. If this request still holds the lock, it will expire when its TTL '
+                'runs out.'
+            )
 
     cleaning = _Detached(logged())
     cancellation = await _wait_shielded(cleaning.task, deadline - time.monotonic())
@@ -1091,34 +1115,32 @@ async def _release_lock(storage_backend: StorageBackend | AsyncStorageBackend, k
     try:
         return bool(await _call_backend(storage_backend, 'release_lock', key, token=token))
     except Exception:
-        logger.exception('Failed to release idempotency lock %s; it will expire after lock_ttl.', key)
+        logger.exception(
+            'Failed to release idempotency lock %s. If this request still holds it, it will expire when its TTL runs '
+            'out.',
+            key,
+        )
         return None
 
 
 async def _replay_or_acquire_lock(
-    storage_backend: StorageBackend | AsyncStorageBackend,
-    cache_key: str,
-    lock_token: str,
-    lock_ttl: float,
+    lease: '_Lease',
     req_signature: str | None,
     validate: bool,
     timeout: float,
     *,
-    interval: float = _WAIT_POLL_INTERVAL,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = asyncio.sleep,
-    on_acquired: Callable[[float], None] | None = None,
     reclaim: bool = False,
 ) -> Response | None:
     """
-    Returns the cached response for cache_key, or acquires its lock with `lock_token`.
+    Returns the cached response for the key of `lease`, or acquires its lock with the lease's token, and then renews the
+    lease from the clock() time at which the successful acquire was sent.
 
-    `on_acquired`, if given, is called with the clock() time at which the successful acquire was sent.
-
-    While another request holds the lock, keeps polling for up to `timeout` seconds: each round
-    checks the cache, then retries the lock, so a holder that fails or releases without caching hands
-    over to this request instead of leaving it waiting. The deadline is measured with a monotonic clock
-    and includes the time spent in backend calls.
+    While another request holds the lock, keeps polling every _WAIT_POLL_INTERVAL seconds for up to `timeout` seconds:
+    each round checks the cache, then retries the lock, so a holder that fails or releases without caching hands over to
+    this request instead of leaving it waiting. The deadline is measured with a monotonic clock and includes the time
+    spent in backend calls.
 
     The first round always tries the lock, even with timeout=0. Later rounds only try it while the
     deadline has not passed, also when the cache lookup itself used up the remaining time; once it has
@@ -1136,6 +1158,7 @@ async def _replay_or_acquire_lock(
         RequestInProgressException: if the lock is still held by someone else when the deadline passes.
         ConflictRequestException: if a cached response exists for a different request signature.
     """
+    storage_backend, cache_key = lease.storage_backend, lease.key
     deadline = clock() + timeout
     first_round = not reclaim
     while True:
@@ -1144,28 +1167,27 @@ async def _replay_or_acquire_lock(
             return cached_response
 
         if not first_round and clock() >= deadline:
-            raise RequestInProgressException('Request is being processed. Try again later.')
+            raise RequestInProgressException()
         first_round = False
 
         sent_at = clock()
         try:
-            acquired = await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lock_ttl, token=lock_token)
+            acquired = await _call_backend(storage_backend, 'acquire_lock', cache_key, ttl=lease.ttl, token=lease.token)
         except (Exception, asyncio.CancelledError) as error:
             # The lock may have been granted although we never heard back: the request was cancelled, or the call
             # failed after the backend took the lock (e.g. the connection broke before the reply arrived). Give it
             # back instead of blocking the key until lock_ttl; releasing with our own token is harmless if it was
             # not granted, and a failed release is only logged, so the original error propagates.
-            await _run_cleanup(partial(_release_lock, storage_backend, cache_key, lock_token), error)
+            await _run_cleanup(partial(_release_lock, storage_backend, cache_key, lease.token), error)
             raise
         if acquired:
-            if on_acquired is not None:
-                on_acquired(sent_at)
+            lease.renewed(sent_at)
             return None
 
         remaining = deadline - clock()
         if remaining <= 0:
-            raise RequestInProgressException('Request is being processed. Try again later.')
-        await sleep(min(interval, remaining))
+            raise RequestInProgressException()
+        await sleep(min(_WAIT_POLL_INTERVAL, remaining))
 
 
 class _Lease:
@@ -1246,7 +1268,11 @@ class _Lease:
         try:
             held = await self.refresh()
         except Exception:
-            logger.exception('Failed to extend idempotency lock %s; it will expire after lock_ttl.', self.key)
+            logger.exception(
+                'Failed to extend idempotency lock %s. If this request still holds it, it will expire when its TTL '
+                'runs out.',
+                self.key,
+            )
             return
         if not held:
             logger.warning(
@@ -1610,41 +1636,6 @@ async def _run_under_lease(
         await _run_cleanup(_settle_lock(heartbeat, lease, lock.action), leaving_with)
 
 
-# For type checkers: the decorated function returns a Response, unless required=False lets a request without an
-# Idempotency-Key through to the endpoint, whose own return value it then returns. Keep the parameters of both
-# overloads in step with the implementation's, whose defaults and descriptions are the reference.
-@overload
-def idempotent(
-    storage_backend: StorageBackend | AsyncStorageBackend,
-    key_ttl: float = ...,
-    required: Literal[True] = ...,
-    wait_timeout: float = ...,
-    validate_signature: bool = ...,
-    signature_headers: Sequence[str] = ...,
-    cache_status_codes: Container[int] = ...,
-    lock_ttl: float = ...,
-    on_cache_error: OnCacheError = ...,
-    *,
-    key_scope: KeyScope | None = ...,
-) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]: ...
-
-
-@overload
-def idempotent(
-    storage_backend: StorageBackend | AsyncStorageBackend,
-    key_ttl: float = ...,
-    required: bool = ...,
-    wait_timeout: float = ...,
-    validate_signature: bool = ...,
-    signature_headers: Sequence[str] = ...,
-    cache_status_codes: Container[int] = ...,
-    lock_ttl: float = ...,
-    on_cache_error: OnCacheError = ...,
-    *,
-    key_scope: KeyScope | None = ...,
-) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
-
-
 # Set by @coalesce on its wrapper, to what @idempotent right above it needs (see idemptx.coalescing._CoalesceInfo), and
 # by @idempotent on its own, so that @coalesce can refuse to be applied above it. A decorator between them is seen
 # through what functools.wraps leaves on its wrapper: a copy of both, or `__wrapped__` (see _wrapped_chain); a method
@@ -1732,6 +1723,41 @@ def _endpoint_below(func: Callable[..., Any], info: Any, required: bool) -> Call
         return await call_raw(args, kwargs)
 
     return endpoint
+
+
+# For type checkers: the decorated function returns a Response, unless required=False lets a request without an
+# Idempotency-Key through to the endpoint, whose own return value it then returns. Keep the parameters of both
+# overloads in step with the implementation's, whose defaults and descriptions are the reference.
+@overload
+def idempotent(
+    storage_backend: StorageBackend | AsyncStorageBackend,
+    key_ttl: float = ...,
+    required: Literal[True] = ...,
+    wait_timeout: float = ...,
+    validate_signature: bool = ...,
+    signature_headers: Sequence[str] = ...,
+    cache_status_codes: Container[int] = ...,
+    lock_ttl: float = ...,
+    on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
+) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Response]]]: ...
+
+
+@overload
+def idempotent(
+    storage_backend: StorageBackend | AsyncStorageBackend,
+    key_ttl: float = ...,
+    required: bool = ...,
+    wait_timeout: float = ...,
+    validate_signature: bool = ...,
+    signature_headers: Sequence[str] = ...,
+    cache_status_codes: Container[int] = ...,
+    lock_ttl: float = ...,
+    on_cache_error: OnCacheError = ...,
+    *,
+    key_scope: KeyScope | None = ...,
+) -> Callable[[Callable[_P, Any]], Callable[_P, Coroutine[Any, Any, Any]]]: ...
 
 
 def idempotent(
@@ -1861,18 +1887,13 @@ def idempotent(
         async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> Any:
             sub_response = pop_sub_response(kwargs, sub_response_parameter)
             request = _find_request(args, kwargs)
-            if request is None:
-                raise ValueError(
-                    'Missing Request in endpoint parameters. Please add a parameter annotated as "Request" '
-                    '(any name, e.g. "request: Request") to your FastAPI route function.'
-                )
 
             # The first line, whatever the case of its name: with lowercase names only, what request.headers.get gives.
             keys = _header_values(request, 'Idempotency-Key')
             idempotency_key = keys[0] if keys else None
             if not idempotency_key:
                 if required:
-                    raise MissingKeyException('Missing Idempotency-Key')
+                    raise MissingKeyException()
                 return await _call_endpoint(func, is_async, args, kwargs)
 
             # Resolved once, before the signature is computed or the backend called, and outside the loop below:
@@ -1892,14 +1913,10 @@ def idempotent(
             for attempt in range(_MAX_CLAIM_ATTEMPTS):
                 lease = _Lease(storage_backend, cache_key, lock_ttl)
                 cached_response = await _replay_or_acquire_lock(
-                    storage_backend,
-                    cache_key,
-                    lease.token,
-                    lock_ttl,
+                    lease,
                     req_signature,
                     validate=validate_signature,
                     timeout=max(0.0, deadline - time.monotonic()),
-                    on_acquired=lease.renewed,
                     reclaim=attempt > 0,
                 )
                 if cached_response:
@@ -1919,7 +1936,7 @@ def idempotent(
                 if response is not None:
                     return response
 
-            raise RequestInProgressException('Request is being processed. Try again later.')
+            raise RequestInProgressException()
 
         # Name of the hidden Response parameter added for FastAPI, None if the endpoint declares its own.
         sub_response_parameter = expose_sub_response(wrapper, func)

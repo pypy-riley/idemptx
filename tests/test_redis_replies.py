@@ -55,10 +55,6 @@ def get(storage):
     return storage.get('k')
 
 
-def store(storage):
-    return storage.set('k', {'v': 1}, ttl=10)
-
-
 def acquire(storage):
     return storage.acquire_lock('k', ttl=10, token=TOKEN)
 
@@ -78,14 +74,13 @@ def commit(storage):
 # Each operation: what it does, who holds the lock before it, and the command whose reply it reads.
 COMMANDS = {
     'get': (get, None, 'GET'),
-    'set': (store, None, 'SET'),
     'acquire': (acquire, None, 'EVALSHA'),
     'release': (release, TOKEN, 'EVALSHA'),
     'refresh': (refresh, TOKEN, 'EVALSHA'),
     'commit': (commit, TOKEN, 'EVALSHA'),
 }
 # What the message of the error says that was expected.
-EXPECTED = {'GET': 'bytes, str or None', 'SET': 'True or OK', 'EVALSHA': '1 or 0'}
+EXPECTED = {'GET': 'bytes, str or None', 'EVALSHA': '1 or 0'}
 
 
 class TrueInt(int):
@@ -96,7 +91,7 @@ class TrueInt(int):
 
 
 class EqualStr(str):
-    """A str that is equal to anything: to OK, or to the token of the lock."""
+    """A str that is equal to anything, such as the token of the lock."""
 
     def __eq__(self, other: object) -> bool:
         return True
@@ -114,17 +109,15 @@ class EqualBytes(bytes):
 
 
 NOT_A_VALUE = [ECHOED, True, False, 1, EqualStr('other'), EqualBytes(b'other'), bytearray(b'{}'), Mock(spec=str)]
-NOT_OK = [ECHOED, False, 1, 0, 'ok', b'ok', b'', 'QUEUED', EqualStr('ok'), EqualBytes(b'OK'), Mock(spec=bool)]
 NOT_A_FLAG = [ECHOED, None, 2, -1, 1.0, b'1', '0', True, False, TrueInt(0), TrueInt(1), Mock(spec=int)]
 
 # For each command, values that redis-py does not return for a reply of Redis to it, nor are such a reply.
-INVALID_REPLIES = {'GET': NOT_A_VALUE, 'SET': [*NOT_OK, None], 'EVALSHA': NOT_A_FLAG}
+INVALID_REPLIES = {'GET': NOT_A_VALUE, 'EVALSHA': NOT_A_FLAG}
 
 # And each value that it can have, as redis-py's own callback makes it and as Redis sends it, with what the operation
 # then returns.
 VALID_REPLIES = {
     'GET': [(None, None), (b'', None), ('', None), (b'{"v": 2}', {'v': 2}), ('{"v": 2}', {'v': 2})],
-    'SET': [(True, None), (b'OK', None), ('OK', None)],
     'EVALSHA': [(1, True), (0, False)],
 }
 
@@ -282,8 +275,6 @@ BRANCHES = [
     ('release, other token', lambda storage: storage.release_lock('k3', token='d'), False),
     ('release', lambda storage: storage.release_lock('k3', token='c'), True),
     ('release, no lock', lambda storage: storage.release_lock('k3', token='c'), False),
-    ('set', lambda storage: storage.set('k4', {'v': 4}, ttl=10), None),
-    ('get what was set', lambda storage: storage.get('k4'), {'v': 4}),
 ]
 
 
@@ -305,7 +296,6 @@ async def test_response_callback_that_returns_the_reply_as_it_is_changes_nothing
         results = {name: await resolve(run(storage)) for name, run, _ in BRANCHES}
 
         assert results == {name: expected for name, _, expected in BRANCHES}
-        assert set(replies['SET']) == {'OK' if decode_responses else b'OK'}
         assert set(replies['EVALSHA']) == {0, 1}
         assert replies['GET'] != []
 

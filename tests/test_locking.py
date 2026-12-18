@@ -130,9 +130,6 @@ class HookedBackend(AsyncStorageBackend):
     async def get(self, key):
         return await self._call('get', key)
 
-    async def set(self, key, value, ttl):
-        return await self._call('set', key, value, ttl=ttl)
-
     async def acquire_lock(self, key, ttl, token):
         return await self._call('acquire_lock', key, ttl=ttl, token=token)
 
@@ -216,6 +213,11 @@ def is_in_progress(response) -> bool:
 
 def logged(caplog, text: str, *, with_traceback: bool = False) -> bool:
     return any(text in r.getMessage() and (r.exc_info is not None or not with_traceback) for r in caplog.records)
+
+
+def logged_error_with_traceback(caplog, message: str) -> bool:
+    """Whether `message`, the whole format string of the call, was logged as an error with the traceback."""
+    return any(r.levelno == logging.ERROR and r.exc_info is not None and r.msg == message for r in caplog.records)
 
 
 # --------------------------------------------------------------------------- backends
@@ -569,19 +571,28 @@ async def test_lease_is_invalid_when_refresh_reply_arrives_after_it_would_have_e
 
 
 @pytest.mark.asyncio
-async def test_request_gives_up_when_every_claimed_lease_is_lost_before_starting():
+async def test_request_gives_up_when_every_claimed_lease_is_lost_before_starting(monkeypatch):
     class LeaseLosingBackend(InMemoryBackend):
         def refresh_lock(self, key, ttl, token):
             return False  # the lock always vanishes between acquiring it and confirming it
 
+    monkeypatch.setattr(RequestInProgressException, 'default_detail', 'Order is still running.')
     hooked = HookedBackend(LeaseLosingBackend())
     handler = Handler()
+    app = build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)
+    details = []
+
+    @app.exception_handler(RequestInProgressException)
+    async def in_progress(request: Request, exc: RequestInProgressException):
+        details.append(exc.detail)
+        return JSONResponse(status_code=409, content={'error': 'in_progress'})
 
     # A wait_timeout that does not run out during the test, so every claim is allowed and only the cap stops it.
-    async with client_for(build_app(hooked, handler, wait_timeout=STEP_TIMEOUT)) as client:
+    async with client_for(app) as client:
         resp = await send(client, 'flapping')
 
     assert is_in_progress(resp)
+    assert details == ['Order is still running.']  # the exception carries the default_detail of its class
     assert handler.calls == 0
     assert hooked.counts['acquire_lock'] == decorator_module._MAX_CLAIM_ATTEMPTS
 
@@ -663,9 +674,7 @@ async def test_lease_of_a_retried_acquire_counts_from_when_it_was_first_sent():
     hooked.before['acquire_lock'] = first_attempt_runs_but_its_reply_is_lost
     lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
 
-    result = await decorator_module._replay_or_acquire_lock(
-        hooked, 'k', lease.token, 30, None, validate=False, timeout=0, clock=clock, on_acquired=lease.renewed
-    )
+    result = await decorator_module._replay_or_acquire_lock(lease, None, validate=False, timeout=0, clock=clock)
 
     assert result is None  # the retry found the lock its first attempt took
     assert lease.valid
@@ -1070,7 +1079,10 @@ async def test_cache_write_failure_still_returns_response_when_holding_lock_fail
         resp = await send(client, 'unstored')
 
     assert status(resp) == 'new'
-    assert logged(caplog, 'Failed to extend idempotency lock', with_traceback=True)
+    assert logged_error_with_traceback(
+        caplog,
+        'Failed to extend idempotency lock %s. If this request still holds it, it will expire when its TTL runs out.',
+    )
 
 
 # --------------------------------------------------------------------------- cancellation
@@ -1530,7 +1542,10 @@ async def test_failed_acquire_raises_its_own_error_when_giving_back_the_lock_fai
             await send(client, 'storage-down')
 
     assert hooked.counts['release_lock'] == 1
-    assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
+    assert logged_error_with_traceback(
+        caplog,
+        'Failed to release idempotency lock %s. If this request still holds it, it will expire when its TTL runs out.',
+    )
     assert handler.calls == 0
 
 
@@ -2558,7 +2573,7 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
                 run_out()
                 if name == 'second':
                     # Its lock cleanup waits for a thread, which the two stuck writes keep.
-                    await wait_until(lambda: limiter.statistics().tasks_waiting == 1)
+                    await wait_until(lambda: limiter.waiting() == 1)
                     assert not task.done()
                     run_out()
                 await ended(task)  # its write is still stuck: the request did not wait for it
@@ -2568,7 +2583,7 @@ async def test_sync_write_that_its_request_stopped_waiting_for_keeps_its_thread_
         assert backend.writing == 2
 
         third = asyncio.create_task(decorator_module._call_backend(backend, 'get', 'third'))
-        await wait_until(lambda: limiter.statistics().tasks_waiting == 1)  # it waits for one of their threads
+        await wait_until(lambda: limiter.waiting() == 1)  # it waits for one of their threads
         assert not third.done()
         # Plain-function endpoints have a threadpool of their own, which the stuck writes leave alone.
         assert await anyio.to_thread.run_sync(threading.get_ident) != threading.get_ident()
@@ -2607,7 +2622,7 @@ async def test_sync_call_keeps_its_thread_when_the_server_cancels_its_request(mo
             await cancel_and_wait(task)  # the server's Task.cancel(): the request stops waiting for its read
         limiter = decorator_module._backend_limiter()
         assert limiter.borrowed_tokens == 1  # the read still has its thread
-        assert limiter.statistics().tasks_waiting == 0
+        assert limiter.waiting() == 0
     finally:
         storage.resume.set()
     await wait_until(lambda: limiter.borrowed_tokens == 0)  # given back once the read returned
@@ -2632,7 +2647,7 @@ async def test_sync_call_still_waiting_for_a_thread_never_starts_once_its_reques
             assert await asyncio.to_thread(storage.stalled.wait, STEP_TIMEOUT)
             limiter = decorator_module._backend_limiter()
             task = asyncio.create_task(send(client, 'queued'))
-            await wait_until(lambda: limiter.statistics().tasks_waiting == 1)  # its read waits for that thread
+            await wait_until(lambda: limiter.waiting() == 1)  # its read waits for that thread
             cancel.cancel(task)
             await ended(task)
             await cancel.ended_cancelled(task)
@@ -2738,7 +2753,7 @@ async def test_sync_calls_still_get_threads_when_the_calls_waiting_for_them_are_
     cancelled = [f'cancelled-{i}' for i in range(limit)]
     for i, key in enumerate([*cancelled, 'survivor']):
         reads.start(key)
-        await wait_until(lambda: limiter.statistics().tasks_waiting == i + 1)  # they wait in this order
+        await wait_until(lambda: limiter.waiting() == i + 1)  # they wait in this order
 
     release = limiter.release
     to_cancel = list(cancelled)
@@ -2763,7 +2778,7 @@ async def test_sync_calls_still_get_threads_when_the_calls_waiting_for_them_are_
     assert backend.started[limit:] == ['survivor', 'late']  # none of the cancelled calls ran
     assert backend.most_running == limit
     await wait_until(lambda: limiter.borrowed_tokens == 0)
-    assert limiter.statistics().tasks_waiting == 0
+    assert limiter.waiting() == 0
 
 
 @pytest.mark.asyncio
@@ -2779,7 +2794,7 @@ async def test_sync_call_that_comes_as_a_thread_is_handed_to_a_waiting_call_wait
     limiter = decorator_module._backend_limiter()
     await limiter.acquire()  # the last thread, which the test frees below
     waited = reads.start('held-waited')
-    await wait_until(lambda: limiter.statistics().tasks_waiting == 1)
+    await wait_until(lambda: limiter.waiting() == 1)
 
     acquire = limiter.acquire
     handed_over = []
@@ -2794,7 +2809,7 @@ async def test_sync_call_that_comes_as_a_thread_is_handed_to_a_waiting_call_wait
     newcomer = reads.start('newcomer')
     try:
         await wait_until(lambda: 'held-waited' in backend.started)
-        await wait_until(lambda: limiter.statistics().tasks_waiting == 1)  # the new call waits for a thread
+        await wait_until(lambda: limiter.waiting() == 1)  # the new call waits for a thread
         assert limiter.borrowed_tokens == limit
         assert not newcomer.done()
     finally:
@@ -3315,9 +3330,12 @@ async def test_lock_and_cache_namespaces_do_not_collide(lock_backend):
     assert await resolve(lock_backend.get('x:lock')) is None
     assert await resolve(lock_backend.get('x')) is None
 
-    await resolve(lock_backend.set('x:lock', {'v': 1}, ttl=10))
-    await resolve(lock_backend.set('x', {'v': 2}, ttl=10))
-    assert await resolve(lock_backend.release_lock('x', token='a')) is True
+    # Nobody holds the lock of x:lock, whatever the lock of x: the response is stored.
+    assert await resolve(lock_backend.commit_result('x:lock', {'v': 1}, ttl=10, token='b')) is True
+    # Stored by the holder of the lock of x, which releases it in the same step.
+    assert await resolve(lock_backend.commit_result('x', {'v': 2}, ttl=10, token='a')) is True
+    assert await resolve(lock_backend.acquire_lock('x', ttl=10, token='c')) is True
+    assert await resolve(lock_backend.release_lock('x', token='c')) is True
 
     assert await resolve(lock_backend.get('x:lock')) == {'v': 1}
     assert await resolve(lock_backend.get('x')) == {'v': 2}
@@ -3461,9 +3479,10 @@ async def test_wait_deadline_includes_backend_latency():
 
     hooked.before['get'] = slow_get
 
+    lease = decorator_module._Lease(hooked, 'k', 60, clock=clock)
     with pytest.raises(RequestInProgressException):
         await decorator_module._replay_or_acquire_lock(
-            hooked, 'k', 'me', 60, 'sig', validate=True, timeout=timeout, interval=0.1, clock=clock, sleep=fake_sleep
+            lease, 'sig', validate=True, timeout=timeout, clock=clock, sleep=fake_sleep
         )
 
     assert clock.now <= timeout + get_latency + 1e-9  # overshoots the deadline by at most one backend call
@@ -3472,7 +3491,8 @@ async def test_wait_deadline_includes_backend_latency():
 
 
 @pytest.mark.asyncio
-async def test_wait_loop_does_not_claim_lock_after_deadline():
+async def test_wait_loop_does_not_claim_lock_after_deadline(monkeypatch):
+    monkeypatch.setattr(RequestInProgressException, 'default_detail', 'Order is still running.')
     clock = FakeClock(start=0.0)
     inner = ClockedMemoryBackend(clock)
     assert inner.acquire_lock('k', ttl=1, token='holder')
@@ -3481,14 +3501,16 @@ async def test_wait_loop_does_not_claim_lock_after_deadline():
     async def oversleep(seconds):
         clock.advance(10)  # the event loop was late: the deadline and the holder's lock both passed meanwhile
 
-    with pytest.raises(RequestInProgressException):
+    lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
+    with pytest.raises(RequestInProgressException) as raised:
         await decorator_module._replay_or_acquire_lock(
-            hooked, 'k', 'waiter', 30, 'sig', validate=True, timeout=0.1, clock=clock, sleep=oversleep
+            lease, 'sig', validate=True, timeout=0.1, clock=clock, sleep=oversleep
         )
+    assert raised.value.detail == 'Order is still running.'  # the default_detail of its class
 
     assert hooked.counts['acquire_lock'] == 1
     assert hooked.counts['get'] == 2  # a late round may still replay a cached response
-    assert inner.release_lock('k', token='waiter') is False
+    assert inner.release_lock('k', token=lease.token) is False
 
 
 @pytest.mark.asyncio
@@ -3507,13 +3529,14 @@ async def test_wait_loop_does_not_claim_lock_when_lookup_exhausts_deadline():
 
     hooked.before['get'] = slow_second_lookup
 
+    lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
     with pytest.raises(RequestInProgressException):
         await decorator_module._replay_or_acquire_lock(
-            hooked, 'k', 'waiter', 30, 'sig', validate=True, timeout=0.3, interval=0.1, clock=clock, sleep=no_sleep
+            lease, 'sig', validate=True, timeout=0.3, clock=clock, sleep=no_sleep
         )
 
     assert hooked.counts['acquire_lock'] == 1
-    assert inner.release_lock('k', token='waiter') is False
+    assert inner.release_lock('k', token=lease.token) is False
 
 
 @pytest.mark.asyncio
@@ -3521,11 +3544,12 @@ async def test_zero_wait_timeout_still_tries_the_lock_once():
     clock = FakeClock(start=0.0)
     hooked = HookedBackend(ClockedMemoryBackend(clock))
 
+    lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
     result = await decorator_module._replay_or_acquire_lock(
-        hooked, 'k', 'me', 30, 'sig', validate=True, timeout=0, clock=clock, sleep=asyncio.sleep
+        lease, 'sig', validate=True, timeout=0, clock=clock, sleep=asyncio.sleep
     )
 
-    assert result is None
+    assert result is None and lease.valid
     assert hooked.counts['acquire_lock'] == 1
 
 
@@ -3534,15 +3558,16 @@ async def test_claiming_again_after_the_deadline_replays_but_never_takes_the_loc
     clock = FakeClock(start=0.0)
     hooked = HookedBackend(ClockedMemoryBackend(clock))
 
+    lease = decorator_module._Lease(hooked, 'k', 30, clock=clock)
     with pytest.raises(RequestInProgressException):  # nobody holds the key, but the wait is over
         await decorator_module._replay_or_acquire_lock(
-            hooked, 'k', 'me', 30, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
+            lease, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
         )
     assert hooked.counts['acquire_lock'] == 0
 
-    hooked.inner.set('k', dump_response(JSONResponse({'call': 1}), None), ttl=60)
+    assert hooked.inner.commit_result('k', dump_response(JSONResponse({'call': 1}), None), ttl=60, token='another')
     replay = await decorator_module._replay_or_acquire_lock(
-        hooked, 'k', 'me', 30, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
+        lease, None, validate=False, timeout=0, clock=clock, sleep=asyncio.sleep, reclaim=True
     )
     assert status(replay) == 'hit'
     assert json.loads(replay.body) == {'call': 1}
@@ -3586,6 +3611,21 @@ async def test_release_failure_does_not_mask_successful_response(backend, caplog
     assert resp.status_code == 503
     assert status(resp) == 'new'
     assert logged(caplog, 'Failed to release idempotency lock', with_traceback=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_lock_cleanup_is_logged_as_an_error_with_its_traceback_and_not_raised(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
+
+    async def cleanup():
+        raise RuntimeError('cleanup failed')
+
+    await decorator_module._run_cleanup(cleanup, None)
+
+    assert logged_error_with_traceback(
+        caplog,
+        'Idempotency lock cleanup failed. If this request still holds the lock, it will expire when its TTL runs out.',
+    )
 
 
 # --------------------------------------------------------------------------- 7. Redis-specific behaviour
@@ -3824,7 +3864,7 @@ async def test_stalled_sync_backend_call_does_not_stop_other_heartbeats():
 
 def record_calling_threads(storage) -> list:
     threads = []
-    for name in ('get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result'):
+    for name in ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result'):
         method = getattr(storage, name, None)
         if method is None:
             continue
@@ -3856,7 +3896,7 @@ async def test_sync_backend_methods_run_off_the_event_loop_thread(make_backend):
 
 def test_memory_backend_ignores_wall_clock_jumps(monkeypatch):
     storage = InMemoryBackend()
-    storage.set('k', {'v': 1}, ttl=10)
+    assert storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
     real_time = time.time
     monkeypatch.setattr(time, 'time', lambda: real_time() + 3600)
 
@@ -3866,7 +3906,7 @@ def test_memory_backend_ignores_wall_clock_jumps(monkeypatch):
 def test_memory_backend_drops_expired_entries_on_read():
     clock = FakeClock()
     storage = ClockedMemoryBackend(clock)
-    storage.set('k', {'v': 1}, ttl=10)
+    assert storage.commit_result('k', {'v': 1}, ttl=10, token='a') is True
     assert storage.acquire_lock('lock', ttl=10, token='a') is True
     clock.advance(10)
 
@@ -3881,9 +3921,9 @@ def test_memory_backend_sweeps_expired_entries_periodically():
     clock = FakeClock()
     storage = ClockedMemoryBackend(clock, sweep_interval=60)
     for i in range(100):
-        storage.set(f'k{i}', {'i': i}, ttl=10)
+        assert storage.commit_result(f'k{i}', {'i': i}, ttl=10, token='a')
         assert storage.acquire_lock(f'k{i}', ttl=10, token='a')
-    storage.set('long', {'keep': True}, ttl=600)
+    assert storage.commit_result('long', {'keep': True}, ttl=600, token='a')
 
     clock.advance(30)
     storage.get('unrelated')  # sweep not due yet: expired entries are only dropped when read

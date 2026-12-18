@@ -20,20 +20,19 @@ lets it follow the generation that another process runs, polls for that one's ou
 alive and closes it once the endpoint has given a result, so that nobody joins it any more, then hands that out, and
 only then publishes it for the processes that joined it before it closed. Every Redis call goes through _RedisOps.run,
 which never raises: a Redis that fails, or is slow, makes the flight run the endpoint itself, within the event loop, as
-without Redis. Each operation is a Lua script: a server that does not run scripts makes every flight of its backend
-object run within the event loop from then on (see _Coalescer._remote). The requests that wait never call Redis. Once a
-request is seen to be cancelled, it starts no Redis command from then on but RELEASE, or the PUBLISH of a generation
-whose FINISH it had sent already, and the heartbeat of a generation that no other request can take on stops (see
-_RedisOps.run, _Coalescer._cancelled and _Coalescer._finalize). A cancellation that arrives while the request waits here
-is seen before the request goes on, whether it has reached the request yet or not, and, for an async endpoint, which
-runs in the request's task, once it comes out of the endpoint; an endpoint that cancels its own task and returns, or
-turns the cancellation into another exception, is handled as what it returns or raises. The heartbeat runs in a task of
-its own, which a cancellation of the request does not reach: it stops once the request sees the cancellation, and a
-REFRESH that it starts before then, or the SCRIPT LOAD of one, can still reach Redis (see _Coalescer._stop_heartbeat).
-Once a cancelled driver stops renewing a plain-function endpoint's claim, the claim may expire before the endpoint
-returns. If shutdown of the event loop cancels the heartbeat, no task replaces it. Unless released or closed sooner, the
-claim expires _REDIS_LEASE seconds after the last successful claim or renewal, including a renewal already in transit
-that succeeds later.
+without Redis. Each operation is a Lua script: on a server that does not run scripts, each one fails, as any other
+failure of Redis does. The requests that wait never call Redis. Once a request is seen to be cancelled, it starts no
+Redis command from then on but RELEASE, or the PUBLISH of a generation whose FINISH it had sent already, and the
+heartbeat of a generation that no other request can take on stops (see _RedisOps.run, _Coalescer._cancelled and
+_Coalescer._finalize). A cancellation that arrives while the request waits here is seen before the request goes on,
+whether it has reached the request yet or not, and, for an async endpoint, which runs in the request's task, once it
+comes out of the endpoint; an endpoint that cancels its own task and returns, or turns the cancellation into another
+exception, is handled as what it returns or raises. The heartbeat runs in a task of its own, which a cancellation of the
+request does not reach: it stops once the request sees the cancellation, and a REFRESH that it starts before then, or
+the SCRIPT LOAD of one, can still reach Redis (see _Coalescer._stop_heartbeat). Once a cancelled driver stops renewing a
+plain-function endpoint's claim, the claim may expire before the endpoint returns. If shutdown of the event loop cancels
+the heartbeat, no task replaces it. Unless released or closed sooner, the claim expires _REDIS_LEASE seconds after the
+last successful claim or renewal, including a renewal already in transit that succeeds later.
 """
 
 import asyncio
@@ -42,7 +41,6 @@ import contextlib
 import enum
 import hashlib
 import itertools
-import json
 import logging
 import math
 import numbers
@@ -68,7 +66,6 @@ from fastapi import Request, Response
 from fastapi.datastructures import DefaultPlaceholder
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.routing import APIRoute
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ._key_scope_check import check_key_scope, key_scope_name
 from .backend._coalescing import (
@@ -80,6 +77,7 @@ from .backend._coalescing import (
     _decode_payload,
     _encode_bypass,
     _encode_payload,
+    _json,
     _next_step,
     _OpBudget,
     _RemoteResponse,
@@ -97,26 +95,25 @@ from .decorator import (
     _abandon,
     _BackendCall,
     _BackendLimiter,
+    _call_and_check,
     _call_endpoint,
     _call_endpoint_to_completion,
-    _call_key_scope,
     _current_detached,
     _Detached,
     _DetachedState,
-    _dispose,
     _find_request,
     _from,
     _is_async_callable,
     _keep_until_done,
     _key_scope_problem,
     _LeaseLostBeforeStart,
+    _limiter_of,
     _own_attribute,
     _resolve_key_scope,
     _route_template,
     _take_pending_cancellation,
     _type_name,
     _wait_shielded,
-    _WaitFailed,
     _wrapped_chain,
 )
 from .responses import _matching_route, expose_sub_response, pop_sub_response, render_response
@@ -189,8 +186,9 @@ _REAP_AFTER = _REDIS_LEASE
 # (followed for less than this many seconds, wait about this many), each times a random factor in _POLL_JITTER.
 _POLL_INTERVALS = ((0.5, 0.010), (5.0, 0.050), (math.inf, 0.100))
 _POLL_JITTER = (0.8, 1.2)
-# How the outcome of each kind of reply settles the breaker's ticket: Redis answered ('ok'), nothing was learned of it
-# ('unsent': a probe may be tried again), or it failed ('failed').
+# How each kind of reply that a claim or a poll, the operations that the breaker admits, can come to settles its
+# ticket: Redis answered ('ok'), nothing was learned of it ('unsent': a probe may be tried again), or it failed
+# ('failed').
 _SETTLE = {
     'owner': 'ok',
     'follower': 'ok',
@@ -198,13 +196,10 @@ _SETTLE = {
     'closed': 'ok',
     'pending': 'ok',
     'lost': 'ok',
-    'value': 'ok',
     'malformed': 'ok',
     'too_large': 'ok',
-    'unsupported': 'ok',
     'deadline': 'unsent',
     'stopped': 'unsent',
-    'open': 'unsent',
     'timeout': 'failed',
     'error': 'failed',
 }
@@ -225,10 +220,6 @@ _CONDITIONAL_HEADERS = (
 # A header name: one or more token characters (RFC 9110).
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
-_MISSING_REQUEST = (
-    'Missing Request in endpoint parameters. Please add a parameter annotated as "Request" '
-    '(any name, e.g. "request: Request") to your FastAPI route function.'
-)
 _APPLIED_TWICE = '@coalesce is applied twice to the same endpoint: a request would wait for itself.'
 _KEY_FUNC_FAILED = (
     'key_func did not return a valid key for this request, so it was not processed; '
@@ -345,7 +336,6 @@ class _Flight:
         'registry',
         'request',
         'rounds',
-        'sealed',
         'sends',
         'shared',
         'starts',
@@ -393,8 +383,6 @@ class _Flight:
         # How many requests waited, and how many of them got the response: for the log.
         self.joined = 0
         self.shared = 0
-        # Sealed once the endpoint has given a result: requests that arrive then start another flight.
-        self.sealed = False
         # Closed by _retire, once: nothing changes the flight afterwards.
         self.closed = False
         self.done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
@@ -436,7 +424,6 @@ class _Registry:
             return
         del self.flights[flight.key]
         self.finishing[flight.key] = flight
-        flight.sealed = True
 
     def unregister(self, flight: _Flight) -> None:
         """Removes `flight` from either table, if it is still the one there, and frees its place."""
@@ -505,10 +492,8 @@ class _CoalesceInfo:
 
     wrapper: Callable[..., Coroutine[Any, Any, Response]]
     endpoint_is_async: bool
-    # The parameter that @coalesce adds for FastAPI's temporary response, or None if the endpoint declares its own.
-    sub_response_parameter: str | None
-    # Awaits the endpoint itself with the arguments of the wrapper, without that parameter: @idempotent calls it for a
-    # request with an Idempotency-Key, which @coalesce never handles.
+    # Calls the endpoint without the hidden Response parameter added for FastAPI, with the other arguments of the
+    # wrapper: @idempotent calls it for a request with an Idempotency-Key, which @coalesce never handles.
     call_raw: Callable[[tuple[Any, ...], dict[str, Any]], Coroutine[Any, Any, Any]]
     hooks: _Hooks
 
@@ -804,11 +789,10 @@ def coalesce(
     stops once idemptx sees the cancellation: a renewal, or the ``SCRIPT LOAD`` that one needs, that this task starts in
     between can still reach Redis, and the claim is then released, or closed, as usual. An endpoint that cancels its own
     task and returns, or catches the cancellation and raises another exception, is handled as what it returns or raises.
-    Coalescing across processes runs Lua scripts in Redis: a server that answers that it does not know ``EVALSHA`` or
-    ``SCRIPT`` makes the requests of that backend object coalesced within each event loop only, with a warning logged
-    once, until a new backend object (the one of a process that starts, say) tries again. Redis never makes a request
-    fail: when it fails or is slow, requests are coalesced within each event loop, as without it, and once a claim or a
-    poll failed, a circuit breaker keeps new claims and polls from Redis for 5 seconds. A sync ``RedisBackend`` whose
+    Coalescing across processes runs Lua scripts in Redis: on a server that does not run them, each claim and poll
+    fails, as when Redis fails. Redis never makes a request fail: when it fails or is slow, requests are coalesced within
+    each event loop, as without it, and once a claim or a poll failed, a circuit breaker keeps new claims and polls from
+    Redis for 5 seconds, with a warning each time it does. A sync ``RedisBackend`` whose
     client has no ``socket_timeout`` logs a warning when the decorator is applied: a call that hangs is, until it
     returns, one of the 40 that each event loop may have in progress at once. The backend may be the one of
     ``@idempotent``, whose connection pool it then shares. The adapter reads the backend's client and prefix only, and
@@ -894,7 +878,6 @@ def coalesce(
         info = _CoalesceInfo(
             wrapper=wrapper,
             endpoint_is_async=coalescer.is_async,
-            sub_response_parameter=coalescer.sub_response_parameter,
             call_raw=coalescer.call_raw,
             hooks=coalescer.hooks,
         )
@@ -937,8 +920,6 @@ class _Coalescer:
     async def handle(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Response:
         sub_response = pop_sub_response(kwargs, self.sub_response_parameter)
         request = _find_request(args, kwargs)
-        if request is None:
-            raise ValueError(_MISSING_REQUEST)
         req = _Req(args, kwargs, request, sub_response)
         route = self._route(req)
         keys = None if route is None else await self._key(req, route)
@@ -1022,7 +1003,7 @@ class _Coalescer:
             ]
         )
         identity = None
-        if self.ops is not None and self.ops.adapter.lua:
+        if self.ops is not None:
             identity = self.identities.get(
                 route, partial(_route_identity, route, self.func.__module__, self.func.__qualname__)
             )
@@ -1038,13 +1019,13 @@ class _Coalescer:
 
     def _remote(self, identity: '_RouteIdentity | None') -> bool:
         """
-        Whether requests to a route with `identity` may be coalesced across processes now: there is a Redis, not found
-        to run no scripts (see idemptx.backend._coalescing._RedisCoalescing), and the route can be told apart alike in
-        every process (see _route_identity), each class in it still found under its name, which its module may have
-        bound to another object since the identity was made. Checked for each request (see _key), and again before
-        each claim of a flight (see _claim), which a round that follows another one makes too.
+        Whether requests to a route with `identity` may be coalesced across processes now: there is a Redis, and the
+        route can be told apart alike in every process (see _route_identity), each class in it still found under its
+        name, which its module may have bound to another object since the identity was made. Checked for each request
+        (see _key), and again before each claim of a flight (see _claim), which a round that follows another one makes
+        too.
         """
-        if self.ops is None or not self.ops.adapter.lua:  # without Redis, or with one that runs no scripts
+        if self.ops is None:
             return False
         if identity is None or not all(_found_by_name(kind) for kind in identity.classes):
             self._warn_once(
@@ -1288,8 +1269,8 @@ class _Coalescer:
             flight.state, flight.gen, flight.followed = 'following', reply.gen, self.hooks.clock()
             flight.confirm(sent)
         elif reply.kind != 'deadline':  # the request's deadline: the next driver claims, with a token of its own
-            # Redis failed, is slow or runs no scripts, the breaker did not let the claim through, or Redis holds what
-            # idemptx did not write.
+            # Redis failed or is slow, the breaker did not let the claim through, or Redis holds what idemptx did not
+            # write.
             flight.state = 'local'
 
     @staticmethod
@@ -1903,8 +1884,8 @@ def _may_join(flight: _Flight, digest: str | None) -> bool:
     Whether a request whose digest in Redis is `digest` (None if it is coalesced within the event loop only) may wait
     for `flight`, which has its key: if the flight runs the endpoint within the event loop, for good, or claims, or
     follows, the very digest in Redis that the request would. A request whose route could be coalesced across
-    processes when the flight opened, and no longer can (see _Coalescer._remote), or whose Redis was found to run no
-    scripts since, must not get the outcome of a generation of another process.
+    processes when the flight opened, and no longer can (see _Coalescer._remote), must not get the outcome of a
+    generation of another process.
     """
     return flight.state == 'local' or flight.digest == digest
 
@@ -1965,7 +1946,7 @@ async def _read_body(request: Request) -> bytes | None:
 
 def _digest(value: object) -> str:
     """SHA-256 of `value` as JSON, ASCII only: every part of a key is a str, an int, None or a list of those."""
-    return hashlib.sha256(json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')).hexdigest()
+    return hashlib.sha256(_json(value).encode('ascii')).hexdigest()
 
 
 def _text(value: bytes | None) -> str | None:
@@ -2040,7 +2021,9 @@ def _follower_response(snapshot: _Snapshot) -> Response:
 
 
 def _key_func_problem(value: object) -> str | None:
-    """What is wrong with a value that key_func returned, as a fixed category, or None if it is a valid key."""
+    """What is wrong with a value that key_func returned, as a fixed category, or None if it is None or a valid key."""
+    if value is None:
+        return None
     problem = _key_scope_problem(value)
     if problem is None and len(str.encode(cast(str, value), 'utf-8')) > _MAX_KEY_FUNC_BYTES:
         return 'too long'
@@ -2051,38 +2034,15 @@ async def _resolve_key_func(key_func: CoalesceKeyFunc, is_async: bool, name: str
     """
     Calls key_func(request) once and returns its result, as a plain str, if it is valid, or None if it returned None.
 
-    The same steps as _resolve_key_scope, in the same order, but for what a valid result is: a cancellation that the call
-    or what it returned held back is taken first, and raised instead of the result, which is disposed of (see _dispose);
-    an HTTPException is passed on; anything else that it raises, or returns but None or a non-blank str that can be
-    encoded as UTF-8 in at most _MAX_KEY_FUNC_BYTES, is logged as an error, without the value or the exception's
-    message, and raised as a RuntimeError with a fixed message.
+    The same cancellation and exception rules as for _resolve_key_scope apply. Request cancellation propagates. An
+    HTTPException raised by the function or its result propagates too. Returning an HTTPException is an invalid result.
+    Valid results are None and non-blank strings encodable as UTF-8 in at most _MAX_KEY_FUNC_BYTES. For problems
+    reported by _call_and_check, log the category and type without the value or exception message and raise
+    RuntimeError with a fixed message.
     """
-    result, error = await _call_key_scope(cast(KeyScope, key_func), is_async, request)
-    cancellation = await _take_pending_cancellation()
-    if cancellation is not None:
-        _dispose(result)
-        raise cancellation
-    try:
-        await checkpoint()  # yields, even when nothing cancelled the request: a Task.cancel() is delivered there
-    except asyncio.CancelledError:
-        _dispose(result)
-        raise
-    if error is not None:
-        if issubclass(type(error), StarletteHTTPException):
-            raise error
-        problem: str | None = 'raised'
-        type_name = cast(_WaitFailed, error).type_name if type(error) is _WaitFailed else _type_name(error)
-    else:
-        if result is None:
-            return None
-        type_name = _type_name(result)
-        try:
-            problem = _key_func_problem(result)
-            if problem is None:
-                return str.__str__(cast(str, result))
-        except Exception:
-            problem = 'invalid result'
-        _dispose(result)
+    custom, problem, type_name = await _call_and_check(cast(KeyScope, key_func), is_async, request, _key_func_problem)
+    if problem is None:
+        return custom
     logger.error(
         'key_func %s failed for %s %s: %s (%s). The request was answered with an error before ' + _BEFORE + '.',
         name,
@@ -2444,12 +2404,7 @@ class _RedisOps:
 
 
 def _coalesce_limiter() -> _BackendLimiter:
-    try:
-        return _coalesce_thread_limiter.get()
-    except LookupError:
-        limiter = _BackendLimiter(_COALESCE_THREAD_LIMIT)
-        _coalesce_thread_limiter.set(limiter)
-        return limiter
+    return _limiter_of(_coalesce_thread_limiter, _COALESCE_THREAD_LIMIT)
 
 
 class _ThreadOutcome(NamedTuple):
@@ -2602,7 +2557,7 @@ def _new_layer(storage_backend: RedisBackend | AsyncRedisBackend) -> tuple[_Redi
     client, prefix, name = storage_backend.redis, storage_backend.prefix, type(storage_backend).__name__
     adapter: _RedisAdapter
     if isinstance(storage_backend, RedisBackend):
-        adapter = _SyncRedisCoalescing(client, prefix, name)
+        adapter = _SyncRedisCoalescing(client, prefix)
         if _no_socket_timeout(client):
             logger.warning(
                 '@coalesce: the Redis client of a %s has no socket_timeout: each event loop has at most %d calls of '
@@ -2612,7 +2567,7 @@ def _new_layer(storage_backend: RedisBackend | AsyncRedisBackend) -> tuple[_Redi
                 _COALESCE_THREAD_LIMIT,
             )
     else:
-        adapter = _AsyncRedisCoalescing(client, prefix, name)
+        adapter = _AsyncRedisCoalescing(client, prefix)
     return adapter, _Breaker(name)
 
 
@@ -2688,10 +2643,10 @@ def _canonical_value(value: object) -> list[Any]:
     if name is not None:
         return [name, value]
     if kind in (set, frozenset):
-        return ['set', sorted((_canonical_value(item) for item in cast(Collection[Any], value)), key=_json_text)]
+        return ['set', sorted((_canonical_value(item) for item in cast(Collection[Any], value)), key=_json)]
     if kind is dict:
         pairs = cast(dict[Any, Any], value).items()
-        return ['dict', sorted(([_canonical_value(k), _canonical_value(v)] for k, v in pairs), key=_json_text)]
+        return ['dict', sorted(([_canonical_value(k), _canonical_value(v)] for k, v in pairs), key=_json)]
     if kind in (list, tuple):
         return ['seq', [_canonical_value(item) for item in cast(Collection[Any], value)]]
     raise _Unstable
@@ -2723,7 +2678,7 @@ _MISSING = object()
 _GENERIC_MODELS_V1 = frozenset({('pydantic.generics', 'GenericModel'), ('pydantic.v1.generics', 'GenericModel')})
 
 
-def _type_ident(value: object, classes: list[type] | None = None) -> list[Any]:
+def _type_ident(value: object, classes: list[type]) -> list[Any]:
     """
     A response model or class in a form that is the same in every process and tells apart any two that are not the
     same, built from what is known to be so only: None, Any and Union; a class as its module and qualified name, if its
@@ -2764,7 +2719,7 @@ def _type_ident(value: object, classes: list[type] | None = None) -> list[Any]:
     return _class_ident(value, classes)
 
 
-def _class_ident(kind: type, classes: list[type] | None) -> list[Any]:
+def _class_ident(kind: type, classes: list[type]) -> list[Any]:
     """A class, for _type_ident: a generic model of Pydantic 2 by its parts, any other class by its name."""
     generic = kind.__dict__.get('__pydantic_generic_metadata__')
     if isinstance(generic, dict) and generic.get('origin') is not None:
@@ -2777,8 +2732,7 @@ def _class_ident(kind: type, classes: list[type] | None) -> list[Any]:
         raise _Unstable
     if not _found_by_name(kind):
         raise _Unstable
-    if classes is not None:
-        classes.append(kind)
+    classes.append(kind)
     return ['class', kind.__module__, kind.__qualname__]
 
 
@@ -2804,7 +2758,7 @@ def _found_by_name(kind: type) -> bool:
     return found is kind
 
 
-def _metadata_ident(meta: object, classes: list[type] | None = None) -> list[Any]:
+def _metadata_ident(meta: object, classes: list[type]) -> list[Any]:
     """
     A piece of the metadata of Annotated: a constraint of annotated_types as its class and fields, a FieldInfo as its
     attributes, and a value that Pydantic ignores, such as a str, as such (see _canonical_value). Raises _Unstable for
@@ -2824,7 +2778,7 @@ def _metadata_ident(meta: object, classes: list[type] | None = None) -> list[Any
     return ['value', _canonical_value(meta)]
 
 
-def _field_value(slot: str, value: object, classes: list[type] | None = None) -> list[Any]:
+def _field_value(slot: str, value: object, classes: list[type]) -> list[Any]:
     """
     An attribute of a FieldInfo: its annotation as a type, its constraints as metadata, and the others as values. Raises
     _Unstable for one that is not set.
@@ -2840,14 +2794,10 @@ def _field_value(slot: str, value: object, classes: list[type] | None = None) ->
     return _canonical_value(value)
 
 
-def _literal_ident(value: object, classes: list[type] | None = None) -> list[Any]:
+def _literal_ident(value: object, classes: list[type]) -> list[Any]:
     """A value of a Literal: None, a bool, an int, a str or bytes as such, a member of an enum with its class."""
     if isinstance(value, enum.Enum):
         return ['enum', _type_ident(type(value), classes), value.name]
     if isinstance(value, bytes):
         return ['bytes', value.hex()]
     return _canonical_value(value)
-
-
-def _json_text(value: object) -> str:
-    return json.dumps(value, ensure_ascii=True, separators=(',', ':'))

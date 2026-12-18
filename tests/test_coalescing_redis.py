@@ -484,7 +484,7 @@ async def test_an_operation_stopped_or_out_of_time_while_its_script_is_loaded_se
     transport = Transport(then)
     client: Any = (redis.asyncio.Redis if is_async else redis.Redis)()
     client.execute_command = transport.async_call if is_async else transport
-    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:', 'RedisBackend')
+    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:')
     try:
         reply = await operation(adapter, 'claim', digest(), token(), budget=budget)
     except _CoalesceUnavailable as exc:
@@ -502,11 +502,11 @@ async def test_a_script_that_redis_lost_again_once_loaded_is_an_error_and_is_not
     transport = Transport(lambda name: None, twice=True)
     client: Any = (redis.asyncio.Redis if is_async else redis.Redis)()
     client.execute_command = transport.async_call if is_async else transport
-    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:', 'RedisBackend')
+    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:')
     with pytest.raises(_CoalesceUnavailable) as raised:
         await operation(adapter, 'claim', digest(), token(), budget=_OpBudget(1.0, None, clock=Clock()))
     assert raised.value.kind == 'error' and isinstance(raised.value.__cause__, redis.exceptions.NoScriptError)
-    assert transport.sent == ['EVALSHA', 'SCRIPT LOAD', 'EVALSHA'] and adapter.lua is True
+    assert transport.sent == ['EVALSHA', 'SCRIPT LOAD', 'EVALSHA']
     if is_async:
         await aclose_client(client)
     else:
@@ -643,7 +643,7 @@ async def test_a_reply_that_the_scripts_do_not_give_is_malformed_or_an_error(is_
 
     client: Any = (redis.asyncio.Redis if is_async else redis.Redis)()
     client.execute_command = async_evalsha if is_async else evalsha
-    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:', 'RedisBackend')
+    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:')
     args = {'claim': (digest(), token()), 'poll': (digest(), '1', LIMIT), 'refresh': (digest(), '1.' + 'a' * 32, '1')}
     try:
         reply = await operation(adapter, op, *args[op], budget=_OpBudget(1.0, None))
@@ -651,7 +651,7 @@ async def test_a_reply_that_the_scripts_do_not_give_is_malformed_or_an_error(is_
         reply = _Reply(exc.kind)
     except _CoalesceMalformed:
         reply = _Reply('malformed')
-    assert reply == _Reply(expected) and adapter.lua is True
+    assert reply == _Reply(expected)
     if is_async:
         await aclose_client(client)
     else:
@@ -782,79 +782,37 @@ async def test_a_valid_result_beside_an_active_claim_that_cannot_be_decoded(side
 
 @pytest.mark.parametrize('kind', FAKE_KINDS)
 @pytest.mark.asyncio
-async def test_a_server_that_runs_no_scripts_makes_each_operation_unsupported_and_is_warned_about_once(
+async def test_a_server_that_runs_no_scripts_fails_each_operation_as_any_other_failure(
     request: Any, kind: str, caplog: Any
 ) -> None:
+    """Each operation sends its EVALSHA, again, and comes to 'error', which the circuit breaker sees, logging nothing."""
     async with side_of(request, kind) as side:
-        assert side.adapter.lua is True
         sent = recording(side)
-        with caplog.at_level(logging.WARNING, logger='idemptx.coalescing'):
-            assert await side.op('claim', digest(), token()) == _Reply('unsupported')
-            assert side.adapter.lua is False
-            assert await side.op('poll', digest(), '1', LIMIT) == _Reply('unsupported')
-        assert sent == ['EVALSHA', 'EVALSHA'] and await side.redis('keys', '*') == []
-    warnings = [r.getMessage() for r in caplog.records if r.name == 'idemptx.coalescing']
-    assert warnings == [
-        f'@coalesce: the Redis server of a {type(side.backend).__name__} does not run Lua scripts (it answered that '
-        'EVALSHA is an unknown command), so requests are coalesced within each event loop only, for as long as this '
-        'backend object is used: a new one, such as the one of a process that starts, tries again.'
-    ]
-
-
-# What Redis, or something in front of it, may answer to the command sent (EVALSHA, or SCRIPT for SCRIPT LOAD): only
-# an error that starts by saying that Redis does not know that very command, its name whole and quoted in a pair of '
-# or `, means that the server runs no scripts.
-ANSWERS = [
-    ("unknown command 'evalsha', with args beginning with: ", 'EVALSHA', True),
-    ("unknown command 'evalsha'", 'EVALSHA', True),
-    ("ERR unknown command 'EVALSHA', with args beginning with: 'abc' '0' ", 'EVALSHA', True),
-    ("ERR unknown command 'SCRIPT', with args beginning with: 'LOAD' ", 'SCRIPT', True),
-    ("unknown command 'SCRIPT'", 'SCRIPT', True),
-    ('ERR unknown command `EVALSHA`, with args beginning with: ', 'EVALSHA', True),
-    ("unknown command 'SCRIPT'", 'EVALSHA', False),
-    ("unknown command 'evalsha'", 'SCRIPT', False),
-    ("ERR unknown command 'evalsha_ro', with args beginning with: ", 'EVALSHA', False),
-    ("ERR unknown command 'SCRIPT-HELP'", 'SCRIPT', False),
-    ("ERR unknown command 'GET', with args beginning with: ", 'EVALSHA', False),
-    ('unknown command "EVALSHA"', 'EVALSHA', False),
-    ("unknown command 'EVALSHA`, with args beginning with: ", 'EVALSHA', False),
-    ("unknown command 'EVALSHA'x", 'EVALSHA', False),
-    ("ERR Error running script: unknown command 'SCRIPT'", 'SCRIPT', False),
-    ("ERR Error running script (call to f_0123): @user_script:1: unknown command 'EVALSHA'", 'EVALSHA', False),
-    ("ERR unknown subcommand 'LOAD'. Try SCRIPT HELP.", 'SCRIPT', False),
-    ("NOPERM User has no permissions to run the 'evalsha' command", 'EVALSHA', False),
-    ("NOPERM cannot call 'evalsha'", 'EVALSHA', False),
-    ('NOSCRIPT No matching script. Please use EVAL.', 'EVALSHA', False),
-    ('ERR Error running script: unknown command', 'EVALSHA', False),
-]
-
-
-@pytest.mark.parametrize(('message', 'sent', 'unsupported'), ANSWERS)
-def test_only_an_answer_that_redis_does_not_know_the_command_sent_means_that_it_runs_no_scripts(
-    message: str, sent: str, unsupported: bool
-) -> None:
-    adapter = _SyncRedisCoalescing(None, 'p:', 'RedisBackend')
-    failed = adapter._failed(redis.ResponseError(message), sent)
-    assert isinstance(failed, _CoalesceUnavailable)
-    assert (failed.kind, adapter.lua) == (('unsupported', False) if unsupported else ('error', True))
+        with caplog.at_level(logging.DEBUG, logger='idemptx.coalescing'):
+            assert await side.op('claim', digest(), token()) == _Reply('error')
+            assert await side.op('poll', digest(), '1', LIMIT) == _Reply('error')
+            assert await side.op('claim', digest(), token()) == _Reply('error')
+        assert sent == ['EVALSHA', 'EVALSHA', 'EVALSHA'] and await side.redis('keys', '*') == []
+    assert [r.getMessage() for r in caplog.records if r.name == 'idemptx.coalescing'] == []
 
 
 @pytest.mark.parametrize('is_async', [False, True], ids=['sync', 'async'])
 @pytest.mark.parametrize(
-    ('answers', 'expected'),
+    'answers',
     [
-        pytest.param(["unknown command 'EVALSHA'"], 'unsupported', id='evalsha-unknown'),
-        pytest.param(['NOSCRIPT No matching script', "unknown command 'SCRIPT'"], 'unsupported', id='script-unknown'),
-        pytest.param(["unknown command 'SCRIPT'"], 'error', id='script-unknown-to-evalsha'),
-        pytest.param(
-            ['NOSCRIPT No matching script', "unknown command 'EVALSHA'"], 'error', id='evalsha-unknown-to-load'
-        ),
+        pytest.param(["unknown command 'EVALSHA', with args beginning with: "], id='evalsha-unknown'),
+        pytest.param(['ERR unknown command `EVALSHA`, with args beginning with: '], id='evalsha-unknown-backquotes'),
+        pytest.param(['NOSCRIPT No matching script', "unknown command 'SCRIPT'"], id='script-unknown'),
+        pytest.param(["NOPERM User has no permissions to run the 'evalsha' command"], id='evalsha-denied'),
+        pytest.param(['NOSCRIPT No matching script', "NOPERM cannot call 'script|load'"], id='script-load-denied'),
+        pytest.param(["ERR Error running script: unknown command 'GET'"], id='script-error'),
     ],
 )
 @pytest.mark.asyncio
-async def test_the_answer_is_compared_with_the_command_that_the_adapter_sent(
-    is_async: bool, answers: list[str], expected: str
+async def test_an_error_of_redis_is_an_error_of_the_operation_whatever_it_says(
+    is_async: bool, answers: list[str]
 ) -> None:
+    """Whatever command an error names, and whichever step it answers, the operation comes to 'error', once."""
     left = list(answers)
 
     def execute_command(*args: Any, **options: Any) -> Any:
@@ -866,10 +824,11 @@ async def test_the_answer_is_compared_with_the_command_that_the_adapter_sent(
 
     client: Any = (redis.asyncio.Redis if is_async else redis.Redis)()
     client.execute_command = async_execute_command if is_async else execute_command
-    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:', 'RedisBackend')
+    adapter = (_AsyncRedisCoalescing if is_async else _SyncRedisCoalescing)(client, 'p:')
     with pytest.raises(_CoalesceUnavailable) as raised:
         await operation(adapter, 'claim', digest(), token(), budget=_OpBudget(1.0, None))
-    assert (raised.value.kind, adapter.lua, left) == (expected, expected != 'unsupported', [])
+    assert (raised.value.kind, left) == ('error', [])
+    assert isinstance(raised.value.__cause__, redis.ResponseError)
     if is_async:
         await aclose_client(client)
     else:
@@ -953,7 +912,6 @@ async def test_the_documented_acl_permissions_allow_every_operation(request: Any
         finally:
             close_client(admin)
         assert [reply.kind for reply in await scenario(side, digest())] == EXPECTED_SCENARIO
-        assert side.adapter.lua is True
 
 
 DOCS_COALESCE_ACL = re.compile(r'also\s+needs\s+`([^`]*)`')
@@ -966,8 +924,8 @@ def test_docs_list_the_permissions_that_coalescing_needs_besides_those_of_the_ba
 
 
 # For each command that the scripts need: the state to start from, and the operation that needs it, which a user
-# without it gets 'error' for, having sent nothing but the script (not a sign that the server runs no scripts, nor a
-# way around it), leaving every key as it was; then what a user with every permission claims.
+# without it gets 'error' for, having sent nothing but the script (nothing goes around it), leaving every key as it
+# was; then what a user with every permission claims.
 MISSING = [
     ('+evalsha', 'fresh', 'claim', 'owner'),
     ('+script|load', 'fresh-flushed', 'claim', 'owner'),
@@ -1012,7 +970,6 @@ async def test_a_command_that_the_acl_denies_is_an_error(
             reply = await side.op(op, *args)
             assert reply == _Reply('error')
             assert sent == (['EVALSHA', 'SCRIPT LOAD'] if start == 'fresh-flushed' else ['EVALSHA'])
-            assert side.adapter.lua is True  # denied is not unsupported
             after = await admin.state(d)
             assert_every_key_expires(after)
             assert {k: v for k, (v, _) in after.items()} == {k: v for k, (v, _) in before.items()}

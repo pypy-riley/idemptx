@@ -39,22 +39,6 @@ class StorageBackend(ABC):
         pass
 
     @abstractmethod
-    def set(
-        self,
-        key: Annotated[str, 'The cache key to store under'],
-        value: Annotated[dict[str, Any], 'The response payload to cache'],
-        ttl: Annotated[float, 'Time-to-live for the cached value (in seconds)'],
-    ) -> None:
-        """
-        Store a response value in the cache with expiration. Returns only once the storage confirmed it, else raises.
-
-        :param key: The cache key to store the data under
-        :param value: Dictionary with response data, status code, headers, etc.
-        :param ttl: Time in seconds the value should remain in the cache
-        """
-        pass
-
-    @abstractmethod
     def acquire_lock(
         self,
         key: Annotated[str, 'The cache key to lock'],
@@ -155,17 +139,6 @@ class AsyncStorageBackend(ABC):
 
         :param key: The cache key used for retrieval
         :return: A dictionary containing cached response data, or None if not found or expired
-        """
-        pass
-
-    @abstractmethod
-    async def set(self, key: Annotated[str, 'Cache key'], value: dict[str, Any], ttl: float) -> None:
-        """
-        Asynchronously store a response in the cache with TTL. Returns only once the storage confirmed it, else raises.
-
-        :param key: The cache key to store the data under
-        :param value: Dictionary with response data, status code, headers, etc.
-        :param ttl: Time in seconds the value should remain in the cache
         """
         pass
 

@@ -222,7 +222,7 @@ def test_process_exits_once_a_claim_that_its_request_gave_up_on_has_returned(
     child: Callable[..., Child], client: str
 ) -> None:
     process = child(op='claim', client=client)
-    assert process.until('held')['kind'] == ('owner' if client == 'sync' else 'unsupported')
+    assert process.until('held')['kind'] == ('owner' if client == 'sync' else 'error')
     let_go_once_the_loop_has_closed(process)
     assert process.keys() == ({'active', 'gen'} if client == 'sync' else set())  # nothing is left to release it
 

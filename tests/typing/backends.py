@@ -23,9 +23,6 @@ class DictBackend(StorageBackend):
     def get(self, key: str) -> dict[str, Any] | None:
         return self.records.get(key)
 
-    def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        self.records[key] = value
-
     def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         return self.locks.setdefault(key, token) == token
 
@@ -54,9 +51,6 @@ class AsyncDictBackend(AsyncStorageBackend):
 
     async def get(self, key: str) -> dict[str, Any] | None:
         return self.inner.get(key)
-
-    async def set(self, key: str, value: dict[str, Any], ttl: float) -> None:
-        self.inner.set(key, value, ttl)
 
     async def acquire_lock(self, key: str, ttl: float, token: str) -> bool:
         return self.inner.acquire_lock(key, ttl, token)

@@ -148,12 +148,10 @@ def test_every_reply_settles_a_ticket_as_its_kind_says() -> None:
         'closed',
         'pending',
         'lost',
-        'value',
         'malformed',
         'too_large',
-        'unsupported',
     }
-    assert {kind for kind, settled in _SETTLE.items() if settled == 'unsent'} == {'deadline', 'stopped', 'open'}
+    assert {kind for kind, settled in _SETTLE.items() if settled == 'unsent'} == {'deadline', 'stopped'}
     assert {kind for kind, settled in _SETTLE.items() if settled == 'failed'} == {'timeout', 'error'}
 
 
@@ -167,10 +165,10 @@ class Ops:
         self.kind = kind
         if kind == 'sync':
             self.client: Any = fakeredis.FakeRedis()
-            adapter: Any = _SyncRedisCoalescing(self.client, 'p:', 'RedisBackend')
+            adapter: Any = _SyncRedisCoalescing(self.client, 'p:')
         else:
             self.client = fakeredis.aioredis.FakeRedis()
-            adapter = _AsyncRedisCoalescing(self.client, 'p:', 'AsyncRedisBackend')
+            adapter = _AsyncRedisCoalescing(self.client, 'p:')
         self.clock = Now()
         self.breaker = _Breaker('RedisBackend')
         self.breaker.clock = self.clock
@@ -233,8 +231,17 @@ async def ops(request: Any) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_ops_run_comes_to_each_reply_that_the_breaker_settles(ops: Ops, monkeypatch: pytest.MonkeyPatch) -> None:
-    produced = set()
+async def test_ops_run_settles_a_ticket_for_each_reply_in_the_table_and_for_no_other(
+    ops: Ops, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    produced, settled = set(), set()
+    done = ops.breaker.done
+
+    def recorded(ticket: tuple[str, int], how: str, kind: str) -> None:
+        settled.add(kind)
+        done(ticket, how, kind)
+
+    monkeypatch.setattr(ops.breaker, 'done', recorded)
 
     async def run(operation: Any, **options: Any) -> Any:
         result = await ops.ops.run('claim', operation, **options)
@@ -242,22 +249,25 @@ async def test_ops_run_comes_to_each_reply_that_the_breaker_settles(ops: Ops, mo
         assert result.cancellation is None
         return result.reply
 
-    for kind in ('owner', 'follower', 'ready', 'closed', 'pending', 'lost', 'value', 'too_large'):
+    for kind in ('owner', 'follower', 'ready', 'closed', 'pending', 'lost', 'too_large'):
         assert (await run(ops.answering(_Reply(kind)), admit=True)).kind == kind
     assert (await run(ops.answering(_CoalesceMalformed('x')), admit=True)).kind == 'malformed'
-    assert (await run(ops.answering(_CoalesceUnavailable('unsupported')), admit=True)).kind == 'unsupported'
-    assert ops.breaker.state == 'closed'
     assert (await run(ops.answering(None), guard=lambda: False, admit=True)).kind == 'stopped'
     assert (await run(ops.answering(None), deadline=ops.hooks.clock(), admit=True)).kind == 'deadline'
-    assert ops.breaker.state == 'closed' and ops.calls == 10
+    assert ops.breaker.state == 'closed' and ops.calls == 8
+    # What REFRESH, RELEASE, FINISH and PUBLISH come to, which the breaker does not admit.
+    assert (await run(ops.answering(_Reply('value', value=1)))).kind == 'value'
     assert (await run(ops.answering(ConnectionError('gone')), admit=True)).kind == 'error'
     assert ops.breaker.state == 'open'
-    assert (await run(ops.answering(_Reply('owner')), admit=True)).kind == 'open'
-    assert ops.calls == 11
+    assert (await run(ops.answering(_Reply('owner')), admit=True)).kind == 'open'  # no ticket: nothing is sent
+    assert ops.calls == 10
+    ops.clock.now += coalescing._BREAKER_OPEN
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', 0.01)
-    assert (await run(ops.answering(_Reply('owner'), wait=True))).kind == 'timeout'  # without a ticket
+    assert (await run(ops.answering(_Reply('owner'), wait=True), admit=True)).kind == 'timeout'  # the probe
     ops.go.set()
-    assert produced == set(_SETTLE)
+    assert ops.breaker.state == 'open'
+    assert produced == set(_SETTLE) | {'open', 'value'}
+    assert settled == set(_SETTLE)
 
 
 @pytest.mark.asyncio
@@ -529,7 +539,7 @@ async def test_forty_sync_calls_run_at_once_and_each_keeps_its_place_until_it_re
     waits = [asyncio.create_task(wait_for_call(call)) for call in calls]
     for call in calls[:40]:
         await wait_for(call.started)
-    await wait_until(lambda: limiter.statistics().tasks_waiting == 2)
+    await wait_until(lambda: limiter.waiting() == 2)
     assert started() == list(range(40)) and len(own_threads()) == 40 and limiter.borrowed_tokens == 40
 
     cancel(40)  # it waits for a place: it never runs
@@ -537,7 +547,7 @@ async def test_forty_sync_calls_run_at_once_and_each_keeps_its_place_until_it_re
     cancel(0)  # it runs: it keeps its place, whether its request still waits for it (shielded) or not
     if source == 'task-cancel':
         await ended(waits[0])
-    assert limiter.borrowed_tokens == 40 and limiter.statistics().tasks_waiting == 1 and len(started()) == 40
+    assert limiter.borrowed_tokens == 40 and limiter.waiting() == 1 and len(started()) == 40
 
     calls[0].go.set()
     await wait_for(calls[41].started)  # the place that the first call gave back as it returned

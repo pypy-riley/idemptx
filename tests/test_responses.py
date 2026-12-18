@@ -394,12 +394,6 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
     async def no_request():
         return {'ok': True}
 
-    @app.post('/legacy-no-validation')
-    @idempotent(storage_backend=backend, validate_signature=False)
-    async def legacy_no_validation(request: Request):
-        calls['legacy-no-validation'] += 1
-        return {'calls': calls['legacy-no-validation']}
-
     return app
 
 
@@ -793,7 +787,6 @@ async def test_streaming_and_file_responses_are_not_cached_and_warn_once(client,
     assert [response.content for response in responses] == [content] * 3
     assert [response.headers['X-Idempotency-Status'] for response in responses] == ['new'] * 3
     assert calls[url.lstrip('/')] == 3
-    # Only idemptx.responses: the Redis backends may also warn once that the server cannot run Lua scripts.
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'idemptx.responses']
     assert len(warnings) == 1
     assert 'cannot be replayed' in warnings[0].getMessage()
@@ -993,36 +986,50 @@ async def test_cache_record_is_versioned_and_json_serializable(client, backend):
     assert json.loads(json.dumps(record)) == record
 
 
-LEGACY_RECORD = {
+# A record of idemptx 0.2.x, which had no version: a decoded JSON body and a flat header dict.
+UNVERSIONED_RECORD = {
     'data': {'legacy': True},
     'status_code': 201,
-    'headers': {'content-length': '999', 'content-type': 'application/json', 'x-legacy': 'yes'},
-    'request_signature': 'signature-from-idemptx-0.2',
+    'headers': {'content-type': 'application/json'},
+    'request_signature': None,
 }
+OTHER_VERSION_RECORD = {'version': 99, 'status_code': 200, 'headers': [], 'body': '', 'request_signature': None}
+# What no version of idemptx stores, but a backend may hold: a dict, so a record, not a miss (only None is one).
+EMPTY_RECORD: dict = {}
+OTHER_FORMATS = pytest.mark.parametrize(
+    'record', [UNVERSIONED_RECORD, OTHER_VERSION_RECORD, EMPTY_RECORD], ids=['no-version', 'other-version', 'empty']
+)
 
 
-async def test_legacy_record_is_replayed_without_signature_validation(client, backend, calls):
-    await maybe_await(backend.set(storage_key('/legacy-no-validation'), LEGACY_RECORD, ttl=60))
+@OTHER_FORMATS
+async def test_record_of_another_format_fails_the_request_without_running_the_endpoint(client, backend, calls, record):
+    """A stored record that this version cannot read is an error, never a miss that would run the endpoint again."""
+    key = storage_key('/binary-body-no-validation')
+    assert await maybe_await(backend.commit_result(key, record, ttl=60, token='another-request')) is True
 
-    response = await client.post('/legacy-no-validation', headers={'Idempotency-Key': 'key-1'})
+    response = await client.post('/binary-body-no-validation', headers={'Idempotency-Key': 'key-1'}, content=b'x')
 
-    assert response.status_code == 201
-    assert response.json() == {'legacy': True}
-    assert response.headers['x-legacy'] == 'yes'
-    assert response.headers['X-Idempotency-Status'] == 'hit'
-    assert int(response.headers['content-length']) == len(response.content)
-    assert calls['legacy-no-validation'] == 0
+    assert response.status_code == 500
+    assert response.json() == {'detail': f'Unsupported cached response format version: {record.get("version")!r}'}
+    assert calls['binary-body-no-validation'] == 0
 
 
-async def test_legacy_record_conflicts_when_validating_signature(client, backend, calls):
-    await maybe_await(backend.set(storage_key('/dict'), LEGACY_RECORD, ttl=60))
+@OTHER_FORMATS
+async def test_record_of_another_format_with_another_signature_conflicts_without_running_the_endpoint(
+    client, backend, calls, record
+):
+    """With validation enabled, a missing or mismatched signature gives a 422 before the format is checked."""
+    key = storage_key('/binary-body')
+    assert await maybe_await(backend.commit_result(key, record, ttl=60, token='another-request')) is True
 
-    response = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
+    response = await client.post('/binary-body', headers={'Idempotency-Key': 'key-1'}, content=b'x')
 
     assert response.status_code == 422
-    assert calls['dict'] == 0
+    assert response.json() == {'detail': 'Request payload does not match previous Idempotency-Key usage.'}
+    assert calls['binary-body'] == 0
 
 
-async def test_unknown_record_version_is_rejected():
-    with pytest.raises(IdempotencyException, match='version'):
-        load_response({'version': 99, 'status_code': 200, 'headers': [], 'body': ''})
+@OTHER_FORMATS
+async def test_record_of_another_format_is_refused(record):
+    with pytest.raises(IdempotencyException, match='Unsupported cached response format version'):
+        load_response(record)
