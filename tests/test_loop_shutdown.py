@@ -872,7 +872,11 @@ def test_request_whose_backend_answers_too_late_leaves_nothing_behind_once_it_ha
     endpoint.gate.open()
     scene.journal.wait('held', 'commit_result 1')
     process.shut_down()
-    run_out()
+    if kind.endswith('-async'):
+        # The async store ignores cancellation, so the request needs this clock advance to stop waiting for it.
+        # With a sync backend, the store task can end while its worker thread is still running. The request may
+        # already have set its cleanup deadline, so wait for the hold attempt before advancing the clock.
+        run_out()
     scene.journal.wait('held', 'refresh_lock 2')  # the attempt to hold the lock
     assert not sent.ended.is_set()
     run_out()
