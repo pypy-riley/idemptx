@@ -59,10 +59,19 @@ async def test_payload_mismatch_returns_422(backend):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('detail', [None, 'Order is still running.'])
-async def test_request_in_progress_returns_409_with_retry_after(backend, monkeypatch, detail):
+@pytest.mark.parametrize(
+    ('detail', 'default_retry_after'),
+    [
+        pytest.param(None, None, id='None'),
+        pytest.param('Order is still running.', None, id='Order is still running.'),
+        pytest.param(None, 7, id='default-retry-after-7'),
+    ],
+)
+async def test_request_in_progress_returns_409_with_retry_after(backend, monkeypatch, detail, default_retry_after):
     if detail is not None:
         monkeypatch.setattr(RequestInProgressException, 'default_detail', detail)
+    if default_retry_after is not None:
+        monkeypatch.setattr(RequestInProgressException, 'default_retry_after', default_retry_after)
     headers = {'Idempotency-Key': 'in-progress'}
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -78,9 +87,32 @@ async def test_request_in_progress_returns_409_with_retry_after(backend, monkeyp
         first_resp = await first
 
     assert second.status_code == 409
-    assert second.headers['Retry-After'] == '1'
+    assert second.headers['Retry-After'] == ('1' if default_retry_after is None else str(default_retry_after))
     assert second.json() == {'detail': detail or 'Request is being processed. Try again later.'}
     assert first_resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_retry_after_given_to_the_exception_takes_precedence_over_the_default(monkeypatch):
+    monkeypatch.setattr(RequestInProgressException, 'default_retry_after', 7)
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.post('/given')
+    async def given():
+        raise RequestInProgressException(retry_after=30)
+
+    @app.post('/default')
+    async def default():
+        raise RequestInProgressException()
+
+    async with make_client(app) as client:
+        responses = [await client.post('/given'), await client.post('/default')]
+
+    assert [(response.status_code, response.headers['Retry-After']) for response in responses] == [
+        (409, '30'),
+        (409, '7'),
+    ]
 
 
 @pytest.mark.asyncio
