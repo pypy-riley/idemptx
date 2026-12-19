@@ -1263,9 +1263,22 @@ async def test_cancel_while_storing_non_json_response_follows_on_cache_error(on_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['returns', 'raises'])
-async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outcome):
-    inner = InMemoryBackend()
+async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(monkeypatch, outcome):
+    # The lock expires in the backend, and the lease in the decorator, on the clock of the test, which moves to the time
+    # of the next beat as each refresh returns: each beat comes when it is due, however long the machine stalls.
+    lock_ttl = 0.3  # a beat every 100ms of real time
+    clock = FakeClock()
+    leases = run_decorator_on_clock(monkeypatch, clock)
+    inner = ClockedMemoryBackend(clock)
     hooked = HookedBackend(inner)
+    refreshed = []
+
+    async def next_beat_comes(info):
+        (lease,) = (each for each in leases if each.token == info.kwargs['token'])
+        refreshed.append(info.result)
+        clock.advance(max(0.0, lease._next_beat - clock()))
+
+    hooked.after['refresh_lock'] = next_beat_comes
     started = threading.Event()
     release = threading.Event()
     calls = []
@@ -1279,16 +1292,17 @@ async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outco
                 raise HTTPException(status_code=503)
         return {'call': len(calls)}
 
-    async with client_for(build_sync_app(hooked, pay, lock_ttl=0.3)) as client:
+    async with client_for(build_sync_app(hooked, pay, lock_ttl=lock_ttl)) as client:
         task = asyncio.create_task(send(client, 'sync-cancel'))
         try:
             assert await asyncio.to_thread(started.wait, STEP_TIMEOUT)
             task.cancel()  # the worker thread cannot be interrupted: the endpoint keeps running
-            beats = hooked.counts['refresh_lock']
+            beats = len(refreshed)
             # Four more beats (lock_ttl / 3 apart) outlast a whole lock_ttl: only the heartbeat keeps the lock.
-            await wait_until(lambda: hooked.counts['refresh_lock'] >= beats + 4)
+            await wait_until(lambda: len(refreshed) >= beats + 4)
             retry_while_running = await send(client, 'sync-cancel')
-            assert not task.done()
+            assert not task.done() and len(calls) == 1
+            assert all(refreshed)  # each beat renewed the lock
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
