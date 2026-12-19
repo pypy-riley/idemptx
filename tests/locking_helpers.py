@@ -17,7 +17,6 @@ from types import SimpleNamespace
 
 import anyio
 import fakeredis
-import pytest
 import redis
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, Request
@@ -31,7 +30,14 @@ from idemptx.decorator import idempotent
 from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from tests.helpers import STEP_TIMEOUT, resolve, wait_for
+from tests.helpers import (
+    STEP_TIMEOUT,
+    CallNextGiveUpOutcome,
+    ScopeCancelOutcome,
+    TaskCancelOutcome,
+    resolve,
+    wait_for,
+)
 from tests.redis_compat import aclose_client, close_client
 
 # --------------------------------------------------------------------------- apps and requests
@@ -373,7 +379,8 @@ def running_heartbeats() -> list:
 # How a request gets cancelled while its endpoint runs. The server cancels the request's task once (e.g. when it shuts
 # down), while an anyio cancel scope cancels it again at every await for as long as it is inside that scope. Each
 # source wraps the app, cancels the first request it sees, waits until the cancellation is on its way (`issued()`),
-# then checks how that request ended for its client.
+# then checks how that request ended for its client. The requests that come after it, such as retries, go through
+# untouched. The cancel sources of tests/coalescing_helpers.py cancel a request by its name instead, whichever it is.
 
 
 class CancelScopeTimeout:
@@ -399,7 +406,7 @@ class CancelScopeTimeout:
             await send({'type': 'http.response.body', 'body': b''})
 
 
-class TaskCancel:
+class FirstRequestTaskCancel(TaskCancelOutcome):
     """The server cancels the request's task, once."""
 
     message = 'cancelled by the server'
@@ -413,12 +420,8 @@ class TaskCancel:
     async def issued(self) -> None:
         pass
 
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        with pytest.raises(asyncio.CancelledError):
-            await task
 
-
-class ScopeCancel:
+class FirstRequestScopeCancel(ScopeCancelOutcome):
     """A timeout middleware's anyio cancel scope (CancelScopeTimeout) cancels the request."""
 
     def install(self, app):
@@ -431,11 +434,8 @@ class ScopeCancel:
     async def issued(self) -> None:
         pass
 
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        assert (await task).status_code == 504
 
-
-class CallNextGiveUp:
+class FirstRequestCallNextGiveUp(CallNextGiveUpOutcome):
     """
     A BaseHTTPMiddleware whose dispatch gives up on call_next and raises TimeoutError, as
     `await asyncio.wait_for(call_next(request), timeout)` does when its timeout expires: Starlette then cancels the task
@@ -468,12 +468,12 @@ class CallNextGiveUp:
     async def issued(self) -> None:
         await wait_for(self.gave_up)
 
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        with pytest.raises(TimeoutError):  # re-raised by Starlette's ServerErrorMiddleware after its 500
-            await task
 
-
-CANCEL_SOURCES = {'task-cancel': TaskCancel, 'cancel-scope': ScopeCancel, 'base-http-middleware': CallNextGiveUp}
+FIRST_REQUEST_CANCEL_SOURCES = {
+    'task-cancel': FirstRequestTaskCancel,
+    'cancel-scope': FirstRequestScopeCancel,
+    'base-http-middleware': FirstRequestCallNextGiveUp,
+}
 ANYIO_CANCEL_SOURCES = ['cancel-scope', 'base-http-middleware']
 
 

@@ -21,7 +21,7 @@ import redis.asyncio as aioredis
 from idemptx import decorator as decorator_module
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 
-from tests.helpers import STEP_TIMEOUT, client_for, resolve, wait_for
+from tests.helpers import STEP_TIMEOUT, client_for, resolve, response_to, wait_for
 from tests.locking_helpers import (
     REAL_REDIS_PROTOCOLS,
     REDIS_KINDS,
@@ -497,7 +497,7 @@ async def test_refresh_that_was_echoed_is_logged_and_does_not_extend_the_lease(r
             clock.advance(0.3)
             assert not leases[0].valid
             gate.set()
-            response = await task
+            response = await response_to(task)
 
         assert (status(response), response.json()) == ('new', {'call': 1})
         assert handler.calls == 1

@@ -58,7 +58,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.authentication import AuthenticationMiddleware
 
 from tests import key_scope_markers
-from tests.helpers import STEP_TIMEOUT, client_for, wait_until
+from tests.helpers import STEP_TIMEOUT, client_for, ended, response_to, stopped, wait_until
 from tests.locking_helpers import status, watch_backend_calls
 
 if sys.version_info >= (3, 14):
@@ -213,10 +213,9 @@ class Gates:
 
 class Running:
     """
-    Requests sent as tasks while `gates` hold their endpoints. Leaving the block, whether the test passed or failed,
-    releases every gate and waits for every task it started (cancelling one still running after STEP_TIMEOUT), and
-    retrieves their exceptions: a failing test leaves no request running and no worker thread waiting on a gate, and
-    reports its own assertion.
+    Tracks requests while their endpoints wait at the gates. On exit, release the gates and wait up to one step.
+    Cancel any requests still running and wait up to one more step. Retrieve exceptions from completed tasks.
+    A request that ignores cancellation may still be running when the block ends.
     """
 
     def __init__(self, gates: Gates):
@@ -234,10 +233,11 @@ class Running:
     async def __aexit__(self, *exc_info: object) -> None:
         self.gates.release_all()
         if self.tasks:
-            _, still_running = await asyncio.wait(self.tasks, timeout=STEP_TIMEOUT)
-            for task in still_running:
-                task.cancel()
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+            await asyncio.wait(self.tasks, timeout=STEP_TIMEOUT)
+            await stopped(*self.tasks)
+            for task in self.tasks:  # retrieved, so that asyncio does not report it once the task is gone
+                if task.done() and not task.cancelled():
+                    task.exception()
 
 
 def user_app(storage, kind: str, *, gates: Gates | None = None, **options) -> tuple[FastAPI, Counter]:
@@ -572,8 +572,8 @@ async def test_same_scope_sent_concurrently_runs_once(backend, kind):
         async with Running(gates) as running:
             first = running.start(http.post('/pay', headers=headers('alice')))
             await wait_for_thread_event(gates.entered['alice'])
-            concurrent = await http.post('/pay', headers=headers('alice'))
-        first_response = await first
+            concurrent = await response_to(http.post('/pay', headers=headers('alice')))
+        first_response = first.result()
         after = await http.post('/pay', headers=headers('alice'))
 
     assert concurrent.status_code == 409
@@ -597,7 +597,7 @@ async def test_different_scopes_sent_concurrently_do_not_block_each_other(backen
             # Both endpoints are running at the same time, with the same Idempotency-Key.
             await wait_for_thread_event(gates.entered['alice'])
             await wait_for_thread_event(gates.entered['bob'])
-        responses = await asyncio.gather(alice, bob)
+        responses = [alice.result(), bob.result()]
 
     assert [status(r) for r in responses] == ['new', 'new']
     assert [r.json() for r in responses] == [{'paid_by': 'alice'}, {'paid_by': 'bob'}]
@@ -643,9 +643,9 @@ async def test_waiting_and_every_backend_call_stay_within_the_scope(backend, spy
             await wait_until(lambda: spy.backend_calls.count(('acquire_lock', scope_digest('alice'))) >= 2)
             assert not waiter.done()
             # Another user with the same key does not wait for alice's request.
-            bob = await http.post('/pay', headers=headers('bob'))
+            bob = await response_to(http.post('/pay', headers=headers('bob')))
             assert not waiter.done()
-        first_response, waiter_response = await asyncio.gather(first, waiter)
+        first_response, waiter_response = first.result(), waiter.result()
 
     assert (status(first_response), status(waiter_response), status(bob)) == ('new', 'hit', 'new')
     assert waiter_response.content == first_response.content
@@ -1359,8 +1359,9 @@ async def test_cancellation_while_the_scope_runs_propagates(spy):
         task = asyncio.create_task(http.post('/pay', headers=headers('alice')))
         await asyncio.wait_for(entered.wait(), STEP_TIMEOUT)
         task.cancel()
+        await ended(task)
         with pytest.raises(asyncio.CancelledError):
-            await task
+            task.result()
 
     assert outcome == ['cancelled']
     assert runs == {}
@@ -1384,7 +1385,7 @@ async def test_scope_never_appears_in_logs_backend_keys_stored_records_or_task_n
             first = running.start(http.post('/pay', headers=headers(SECRET_ID)))
             await wait_for_thread_event(gates.entered[SECRET_ID])
             task_names = [task.get_name() for task in asyncio.all_tasks()]
-        await first
+        first.result()
         retry = await http.post('/pay', headers=headers(SECRET_ID))
 
     assert status(retry) == 'hit'

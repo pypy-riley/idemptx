@@ -30,7 +30,7 @@ from idemptx.backend._coalescing import (
 )
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 
-from tests.coalescing_helpers import CANCEL_SOURCES, Handler, build, hooks_of, named
+from tests.coalescing_helpers import NAMED_CANCEL_SOURCES, Handler, build, hooks_of, named
 from tests.helpers import STEP_TIMEOUT, ended, resolve, wait_for, wait_for_abandoned_tasks, wait_until
 from tests.locking_helpers import REAL_REDIS_PROTOCOLS, backend_of_kind
 from tests.redis_compat import aclose_client, close_client, run_no_scripts
@@ -449,7 +449,7 @@ class Process:
             await gate.opened.wait()
 
     def install(self, source: Any) -> None:
-        """Sends the requests of this process through the app as a cancel source installs it (see CANCEL_SOURCES)."""
+        """Sends the requests of this process through the app as a cancel source installs it (see NAMED_CANCEL_SOURCES)."""
         app = source.install(self.app)
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver')
 
@@ -467,7 +467,7 @@ def coalescer_of(wrapper: Any) -> Any:
     return wrapper.__idemptx_coalesce__.call_raw.__self__
 
 
-TWO_SOURCES = {name: CANCEL_SOURCES[name] for name in ('task-cancel', 'cancel-scope')}
+TWO_SOURCES = {name: NAMED_CANCEL_SOURCES[name] for name in ('task-cancel', 'cancel-scope')}
 
 
 def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:

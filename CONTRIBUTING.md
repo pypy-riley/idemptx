@@ -46,7 +46,9 @@ The time limit for each test includes setup and teardown. After 90 seconds, pyte
 stacks. At 120 seconds, pytest-timeout uses a separate thread to print available captured output and the stacks of the
 other threads, then exit the test process. This avoids raising an exception inside the code under test. Many individual
 waits have shorter limits, such as five seconds for a step and up to 60 seconds for some subprocess waits. Several waits
-can count towards the same test limit.
+can count towards the same test limit. When a test waits for a concurrent request or task that has no time limit of its
+own, use `ended` or `response_to` from `tests/helpers.py` to bound the wait to one step. Release gates and events in a
+`finally` block or during fixture teardown. Sequential requests may still rely on the per-test time limit.
 
 `tests/test_redis_replies.py` lists, for each command whose reply the Redis backends read, the values that they accept
 from redis-py (what its own response callback makes of Redis's reply, and that reply as it is, of exactly the built-in

@@ -14,22 +14,32 @@ from contextvars import ContextVar
 from typing import Any, NamedTuple
 
 import anyio
-import pytest
 from fastapi import FastAPI, Request
 from httpx import Response
 from idemptx import coalesce
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response as StarletteResponse
 
-from tests.helpers import STEP_TIMEOUT, ended, stopped, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.helpers import (
+    STEP_TIMEOUT,
+    CallNextGiveUpOutcome,
+    ScopeCancelOutcome,
+    TaskCancelOutcome,
+    ended,
+    stopped,
+    wait_for,
+    wait_for_abandoned_tasks,
+    wait_until,
+)
 
 # The name of the request that the current task sends, which the endpoint, the cancel sources and the hooks read: a
 # task copies the context it is created in, and so do the tasks and threads that run its request.
 REQUEST_NAME: ContextVar[str] = ContextVar('request_name', default='')
 
-# The tasks of the requests that `named` sent during a test that uses the coalescing_state fixture: see
-# holding_requests.
+# The tasks of the requests that `named` sent, and the gates that the test made, during a test that uses the
+# coalescing_state fixture: see holding_requests.
 _held: 'set[asyncio.Task[Response]] | None' = None
+_gates: 'list[Gate] | None' = None
 
 
 def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[Response]':
@@ -48,17 +58,17 @@ def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[R
 @contextlib.contextmanager
 def holding_requests(test_failed: Callable[[], bool]) -> Iterator[None]:
     """
-    Keeps the tasks sent by named until the block ends. During teardown, stop_requests can cancel pending requests.
-    If the test failed, retrieves exceptions from completed requests before releasing the references, so that asyncio
-    does not report them during a later test.
+    Keeps the tasks sent by named, and the gates that the test makes, until the block ends. During teardown,
+    stop_requests can open the gates and cancel pending requests. If the test failed, retrieves exceptions from
+    completed requests before releasing the references, so that asyncio does not report them during a later test.
     """
-    global _held
+    global _held, _gates
     held: set[asyncio.Task[Response]] = set()
-    _held = held
+    _held, _gates = held, []
     try:
         yield
     finally:
-        _held = None
+        _held = _gates = None
         if test_failed():
             for task in held:
                 if task.done() and not task.cancelled():
@@ -67,14 +77,16 @@ def holding_requests(test_failed: Callable[[], bool]) -> Iterator[None]:
 
 async def stop_requests(state: Any) -> None:
     """
-    Ends what a test left under way, at its end, while the event loop still runs: cancels its requests (those that
-    `named` sent) and waits until they have ended, then until what was sent to Redis in the background has too. Were
-    they cancelled as the loop closes, what they send to Redis then would be left pending, which the next test may be
-    blamed for.
+    Ends what a test left under way, at its end, while the event loop still runs: opens the gates that the test made,
+    cancels its requests (those that `named` sent) and waits until they have ended, then until what was sent to Redis
+    in the background has too. Were they cancelled as the loop closes, what they send to Redis then would be left
+    pending, which the next test may be blamed for.
 
     A test that passed must have left no request: one that did fails here. After a test that failed, its own failure
     says what went wrong. `state` is that of the `coalescing_state` fixture.
     """
+    for gate in _gates or ():
+        gate.open()
     left = [task for task in _held or () if not task.done()]
     for task in left:
         task.cancel()
@@ -95,6 +107,8 @@ class Gate:
         self.entered = asyncio.Event()
         self._open = threading.Event()
         self._opened = asyncio.Event()
+        if _gates is not None:
+            _gates.append(self)
 
     def enter(self) -> None:
         """Called by the run, from the event loop or from its worker thread."""
@@ -308,10 +322,12 @@ class Clock:
 # ------------------------------------------------------------------------------------------------ cancel sources
 # How one request, by its name, gets cancelled: by the server's Task.cancel(), once, or by an anyio cancel scope, which
 # cancels again at every await until the request leaves it: a timeout middleware's, or the task group in which
-# Starlette's BaseHTTPMiddleware runs the app when its dispatch gives up on call_next.
+# Starlette's BaseHTTPMiddleware runs the app when its dispatch gives up on call_next. A test of @coalesce sends many
+# requests, with `named`, and may cancel any of them, or several; the cancel sources of tests/locking_helpers.py cancel
+# the first request that the app sees.
 
 
-class TaskCancel:
+class NamedTaskCancel(TaskCancelOutcome):
     """The server cancels the request's task, once."""
 
     def install(self, app: Any) -> Any:
@@ -323,13 +339,8 @@ class TaskCancel:
     async def issued(self, name: str) -> None:
         pass
 
-    async def ended_cancelled(self, task: asyncio.Task[Any]) -> None:
-        await ended(task)
-        with pytest.raises(asyncio.CancelledError):
-            task.result()
 
-
-class ScopeCancel:
+class NamedScopeCancel(ScopeCancelOutcome):
     """A pure ASGI timeout middleware runs each request in an anyio cancel scope, and answers 504 when it expires."""
 
     def install(self, app: Any) -> Any:
@@ -351,12 +362,8 @@ class ScopeCancel:
     async def issued(self, name: str) -> None:
         pass
 
-    async def ended_cancelled(self, task: asyncio.Task[Any]) -> None:
-        await ended(task)
-        assert task.result().status_code == 504
 
-
-class CallNextGiveUp:
+class NamedCallNextGiveUp(CallNextGiveUpOutcome):
     """
     A BaseHTTPMiddleware whose dispatch gives up on call_next for a request when the test tells it to, and raises
     TimeoutError, as `asyncio.wait_for(call_next(request), timeout)` does: Starlette then cancels the task that runs the
@@ -393,18 +400,17 @@ class CallNextGiveUp:
     async def issued(self, name: str) -> None:
         await wait_for(self.gave_up[name])
 
-    async def ended_cancelled(self, task: asyncio.Task[Any]) -> None:
-        await ended(task)
-        with pytest.raises(TimeoutError):  # re-raised by Starlette's ServerErrorMiddleware after its 500
-            task.result()
-
 
 def _retrieve(future: asyncio.Future[Any]) -> None:
     if not future.cancelled():
         future.exception()
 
 
-CANCEL_SOURCES = {'task-cancel': TaskCancel, 'cancel-scope': ScopeCancel, 'base-http-middleware': CallNextGiveUp}
+NAMED_CANCEL_SOURCES = {
+    'task-cancel': NamedTaskCancel,
+    'cancel-scope': NamedScopeCancel,
+    'base-http-middleware': NamedCallNextGiveUp,
+}
 
 
 async def together(handler: Handler, watch: Watch, send_a: Any, send_b: Any) -> tuple[Response, Response]:

@@ -117,7 +117,7 @@ class Children:
                 process.join(STEP_TIMEOUT)
                 if process.is_alive():
                     process.kill()
-                    process.join()
+                    process.join(STEP_TIMEOUT)
             for connection in (*self.commands, *self.incoming):
                 connection.close()
             try:
@@ -125,6 +125,8 @@ class Children:
                     self.admin.delete(name)
             finally:
                 close_client(self.admin)
+            left = [process.pid for process in self.processes if process.is_alive()]
+            assert left == [], f'processes {left} go on although they were killed'
 
 
 @pytest.fixture

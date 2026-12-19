@@ -11,10 +11,11 @@ import functools
 import logging
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI, Request, Response
 from idemptx import coalesce, coalescing, idempotent, install_exception_handlers
 from idemptx import decorator as decorator_module
@@ -22,7 +23,7 @@ from idemptx.backend.memory import InMemoryBackend
 from starlette.concurrency import run_in_threadpool
 
 from tests.coalescing_helpers import (
-    CANCEL_SOURCES,
+    NAMED_CANCEL_SOURCES,
     REQUEST_NAME,
     Handler,
     Watch,
@@ -30,6 +31,7 @@ from tests.coalescing_helpers import (
     apart,
     hooks_of,
     named,
+    stop_requests,
     together,
 )
 from tests.conftest import BACKENDS
@@ -43,6 +45,13 @@ pytestmark = [
 ]
 
 KEY = {'Idempotency-Key': 'k-1'}
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def requests_end_with_their_test(coalescing_state: Any) -> AsyncIterator[None]:
+    """Ends what a test left under way, held or waiting, while its event loop still runs (see stop_requests)."""
+    yield
+    await stop_requests(coalescing_state)
 
 
 def endpoint_of(handler: Handler, *, own_response: bool = False) -> Any:
@@ -145,9 +154,12 @@ async def test_requests_with_a_key_get_idempotency_alone(backend, coalesced, own
     async with client_for(app) as client:
         a = named('a', lambda: client.get('/r', headers=KEY))
         await wait_for(gate.entered)
-        in_progress = await named('b', lambda: client.get('/r', headers=KEY))
+        b = named('b', lambda: client.get('/r', headers=KEY))
+        await ended(b)
+        in_progress = b.result()
         gate.open()
-        first = await a
+        await ended(a)
+        first = a.result()
         replay = await named('c', lambda: client.get('/r', headers=KEY))
         conflict = await named('d', lambda: client.get('/r?other=1', headers=KEY))
     assert (first.status_code, first.headers['x-idempotency-status'], first.json()) == (200, 'new', {'ran': 'a'})
@@ -183,7 +195,8 @@ async def test_lock_of_a_request_with_a_key_is_kept_alive_as_without_coalesce(ba
         await wait_for(gate.entered)
         await wait_until(lambda: storage.counts['refresh_lock'] >= 1)
         gate.open()
-        assert (await a).json() == {'ran': 'a'}
+        await ended(a)
+        assert a.result().json() == {'ran': 'a'}
 
 
 @pytest.mark.asyncio
@@ -209,12 +222,12 @@ async def test_each_key_scope_is_called_only_for_the_requests_it_serves(backend)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_request_with_a_key_cancelled_while_its_endpoint_waits_is_interrupted_as_without_coalesce(
     backend, source
 ):
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, _ = stacked(backend, handler)
     gate = handler.hold('a')
     async with client_for(cancel.install(app)) as client:
@@ -247,7 +260,7 @@ async def test_response_of_a_request_with_a_key_whose_endpoint_returns_after_an_
         await run_in_threadpool(work)
         return {'ran': REQUEST_NAME.get()}
 
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app = FastAPI()
     app.add_api_route('/r', idempotent(backend, required=False)(coalesce()(endpoint)), methods=['GET'])
     async with client_for(cancel.install(app)) as client:
