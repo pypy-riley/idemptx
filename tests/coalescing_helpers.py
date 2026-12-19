@@ -6,12 +6,12 @@ Races are ordered with events and the seams of `__idemptx_coalesce__.hooks`, nev
 """
 
 import asyncio
+import contextlib
 import threading
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from typing import Any, NamedTuple
-from weakref import WeakSet
 
 import anyio
 import pytest
@@ -27,8 +27,9 @@ from tests.helpers import STEP_TIMEOUT, wait_for, wait_for_abandoned_tasks, wait
 # task copies the context it is created in, and so do the tasks and threads that run its request.
 REQUEST_NAME: ContextVar[str] = ContextVar('request_name', default='')
 
-# The tasks of the requests that `named` sent.
-_sent: 'WeakSet[asyncio.Task[Response]]' = WeakSet()
+# The tasks of the requests that `named` sent during a test that uses the coalescing_state fixture: see
+# holding_requests.
+_held: 'set[asyncio.Task[Response]] | None' = None
 
 
 def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[Response]':
@@ -39,8 +40,29 @@ def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[R
         return await send()
 
     task = asyncio.create_task(run(), name=f'request-{name}')
-    _sent.add(task)
+    if _held is not None:
+        _held.add(task)
     return task
+
+
+@contextlib.contextmanager
+def holding_requests(test_failed: Callable[[], bool]) -> Iterator[None]:
+    """
+    Keeps the tasks sent by named until the block ends. During teardown, stop_requests can cancel pending requests.
+    If the test failed, retrieves exceptions from completed requests before releasing the references, so that asyncio
+    does not report them during a later test.
+    """
+    global _held
+    held: set[asyncio.Task[Response]] = set()
+    _held = held
+    try:
+        yield
+    finally:
+        _held = None
+        if test_failed():
+            for task in held:
+                if task.done() and not task.cancelled():
+                    task.exception()
 
 
 async def stop_requests(state: Any) -> None:
@@ -53,7 +75,7 @@ async def stop_requests(state: Any) -> None:
     A test that passed must have left no request: one that did fails here. After a test that failed, its own failure
     says what went wrong. `state` is that of the `coalescing_state` fixture.
     """
-    left = [task for task in asyncio.all_tasks() if task in _sent]
+    left = [task for task in _held or () if not task.done()]
     for task in left:
         task.cancel()
     if left:  # each may first wait for a step that the test held, for as long as a step may take

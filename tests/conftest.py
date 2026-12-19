@@ -26,6 +26,7 @@ from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
 from idemptx.exceptions import install_exception_handlers
 
+from tests.coalescing_helpers import holding_requests
 from tests.helpers import STEP_TIMEOUT
 from tests.redis_compat import aclose_client, close_client
 
@@ -207,8 +208,9 @@ def coalescing_state(request, monkeypatch):
     Tracks the registries and flights of @coalesce during a test, and checks at its end that every flight was closed and
     unregistered exactly once, that no registry still holds a flight or a place, that no task that a request stopped
     waiting for is left, and that asyncio handed nothing to an event loop's exception handler (an exception never
-    retrieved, a callback that failed, such as one that set a Future twice, or a task destroyed while pending).
-    `test_failed()` says, once the body of the test has ended, whether it failed (see stop_requests).
+    retrieved, a callback that failed, such as one that set a Future twice, or a task destroyed while pending). Holds the
+    requests that `named` sends until then (see holding_requests). `test_failed()` says, once the body of the test has
+    ended, whether it failed (see stop_requests).
     """
     state = SimpleNamespace(registries=[], flights=[], unregistered=Counter(), loop_errors=[])
     state.test_failed = lambda: request.node.stash.get(TEST_FAILED, False)
@@ -238,7 +240,8 @@ def coalescing_state(request, monkeypatch):
     monkeypatch.setattr(coalescing._Registry, 'register', tracked_register)
     monkeypatch.setattr(coalescing._Registry, 'unregister', tracked_unregister)
     monkeypatch.setattr(asyncio.BaseEventLoop, 'call_exception_handler', recorded)
-    yield state
+    with holding_requests(state.test_failed):
+        yield state
     # A task left behind belongs to a loop that is closed now, and never ends: taken out before any check, it fails
     # this test only, whatever else does.
     left = set(decorator_module._abandoned_tasks)
