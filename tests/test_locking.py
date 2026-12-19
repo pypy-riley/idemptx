@@ -41,7 +41,7 @@ from idemptx import decorator as decorator_module
 from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
-from idemptx.exceptions import RequestInProgressException
+from idemptx.exceptions import RequestInProgressException, install_exception_handlers
 from idemptx.responses import dump_response, load_response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
@@ -51,6 +51,7 @@ from tests.locking_helpers import (
     ANYIO_CANCEL_SOURCES,
     CANCEL_SOURCES,
     DOCUMENTED_ACL_RULES,
+    EXPIRY_RESOLUTION,
     FAKE_REDIS_KINDS,
     REAL_REDIS_KINDS,
     REAL_REDIS_PROTOCOLS,
@@ -63,6 +64,7 @@ from tests.locking_helpers import (
     ScopeCancel,
     TaskCancel,
     backend_of_kind,
+    backend_time,
     build_app,
     build_sync_app,
     capture_leases,
@@ -73,9 +75,11 @@ from tests.locking_helpers import (
     lock_seconds_left,
     logged,
     redis_acl_user,
+    response_seconds_left,
     run_decorator_on_clock,
     running_heartbeats,
     send,
+    set_lock_seconds_left,
     status,
     time_limits_run_out_on_demand,
     watch_backend_calls,
@@ -214,6 +218,133 @@ async def test_concurrent_requests_with_same_key_run_handler_once(backend):
     assert handler.calls == 1
     assert [status(r) for r in responses] == ['new'] + ['hit'] * waiters
     assert all(r.json() == {'call': 1} for r in responses)
+
+
+# The request that a test sends first, and what a request with the same key changes of it: its body, its query, or one
+# of the credentials that the signature covers by default.
+FIRST_PAYMENT = {
+    'body': b'{"amount": 1}',
+    'query': 'currency=usd',
+    'authorization': 'Bearer alice',
+    'cookie': 'session=alice',
+}
+OTHER_CONTENT = {
+    'body': {'body': b'{"amount": 2}'},
+    'query': {'query': 'currency=eur'},
+    'authorization': {'authorization': 'Bearer mallory'},
+    'cookie': {'cookie': 'session=mallory'},
+}
+
+
+async def send_payment(client, **changes):
+    """
+    FIRST_PAYMENT with the Idempotency-Key 'shared', or that request with `changes`. Each request sends a Cookie header
+    of its own, so the cookie that a response sets never goes with the requests that follow.
+    """
+    payment = {**FIRST_PAYMENT, **changes}
+    headers = {
+        'Idempotency-Key': 'shared',
+        'Content-Type': 'application/json',
+        'Authorization': payment['authorization'],
+        'Cookie': payment['cookie'],
+    }
+    return await client.post(f'/pay?{payment["query"]}', content=payment['body'], headers=headers)
+
+
+async def response_to(request):
+    """The response to `request`, a coroutine, which must end within STEP_TIMEOUT."""
+    task = asyncio.ensure_future(request)
+    await ended(task)
+    return task.result()
+
+
+def receipt() -> JSONResponse:
+    response = JSONResponse({'paid_by': 'alice'}, status_code=201)
+    response.set_cookie('receipt', 'alice')
+    return response
+
+
+def assert_refused_without_the_first_response(first, other, retry) -> None:
+    """`other` got a 422 with nothing of the response to `first`, which a retry of `first` still gets."""
+    assert (first.status_code, status(first), first.json()) == (201, 'new', {'paid_by': 'alice'})
+    assert first.headers.get_list('set-cookie')
+    assert (other.status_code, other.json()) == (
+        422,
+        {'detail': 'Request payload does not match previous Idempotency-Key usage.'},
+    )
+    assert 'set-cookie' not in other.headers
+    assert (retry.status_code, status(retry), retry.content) == (201, 'hit', first.content)
+    assert retry.headers.get_list('set-cookie') == first.headers.get_list('set-cookie')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', OTHER_CONTENT)
+async def test_request_with_other_content_that_takes_the_lock_once_the_first_has_ended_gets_422(backend, changed):
+    hooked = HookedBackend(backend)
+    acquired = []
+    b_missed = asyncio.Event()
+    resume_b = asyncio.Event()
+
+    async def pause_first_lookup(info):
+        if info.index == 1:  # request B's first cache lookup: a miss
+            b_missed.set()
+            await wait_for(resume_b)
+
+    async def note_acquire(info):
+        acquired.append(info.result)
+
+    hooked.after.update(get=pause_first_lookup, acquire_lock=note_acquire)
+    handler = Handler()
+    handler.responses[1] = receipt()
+
+    async with client_for(build_app(hooked, handler, handlers=install_exception_handlers)) as client:
+        task_b = asyncio.create_task(send_payment(client, **OTHER_CONTENT[changed]))
+        try:
+            await wait_for(b_missed)
+            resp_a = await response_to(send_payment(client))  # A runs, stores its response and releases the lock
+        finally:
+            resume_b.set()  # B takes the lock that A released, and looks in the cache again under it
+        await ended(task_b)
+        retry_a = await response_to(send_payment(client))
+
+    assert acquired == [True, True]  # A's lock, then B's
+    assert_refused_without_the_first_response(resp_a, task_b.result(), retry_a)
+    assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changed', OTHER_CONTENT)
+async def test_request_with_other_content_that_waits_for_the_first_gets_422(backend, changed):
+    hooked = HookedBackend(backend)
+    acquired = []
+    b_refused = asyncio.Event()
+
+    async def note_acquire(info):
+        acquired.append(info.result)
+        if info.result is False:  # B found the lock that A holds: it waits for A
+            b_refused.set()
+
+    hooked.after['acquire_lock'] = note_acquire
+    handler = Handler()
+    gate = handler.block(1)
+    handler.responses[1] = receipt()
+    app = build_app(hooked, handler, handlers=install_exception_handlers, wait_timeout=STEP_TIMEOUT)
+
+    async with client_for(app) as client:
+        task_a = asyncio.create_task(send_payment(client))
+        await wait_for(handler.started[1])
+        task_b = asyncio.create_task(send_payment(client, **OTHER_CONTENT[changed]))
+        try:
+            await wait_for(b_refused)
+        finally:
+            gate.set()  # A stores its response, which B finds at its next look in the cache
+        await ended(task_a, task_b)
+        retry_a = await response_to(send_payment(client))
+
+    assert acquired[0] is True  # A's lock
+    assert set(acquired[1:]) == {False}  # B never took it
+    assert_refused_without_the_first_response(task_a.result(), task_b.result(), retry_a)
+    assert handler.calls == 1
 
 
 @pytest.mark.asyncio
@@ -490,6 +621,61 @@ async def test_refresh_lock_requires_live_owned_lock(lock_backend):
     assert 10 < await lock_seconds_left(lock_backend, 'k') <= 20
 
 
+# A lock_ttl long enough that the commands of a test take a small part of it.
+LONG_LOCK_TTL = 60
+# What a test leaves of a lock before a command that must not move its expiry: a command that did would give it more.
+LOCK_SECONDS_LEFT = 5
+
+
+async def lock_after(storage, command) -> tuple[bool, float, float]:
+    """
+    Sends `command()` to `storage`, and returns its result, the time the lock on 'k' has left after it, and the time
+    that went by on the backend's clock from before the command until that time left was read.
+    """
+    started = await backend_time(storage)
+    result = await resolve(command())
+    left = await lock_seconds_left(storage, 'k')
+    return result, left, await backend_time(storage) - started
+
+
+@pytest.mark.asyncio
+async def test_lock_lives_for_the_ttl_of_its_acquire_which_no_later_acquire_moves(lock_backend):
+    acquired, left, elapsed = await lock_after(
+        lock_backend, partial(lock_backend.acquire_lock, 'k', ttl=LONG_LOCK_TTL, token='a')
+    )
+    assert acquired is True
+    assert LONG_LOCK_TTL - elapsed - EXPIRY_RESOLUTION <= left <= LONG_LOCK_TTL
+
+    # Another request's acquire is refused, and the owner's acquire sent again succeeds: neither moves the expiry.
+    for token in ('b', 'a'):
+        await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
+        acquired, left, _ = await lock_after(
+            lock_backend, partial(lock_backend.acquire_lock, 'k', ttl=LONG_LOCK_TTL, token=token)
+        )
+        assert acquired is (token == 'a')
+        assert 0 < left <= LOCK_SECONDS_LEFT
+
+
+@pytest.mark.asyncio
+async def test_each_refresh_of_the_owner_gives_the_lock_its_whole_ttl_and_no_other_refresh_moves_it(lock_backend):
+    assert await resolve(lock_backend.acquire_lock('k', ttl=LONG_LOCK_TTL, token='a')) is True
+
+    for ttl in (LONG_LOCK_TTL, 2 * LONG_LOCK_TTL):
+        await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
+        refreshed, left, elapsed = await lock_after(
+            lock_backend, partial(lock_backend.refresh_lock, 'k', ttl=ttl, token='a')
+        )
+        assert refreshed is True
+        assert ttl - elapsed - EXPIRY_RESOLUTION <= left <= ttl
+
+    await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
+    refreshed, left, _ = await lock_after(
+        lock_backend, partial(lock_backend.refresh_lock, 'k', ttl=LONG_LOCK_TTL, token='b')
+    )
+    assert refreshed is False
+    assert 0 < left <= LOCK_SECONDS_LEFT
+
+
 @pytest.mark.asyncio
 async def test_expired_holder_cannot_release_lock_of_next_holder():
     clock = FakeClock()
@@ -660,6 +846,22 @@ async def test_commit_result_after_lapsed_lease_is_stored_if_nobody_claimed_the_
 
     assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=10, token='a')) is True
     assert await resolve(lock_backend.get('k')) == {'v': 'a'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lock', ['held', 'expired'])
+async def test_commit_result_stores_the_response_for_its_ttl_whether_its_lock_is_held_or_expired(lock_backend, lock):
+    key_ttl = 24 * 60 * 60
+    assert await resolve(lock_backend.acquire_lock('k', ttl=10, token='a')) is True
+    if lock == 'expired':
+        await force_expire_lock(lock_backend, 'k')  # and nobody claimed the key since
+
+    started = await backend_time(lock_backend)
+    assert await resolve(lock_backend.commit_result('k', {'v': 'a'}, ttl=key_ttl, token='a')) is True
+    left = await response_seconds_left(lock_backend, 'k')
+    elapsed = await backend_time(lock_backend) - started
+
+    assert key_ttl - elapsed - EXPIRY_RESOLUTION <= left <= key_ttl
 
 
 @pytest.mark.asyncio
@@ -3496,7 +3698,28 @@ async def test_response_is_replayed_for_one_hour_by_default():
 
 
 @pytest.mark.asyncio
-async def test_default_key_ttl_is_what_the_backend_stores(backend):
+@pytest.mark.parametrize(('key_ttl', 'shortly_before'), [(0.5, 0.375), (24 * 60 * 60, 24 * 60 * 60 - 1)])
+async def test_response_is_replayed_for_the_key_ttl_it_was_given(key_ttl, shortly_before):
+    clock = FakeClock()
+    handler = Handler()
+
+    async with client_for(build_app(ClockedMemoryBackend(clock), handler, key_ttl=key_ttl)) as client:
+        first = await send(client, 'custom-ttl')
+        clock.advance(shortly_before)
+        replay = await send(client, 'custom-ttl')
+        clock.advance(key_ttl - shortly_before)
+        after_key_ttl = await send(client, 'custom-ttl')
+
+    assert (status(first), status(replay), status(after_key_ttl)) == ('new', 'hit', 'new')
+    assert handler.calls == 2
+
+
+async def store_response(backend, key: str, **options) -> tuple[list, float, float]:
+    """
+    Sends a request with the Idempotency-Key `key` to an endpoint under @idempotent(backend, **options), and returns the
+    TTLs that the decorator stored its response with, the time that response has left, and the time that went by on
+    the backend's clock from before the request until that time left was read.
+    """
     hooked = HookedBackend(backend)
     ttls = []
 
@@ -3505,10 +3728,26 @@ async def test_default_key_ttl_is_what_the_backend_stores(backend):
 
     hooked.after['commit_result'] = record_ttl
 
-    async with client_for(build_app(hooked, Handler())) as client:
-        assert status(await send(client, 'stored-for-an-hour')) == 'new'
+    async with client_for(build_app(hooked, Handler(), **options)) as client:
+        started = await backend_time(backend)
+        assert status(await send(client, key)) == 'new'
+        left = await response_seconds_left(backend, decorator_module._storage_key('POST', '/pay', key))
+        elapsed = await backend_time(backend) - started
+    return ttls, left, elapsed
+
+
+@pytest.mark.asyncio
+async def test_default_key_ttl_is_what_the_backend_stores(backend):
+    ttls, left, elapsed = await store_response(backend, 'stored-for-an-hour')
 
     assert ttls == [3600]
-    if isinstance(backend, RedisBackend | AsyncRedisBackend):
-        cache_key = backend._key(decorator_module._storage_key('POST', '/pay', 'stored-for-an-hour'))
-        assert 3_590_000 < await resolve(backend.redis.pttl(cache_key)) <= 3_600_000
+    assert 3600 - elapsed - EXPIRY_RESOLUTION <= left <= 3600
+
+
+@pytest.mark.asyncio
+async def test_long_key_ttl_is_how_long_the_backend_keeps_the_response(backend):
+    key_ttl = 24 * 60 * 60
+    ttls, left, elapsed = await store_response(backend, 'stored-for-a-day', key_ttl=key_ttl)
+
+    assert ttls == [key_ttl]
+    assert key_ttl - elapsed - EXPIRY_RESOLUTION <= left <= key_ttl
