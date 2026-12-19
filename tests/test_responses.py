@@ -9,16 +9,16 @@ from typing import Annotated
 
 import pytest
 import pytest_asyncio
-from fastapi import BackgroundTasks, Depends, FastAPI, Request, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 from idemptx.decorator import _storage_key, idempotent
 from idemptx.exceptions import IdempotencyException, RequestInProgressException, install_exception_handlers
-from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
+from idemptx.responses import SUB_RESPONSE_PARAMETER, dump_response, expose_sub_response, load_response
 from pydantic import BaseModel, ConfigDict, Field
 
 from tests import future_annotations
-from tests.helpers import resolve
+from tests.helpers import client_for, resolve
 
 pytestmark = pytest.mark.asyncio
 
@@ -782,6 +782,58 @@ async def test_multiple_set_cookie_headers_are_replayed(client, calls):
     assert calls['cookies'] == 1
 
 
+# Headers in no order of their names, with two lines of one name apart from each other, and a Location.
+UNSORTED_HEADERS = [
+    (b'x-zebra', b'1'),
+    (b'set-cookie', b'first=1; Path=/'),
+    (b'location', b'/orders/1'),
+    (b'set-cookie', b'second=2; Path=/'),
+    (b'x-alpha', b'2'),
+]
+
+
+def created() -> Response:
+    """A 201 with UNSORTED_HEADERS, and the content-length that Response() set among them."""
+    response = Response(b'created', status_code=201)
+    response.raw_headers = [*UNSORTED_HEADERS[:2], *response.raw_headers, *UNSORTED_HEADERS[2:]]
+    return response
+
+
+async def test_loaded_response_has_the_stored_headers_in_their_order_and_its_content_length_last():
+    loaded = load_response(dump_response(created(), None))
+
+    assert (loaded.status_code, loaded.body) == (201, b'created')
+    assert loaded.raw_headers == [*UNSORTED_HEADERS, (b'content-length', b'7')]
+
+
+async def test_replayed_201_has_the_headers_of_the_first_response_in_their_order(backend, calls):
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.post('/orders')
+    @idempotent(storage_backend=backend)
+    async def create_order(request: Request):
+        calls['orders'] += 1
+        return created()
+
+    async with client_for(app) as client:
+        first, second = await post_twice(client, '/orders')
+
+    def headers_but(response, *names: str) -> list[tuple[str, str]]:
+        return [(name, value) for name, value in response.headers.multi_items() if name not in names]
+
+    assert (first.status_code, first.headers['X-Idempotency-Status']) == (201, 'new')
+    assert (second.status_code, second.headers['X-Idempotency-Status'], second.content) == (201, 'hit', b'created')
+    assert first.headers['location'] == '/orders/1'
+    # Header for header, but for its status, which says that it is a replay, and its content-length, which it computes
+    # again and puts after the headers that were stored.
+    assert headers_but(second, 'x-idempotency-status') == [
+        *headers_but(first, 'x-idempotency-status', 'content-length'),
+        ('content-length', '7'),
+    ]
+    assert calls['orders'] == 1
+
+
 async def test_custom_json_response_subclass_is_replayed_byte_for_byte(client, calls):
     first, second = await post_twice(client, '/pretty')
 
@@ -991,6 +1043,69 @@ async def test_cache_status_codes_is_configurable(client, calls):
     assert second.status_code == 400
     assert second.headers['X-Idempotency-Status'] == 'new'
     assert calls['only-2xx'] == 2
+
+
+CLIENT_ERRORS = pytest.mark.parametrize('status_code', [409, 422])
+# What cache_status_codes says of a status code: nothing (the default, which caches every status code but 5xx), that
+# it is cached, or that it is not.
+CACHE_STATUS_CODES = {
+    'default': lambda status_code: {},
+    'included': lambda status_code: {'cache_status_codes': (200, status_code)},
+    'excluded': lambda status_code: {'cache_status_codes': [code for code in range(100, 600) if code != status_code]},
+}
+
+
+def client_error_app(backend, calls: Counter, status_code: int, **options) -> FastAPI:
+    """An app whose endpoint returns a response with `status_code` at /returns, and raises an HTTPException at /raises."""
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.post('/returns')
+    @idempotent(storage_backend=backend, **options)
+    async def returns(request: Request):
+        calls['returns'] += 1
+        return JSONResponse({'calls': calls['returns']}, status_code=status_code)
+
+    @app.post('/raises')
+    @idempotent(storage_backend=backend, **options)
+    async def raises(request: Request):
+        calls['raises'] += 1
+        raise HTTPException(status_code, detail=f'call {calls["raises"]}')
+
+    return app
+
+
+@CLIENT_ERRORS
+@pytest.mark.parametrize('cache_status_codes', CACHE_STATUS_CODES)
+async def test_client_error_that_the_endpoint_returns_is_cached_unless_its_status_code_is_left_out(
+    backend, calls, status_code, cache_status_codes
+):
+    app = client_error_app(backend, calls, status_code, **CACHE_STATUS_CODES[cache_status_codes](status_code))
+    async with client_for(app) as client:
+        first, second = await post_twice(client, '/returns')
+
+    assert (first.status_code, first.json()) == (status_code, {'calls': 1})
+    if cache_status_codes == 'excluded':
+        assert (second.status_code, second.headers['X-Idempotency-Status']) == (status_code, 'new')
+        assert second.json() == {'calls': 2}
+        assert calls['returns'] == 2
+    else:
+        assert_replayed(first, second)
+        assert calls['returns'] == 1
+
+
+@CLIENT_ERRORS
+@pytest.mark.parametrize('cache_status_codes', ['default', 'included'])
+async def test_client_error_that_the_endpoint_raises_is_never_cached(backend, calls, status_code, cache_status_codes):
+    app = client_error_app(backend, calls, status_code, **CACHE_STATUS_CODES[cache_status_codes](status_code))
+    async with client_for(app) as client:
+        first, second = await post_twice(client, '/raises')
+
+    assert [(response.status_code, response.json()) for response in (first, second)] == [
+        (status_code, {'detail': 'call 1'}),
+        (status_code, {'detail': 'call 2'}),
+    ]
+    assert calls['raises'] == 2
 
 
 async def test_request_parameter_can_have_any_name(client, calls):
