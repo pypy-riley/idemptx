@@ -753,28 +753,39 @@ def test_sync_call_that_returns_once_its_event_loop_has_closed_ends_its_thread_a
     reported: list[str] = []
     loop = asyncio.new_event_loop()
     loop.set_exception_handler(lambda loop, context: reported.append(context['message']))
+    # A thread delivers its result to the event loop before it ends: one of an earlier test may still be ending.
+    before = set(own_threads())
+    held: list[threading.Event] = []
 
     async def start() -> tuple[Held, Any]:
         call = Held(outcome=kind and kind())
+        held.append(call.go)
         wait = asyncio.create_task(coalescing._run_in_own_thread(call, coalescing._coalesce_limiter()))
         await wait_for(call.started)
         return call, wait
-
-    call, wait = loop.run_until_complete(start())
-    loop.close()  # with the call in its thread, and a task that waits for it
-    (thread,) = own_threads()
-    call.go.set()
-    thread.join(STEP_TIMEOUT)
-    wait._log_destroy_pending = False  # a task of a closed loop: it can only be thrown away
-    del call, wait
-    gc.collect()
-    assert not thread.is_alive() and failed == [] and reported == []
 
     async def next_loop() -> int:
         assert coalescing._coalesce_limiter().borrowed_tokens == 0
         return await run_in_own_thread(lambda: 7)
 
-    assert asyncio.run(next_loop()) == 7
+    try:
+        call, wait = loop.run_until_complete(start())
+        loop.close()  # with the call in its thread, and a task that waits for it
+        (thread,) = set(own_threads()) - before
+        call.go.set()
+        thread.join(STEP_TIMEOUT)
+        wait._log_destroy_pending = False  # a task of a closed loop: it can only be thrown away
+        del call, wait
+        gc.collect()
+        assert not thread.is_alive() and failed == [] and reported == []
+        assert asyncio.run(next_loop()) == 7
+    finally:
+        for go in held:  # lets a call that the test left in its thread end
+            go.set()
+        started = set(own_threads()) - before
+        for thread in started:
+            thread.join(STEP_TIMEOUT)
+    assert not any(thread.is_alive() for thread in started)
 
 
 # ------------------------------------------------------------------------------------------------ two processes
