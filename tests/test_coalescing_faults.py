@@ -83,12 +83,6 @@ def generous_op_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
 
 
-@pytest_asyncio.fixture
-async def abandoned_tasks_checked() -> Any:
-    yield
-    await wait_for_abandoned_tasks()
-
-
 # ------------------------------------------------------------------------------------------------ the breaker
 
 
