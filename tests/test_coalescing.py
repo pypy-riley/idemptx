@@ -2058,7 +2058,8 @@ async def test_hand_out_that_outlives_its_time_limit_is_abandoned_and_changes_no
         await ended(a)
         await cancel.ended_cancelled(a)
         await wait_for(stopped)
-        assert (await b).json() == {'ran': 'b'}  # handed nothing: it ran the endpoint alone
+        await ended(b)
+        assert b.result().json() == {'ran': 'b'}  # handed nothing: it ran the endpoint alone
 
         c = named('c', lambda: client.get('/r'))  # the next flight with the same key
         await wait_for(gate_c.entered)
@@ -2068,7 +2069,8 @@ async def test_hand_out_that_outlives_its_time_limit_is_abandoned_and_changes_no
         await wait_for_abandoned_tasks()
         assert list(registry.flights.values()) == [successor] and dict(registry.slots) == {successor.key: 1}
         gate_c.open()
-        assert (await c).json() == {'ran': 'c'}
+        await ended(c)
+        assert c.result().json() == {'ran': 'c'}
     assert handler.calls == ['a', 'b', 'c']
     assert any('did not finish within 0.1s' in m for m in records_of(caplog, logging.WARNING))
 
