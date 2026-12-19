@@ -76,9 +76,16 @@ def install_test_handlers(app: FastAPI) -> None:
         return JSONResponse(status_code=409, content={'error': 'in_progress'})
 
 
-def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
+def build_app(
+    storage_backend, handler, *, paths=('/pay',), methods=('POST',), handlers=install_test_handlers, **options
+):
+    """
+    An app with `handler` under @idempotent(storage_backend, **options) at each of `paths`, whose exceptions the
+    handlers that `handlers(app)` registers answer: by default those of the tests, which answer a conflict with a 409,
+    or, with install_exception_handlers, those of idemptx, which answer it with a 422.
+    """
     app = FastAPI()
-    install_test_handlers(app)
+    handlers(app)
 
     @idempotent(storage_backend=storage_backend, **options)
     async def endpoint(request: Request):
@@ -286,6 +293,34 @@ async def lock_seconds_left(storage, key: str) -> float:
     if isinstance(storage, InMemoryBackend):
         return storage._locks[key][0] - storage._now()
     return await resolve(storage.redis.pttl(storage._lock_key(key))) / 1000
+
+
+async def response_seconds_left(storage, key: str) -> float:
+    """How long the response stored for `key` has left before it expires, as the backend sees it."""
+    if isinstance(storage, InMemoryBackend):
+        return storage._store[key][0] - storage._now()
+    return await resolve(storage.redis.pttl(storage._key(key))) / 1000
+
+
+async def set_lock_seconds_left(storage, key: str, seconds: float) -> None:
+    """Makes the lock on `key` expire `seconds` from now, as if time had passed, keeping its token."""
+    if isinstance(storage, InMemoryBackend):
+        storage._locks[key] = (storage._now() + seconds, storage._locks[key][1])
+    else:
+        assert await resolve(storage.redis.pexpire(storage._lock_key(key), round(seconds * 1000)))
+
+
+async def backend_time(storage) -> float:
+    """The time, in seconds, on the clock that the backend counts expiries with: Redis's TIME on Redis."""
+    if isinstance(storage, InMemoryBackend):
+        return storage._now()
+    seconds, microseconds = await resolve(storage.redis.time())
+    return seconds + microseconds / 1_000_000
+
+
+# Redis sets an expiry, and tells the time left before it, in whole milliseconds of its clock: the time left that it
+# reports may be short of the exact one by up to this much.
+EXPIRY_RESOLUTION = 0.001
 
 
 def write_waits_first(storage):

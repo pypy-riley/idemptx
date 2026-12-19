@@ -108,6 +108,23 @@ SCOPED_KEYS = [
         b'["POST", "/orders", "k", "[\\"user-v1\\", \\"42\\"]"]',
         'e342e250ab088167ec0959eb912f8d5bf042a8023c1a0637914995914feade34',
     ),
+    # The scope 'tenant-v1:acme' above in upper and in mixed case: a scope is used as it is, never folded to one case.
+    (
+        'POST',
+        '/payments',
+        'k',
+        'tenant-v1:ACME',
+        b'["POST", "/payments", "k", "tenant-v1:ACME"]',
+        '8e45bf39225f9642a29c35b3c286890635486d9aba593e79695b66f53802ed0a',
+    ),
+    (
+        'POST',
+        '/payments',
+        'k',
+        'tenant-v1:Acme',
+        b'["POST", "/payments", "k", "tenant-v1:Acme"]',
+        'f9650442a897bd8822c73dfc1a024f5796e5dadea95dc6e94fe8c792ed5cad6f',
+    ),
 ]
 
 
@@ -585,6 +602,29 @@ async def test_different_scopes_sent_concurrently_do_not_block_each_other(backen
     assert [status(r) for r in responses] == ['new', 'new']
     assert [r.json() for r in responses] == [{'paid_by': 'alice'}, {'paid_by': 'bob'}]
     assert runs == {'alice': 1, 'bob': 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ENDPOINT_KINDS)
+async def test_scopes_that_differ_only_in_case_are_different_scopes(backend, kind):
+    gates = Gates('alice', 'Alice')
+    app, runs = user_app(backend, kind, gates=gates)
+
+    async with client_for(app) as http:
+        async with Running(gates) as running:
+            lower = running.start(http.post('/pay', headers=headers('alice')))
+            mixed = running.start(http.post('/pay', headers=headers('Alice')))
+            # Both endpoints are running at the same time, with the same Idempotency-Key.
+            await wait_for_thread_event(gates.entered['alice'])
+            await wait_for_thread_event(gates.entered['Alice'])
+        responses = [lower.result(), mixed.result()]
+        async with Running(gates) as running:
+            retries = [running.start(http.post('/pay', headers=headers(user))) for user in ('alice', 'Alice')]
+        responses += [retry.result() for retry in retries]
+
+    assert [status(r) for r in responses] == ['new', 'new', 'hit', 'hit']
+    assert [r.json() for r in responses] == [{'paid_by': user} for user in ('alice', 'Alice', 'alice', 'Alice')]
+    assert runs == {'alice': 1, 'Alice': 1}
 
 
 @pytest.mark.asyncio
