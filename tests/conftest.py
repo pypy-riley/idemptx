@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import faulthandler
 import gc
 import logging
@@ -11,6 +12,7 @@ import time
 import uuid
 import warnings
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -203,10 +205,55 @@ def redis_server_url():
     if REDIS_URL:
         yield REDIS_URL
         return
+    with throwaway_redis_server() as url:
+        yield url
 
-    binary = shutil.which('redis-server')
-    if binary is None:
-        pytest.skip('redis-server not installed, and IDEMPTX_TEST_REDIS_URL not set')
+
+# How long the probe of a throwaway server waits after an attempt that got no answer, before the next.
+_PROBE_INTERVAL = 0.05
+
+
+def _answers(port: int, within: float) -> bool:
+    """Try one PING on a new connection, sharing the time left between the connection, write and all reads."""
+    deadline = time.monotonic() + within
+    expected = b'+PONG\r\n'
+    try:
+        with socket.socket() as sock:
+            sock.settimeout(max(0.0, deadline - time.monotonic()))
+            sock.connect(('127.0.0.1', port))
+            sock.settimeout(max(0.0, deadline - time.monotonic()))
+            sock.sendall(b'*1\r\n$4\r\nPING\r\n')
+            while expected:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                sock.settimeout(left)
+                part = sock.recv(len(expected))
+                if not part or not expected.startswith(part):
+                    return False
+                expected = expected[len(part) :]
+            return time.monotonic() <= deadline
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def throwaway_redis_server(server: list[str] | None = None, *, timeout: float = STEP_TIMEOUT) -> Iterator[str]:
+    """
+    Starts `server`, redis-server by default, with the options of a throwaway server on a free port of 127.0.0.1, under
+    tests.redis_parent, which stops it once its stdin reaches its end: when this closes that stdin on exit, or when no
+    process holds the other end any more, as once this process has ended. Yields the server's URL once it answers a
+    PING, and stops it on exit.
+
+    Skips when there is no redis-server or no port to bind, once the server is seen to have exited, and once `timeout`
+    seconds have passed without an answer. Each attempt uses the time left for one connection and PING. The answer
+    counts only if the parent has not been seen to exit and the deadline has not passed.
+    """
+    if server is None:
+        binary = shutil.which('redis-server')
+        if binary is None:
+            pytest.skip('redis-server not installed, and IDEMPTX_TEST_REDIS_URL not set')
+        server = [binary]
 
     port = _free_port()
     process = subprocess.Popen(
@@ -214,7 +261,7 @@ def redis_server_url():
             sys.executable,
             '-m',
             'tests.redis_parent',
-            binary,
+            *server,
             '--port',
             str(port),
             '--bind',
@@ -229,24 +276,25 @@ def redis_server_url():
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    client = redis.Redis(host='127.0.0.1', port=port)
-    deadline = time.monotonic() + STEP_TIMEOUT
+    late = f'could not start redis-server: it did not answer within {timeout} seconds'
+    deadline = time.monotonic() + timeout
     try:
         while True:
-            try:
-                client.ping()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                pytest.skip(late)
+            answered = _answers(port, left)
+            if process.poll() is not None:
+                pytest.skip('could not start redis-server: it exited')
+            if time.monotonic() > deadline:
+                pytest.skip(late)
+            if answered:
                 break
-            except redis.ConnectionError:
-                if process.poll() is not None or time.monotonic() > deadline:
-                    pytest.skip('could not start redis-server')
-                time.sleep(0.05)
+            time.sleep(min(_PROBE_INTERVAL, max(0.0, deadline - time.monotonic())))
         yield f'redis://127.0.0.1:{port}/0'
     finally:
-        try:
-            close_client(client)
-        finally:
-            process.stdin.close()
-            process.wait(2 * STEP_TIMEOUT)
+        process.stdin.close()
+        process.wait(2 * STEP_TIMEOUT)
 
 
 @pytest.fixture

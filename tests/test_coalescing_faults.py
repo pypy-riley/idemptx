@@ -1474,7 +1474,7 @@ async def test_heartbeat_that_goes_on_once_its_flight_closed_sends_nothing(
 
 @pytest.mark.asyncio
 async def test_heartbeat_stopped_while_a_refresh_runs_ends_with_that_stop(
-    shared: Shared, coalescing_state: Any
+    shared: Shared, monkeypatch: pytest.MonkeyPatch, coalescing_state: Any
 ) -> None:
     handler = Handler('async')
     (a,) = processes(shared, handler, count=1)
@@ -1485,11 +1485,36 @@ async def test_heartbeat_stopped_while_a_refresh_runs_ends_with_that_stop(
     await beats.holding()
     beats.release()
     await wait_for(refresh.entered)
-    handler.gates['a1'].open()
-    await ended(a1)
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(heartbeat.task, STEP_TIMEOUT)
-    refresh.open()
+    # Let the shielded wait for this refresh run out while the call is still held. Its reaper runs later.
+    (call,) = heartbeat.state.calls
+    shielded = coalescing._wait_shielded
+    loop = asyncio.get_running_loop()
+    later = loop.call_later
+    timers = []
+
+    def schedule(delay: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        if callback == call._reap:
+            timers.append((delay, callback))
+            delay = 2 * STEP_TIMEOUT
+        return later(delay, callback, *args, **kwargs)
+
+    async def expire(task: Any, timeout: float | None = None) -> Any:
+        return await shielded(task, 0 if task is call.work.task else timeout)
+
+    monkeypatch.setattr(loop, 'call_later', schedule)
+    monkeypatch.setattr(coalescing, '_wait_shielded', expire)
+    try:
+        handler.gates['a1'].open()
+        await ended(a1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(heartbeat.task, STEP_TIMEOUT)
+        if shared.is_async:
+            assert not call.work.task.done() and not call.work.state.stopped
+            assert timers == [(coalescing._REAP_AFTER, call._reap)]
+            timers[0][1]()
+            assert call.work.state.stopped
+    finally:
+        refresh.open()
     await wait_for_abandoned_tasks()
     assert a.sent('refresh') == ['stopped']
 
@@ -1757,8 +1782,33 @@ async def test_request_that_joins_a_generation_that_the_acl_kept_from_closing_ne
                 real.admin.delete(name)
         await ran_itself(late, c1)
         assert c1.result().json() == {'ran': 'c1'} and late.sent('poll')[-1] == 'lost'
+
+        if where == 'same-process':
+            # b1 follows c1. Reduce the remaining lease before POLL so an accidental renewal is observable even
+            # when CLAIM and POLL run in the same millisecond. Only the test may move this expiry.
+            (active,) = (key for key in real.admin.keys(f'{real.prefix}coalesce:*') if key_kind(key) == 'active')
+            expiries = []
+
+            def before_poll() -> None:
+                assert real.admin.pexpire(active, 1500)
+                expiries.append(real.admin.execute_command('PEXPIRETIME', active))
+
+            def after_poll() -> None:
+                expiries.append(real.admin.execute_command('PEXPIRETIME', active))
+                for name in real.admin.keys(f'{real.prefix}coalesce:*'):
+                    if key_kind(name) in ('active', 'joined'):
+                        real.admin.delete(name)
+
+            b.on_reply('claim', 'follower', before_poll)
+            b.on_reply('poll', 'pending', after_poll)
         await ran_itself(b, b1)
         assert b1.result().json() == {'ran': 'b1'} and sorted(handler.calls) == ['a1', 'b1', 'c1']
+        if where == 'same-process':
+            assert len(expiries) == 2 and expiries[0] > 0 and expiries[0] == expiries[1]
+            assert b.sent('poll') == ['lost', 'pending', 'lost']
+            assert b.sent('claim') == ['follower', 'follower', 'owner']
+        else:
+            assert b.sent('poll') == ['lost'] and b.sent('claim') == ['follower', 'owner']
         await wait_for_abandoned_tasks()
 
 
