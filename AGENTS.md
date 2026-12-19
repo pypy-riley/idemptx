@@ -145,8 +145,10 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   left, once, the tasks that idemptx made for the request included, also after one of the other two. `CANCEL_SOURCES` in
   `tests/locking_helpers.py` provides the first two, `tests/loop_shutdown_helpers.py` the third, with a real
   `asyncio.run` (see "Shutdown of the event loop" below). Code that keeps going after catching a cancellation must wait
-  inside `anyio.CancelScope(shield=True)` and re-raise the exception it caught, not a new `CancelledError`, which
-  anyio 4 does not let its scope catch. After the shield, it takes the cancellation that an anyio scope has pending
+  inside `anyio.CancelScope(shield=True)` and re-raise the exception it caught. On asyncio, AnyIO follows
+  the `__context__` chain of `CancelledError` exceptions and can recognize a replacement exception
+  if that chain leads back to the scope's cancellation. A fresh exception without that connection
+  can escape the scope. After the shield, it takes the cancellation that an anyio scope has pending
   (`_take_pending_cancellation` in `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it,
   and the request may never reach one. A wait with a time limit waits for a task of its own with
   `asyncio.wait(..., timeout=...)`, not `asyncio.wait_for`, which waits for the cancelled work to finish:
@@ -155,8 +157,8 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   `_call_backend`: a sync call keeps its worker thread and its token of the backend limiter until it returns
   (`_run_in_backend_thread`), whereas cancelling a task that waits in `anyio.to_thread.run_sync` gives the token back
   while the thread still runs. The tokens come from `_BackendLimiter`, first come, first served, not from anyio's
-  `CapacityLimiter`, which in anyio 3 can lose a token handed to a call cancelled at that moment, or let another call
-  take it. A plain-function `key_scope` runs the same way, with a `_BackendLimiter` of its own
+  `CapacityLimiter`, which in anyio 4.10 lets a call that asks for a token as it is given back take it before the call
+  that waited for it. A plain-function `key_scope` runs the same way, with a `_BackendLimiter` of its own
   (`_run_key_scope_in_thread`). Run work that makes backend calls and that the request may stop in a `_Detached` task,
   and stop it with `_Detached.stop` (`_abandon` when the request stops waiting for it): `Task.cancel()` alone lets a
   worker thread start a call before the task sees the cancellation.
@@ -238,7 +240,7 @@ that prove them under concurrency:
   not `request.headers`, which finds lowercase names only. With `@idempotent` above `@coalesce`, `@idempotent`, which
   finds the key whatever the case of its name too, calls the endpoint itself for a request with a non-empty key
   (`call_raw`), and the tests of `@idempotent` stay as they are.
-- A request cancelled before the endpoint starts never starts it, and hands its role on for free. anyio 4 does not
+- A request cancelled before the endpoint starts never starts it, and hands its role on for free. anyio does not
   cancel a task whose wait is already over: it delivers the cancellation of a scope at the next await that checks for
   it, so `_drive` and `direct` take it right before the endpoint starts (`checkpoint_if_cancelled`). Test it by
   cancelling the moment what the request waits for is done, with a done callback (`cancel_once_settled` in

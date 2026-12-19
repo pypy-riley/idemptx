@@ -40,7 +40,6 @@ import collections
 import contextlib
 import enum
 import hashlib
-import itertools
 import logging
 import math
 import numbers
@@ -239,9 +238,6 @@ _UNSHARED_WARNINGS = {
     'set_cookie': 'it returned a response that sets a cookie, which is never shared',
     'private': 'it returned a response with Cache-Control: private, which public=True never shares',
 }
-
-# Names for the RunVar of each decorated endpoint: anyio 3 stores a RunVar's value under its name.
-_registry_ids = itertools.count()
 
 
 @dataclass(frozen=True)
@@ -901,7 +897,8 @@ class _Coalescer:
         self.key_func_name = key_scope_name(settings.key_func)
         self.hooks = _Hooks()
         self.sub_response_parameter: str | None = None
-        self.registries: RunVar[_Registry] = RunVar(f'idemptx_coalesce_registry_{next(_registry_ids)}')
+        # A RunVar of its own: a RunVar holds its value under the RunVar itself, whatever its name.
+        self.registries: RunVar[_Registry] = RunVar('idemptx_coalesce_registry')
         self.warned: set[str] = set()
         # Redis: the operations on the backend, the namespace as it goes into digests, the identity of each route (see
         # _route_identity), and the largest payload this endpoint reads.
@@ -1188,7 +1185,7 @@ class _Coalescer:
         starts, it hands the drive role on, with the state of the flight, and runs the endpoint alone.
 
         A request cancelled before the endpoint starts hands the drive role on, for free, and lets the cancellation go
-        on. anyio 4 does not cancel a task whose wait is already over, such as for its body, its turn or the flight
+        on. anyio does not cancel a task whose wait is already over, such as for its body, its turn or the flight
         before it: it delivers the cancellation of its scope at the next await that checks for it, which is taken at the
         top of each step, right before the endpoint starts, and in `direct`. A claim or poll that was sent when the
         cancellation came sends nothing more, but its reply is waited for, shielded, and applied to the flight first
@@ -2324,7 +2321,7 @@ class _RedisOps:
         and which the adapter sends only if the operation's budget, the same for every step, lets it (see _OpBudget):
         the adapter never goes on to the next step itself. A request that was cancelled, by Task.cancel() or by an anyio
         cancel scope, starts no step from then on, even while the cancellation has not reached it yet: asyncio raises it
-        where the request waits for the reply of a step, and anyio 4, which does not cancel a task whose wait is already
+        where the request waits for the reply of a step, and anyio, which does not cancel a task whose wait is already
         over, at the await that checks for it before each step (see _take_pending_cancellation). The reply to a command
         sent already is still waited for, and applied. `on_cancelled` is called once, the moment the cancellation is
         seen: where the reply of a step is waited for, or where a pending one is taken. This is about the operations of
@@ -2480,7 +2477,7 @@ def _thread_context() -> Context:
 def _deliver(call: _BackendCall, returned: 'asyncio.Future[_ThreadOutcome]') -> None:
     """
     Runs `call`, in its thread, and has the event loop settle `returned` with what it came to. An exception is handed
-    over as a value, never set on the Future: some of the supported versions of Python, such as 3.10, refuse a
+    over as a value, never set on the Future: some of the supported versions of Python, such as 3.11, refuse a
     StopIteration there (the Future would never be done), and nobody may be left to retrieve it, once the loop has
     closed, say, so that asyncio would report it.
     """
@@ -2665,16 +2662,16 @@ _CONSTRAINTS = frozenset(
     ('annotated_types', name) for name in ('Gt', 'Ge', 'Lt', 'Le', 'Interval', 'MultipleOf', 'MinLen', 'MaxLen', 'Len')
 )
 _FIELD_INFO = ('pydantic.fields', 'FieldInfo')
-# What a FieldInfo holds as its default when it has none: in Pydantic 2, then in Pydantic 1.
-_UNDEFINED = frozenset(
-    {('pydantic_core._pydantic_core', 'PydanticUndefinedType'), ('pydantic.fields', 'UndefinedType')}
-)
+# What a FieldInfo holds as its default when it has none, by the module and qualified name of its class.
+_UNDEFINED = ('pydantic_core._pydantic_core', 'PydanticUndefinedType')
 _MISSING = object()
 
 
-# The generic model of Pydantic 1, and of pydantic.v1 in Pydantic 2: the models it makes for arguments, such as
-# Page[Item], are told apart by their names only, which the arguments may share, or which __concrete_name__ gives them,
-# and it puts them in the module that asked for them under such names, in the order they were asked for.
+# The generic model of pydantic.v1, which Pydantic 2 still has: FastAPI refuses a model of pydantic.v1 as a response
+# model, but not inside a dict, Annotated or a generic model of Pydantic 2, say. The models it makes for arguments, such
+# as Page[Item], are told apart by their names only, which the arguments may share, or which __concrete_name__ gives
+# them, and it puts them in the module that asked for them under such names, in the order they were asked for.
+# A model made with create_model can also supply either base name. Keep both names local for route identity.
 _GENERIC_MODELS_V1 = frozenset({('pydantic.generics', 'GenericModel'), ('pydantic.v1.generics', 'GenericModel')})
 
 
@@ -2686,12 +2683,12 @@ def _type_ident(value: object, classes: list[type]) -> list[Any]:
     arguments, such as Page[Item], whose name holds the names of the arguments only: then as that model and those
     arguments, each in turn; a generic alias (list[Item], Item | None, a generic class with its arguments) as its origin
     and its arguments, each in turn, the values of a Literal as such, and Annotated as its type and its metadata (see
-    _metadata_ident). On Python 3.10, list[Item] is also an instance of type. Each class named by its name is added to
-    `classes`.
+    _metadata_ident). Each class named by its name is added to `classes`.
 
     Raises _Unstable for anything else, which another type may share the name or the repr of: a type variable, a
     reference by name, a type alias (of typing or typing_extensions), a class that its module does not hold under its
-    name (see _found_by_name), a generic model of Pydantic 1, or metadata that is not known to be a value only.
+    name (see _found_by_name), a generic model of pydantic.v1 (see _GENERIC_MODELS_V1), or metadata that is not known
+    to be a value only.
     """
     for form, name in _SPECIAL_FORMS:
         if value is form:
@@ -2785,7 +2782,7 @@ def _field_value(slot: str, value: object, classes: list[type]) -> list[Any]:
     """
     if value is _MISSING:
         raise _Unstable
-    if (type(value).__module__, type(value).__qualname__) in _UNDEFINED:
+    if (type(value).__module__, type(value).__qualname__) == _UNDEFINED:
         return ['undefined']
     if slot == 'annotation':
         return _type_ident(value, classes)

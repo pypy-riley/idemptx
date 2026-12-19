@@ -28,11 +28,6 @@ CACHE_FORMAT_VERSION = 2
 # Every status code except 5xx: server errors are usually transient, so a retry should run again.
 DEFAULT_CACHE_STATUS_CODES: Container[int] = range(100, 500)
 
-_SERIALIZE_RESPONSE_PARAMS = frozenset(inspect.signature(serialize_response).parameters)
-# FastAPI versions whose serialize_response() accepts `dump_json` serialize a response_model straight to JSON bytes
-# with Pydantic (honoring e.g. `ser_json_inf_nan`) when the route keeps the default response_class.
-_SUPPORTS_DUMP_JSON = 'dump_json' in _SERIALIZE_RESPONSE_PARAMS
-
 
 # Keyword-only parameter added to the endpoint's signature, as FastAPI sees it, when the endpoint does not declare a
 # `Response` parameter itself: FastAPI then injects its temporary response, the one its dependencies share, so that
@@ -115,24 +110,21 @@ def _matching_route(request: Request, endpoint: Any) -> APIRoute | None:
     return None
 
 
-async def _serialize_for_route(route: APIRoute, field: Any, result: Any, *, dump_json: bool) -> Any:
+async def _serialize_for_route(route: APIRoute, result: Any, *, dump_json: bool) -> Any:
     """
     Validate and filter `result` with the route's response_model settings, using FastAPI's own serializer.
     """
-    options = {
-        'field': field,
-        'response_content': result,
-        'include': route.response_model_include,
-        'exclude': route.response_model_exclude,
-        'by_alias': route.response_model_by_alias,
-        'exclude_unset': route.response_model_exclude_unset,
-        'exclude_defaults': route.response_model_exclude_defaults,
-        'exclude_none': route.response_model_exclude_none,
-        'is_coroutine': True,
-        'dump_json': dump_json,
-    }
     return await serialize_response(
-        **{name: value for name, value in options.items() if name in _SERIALIZE_RESPONSE_PARAMS}
+        field=route.response_field,
+        response_content=result,
+        include=route.response_model_include,
+        exclude=route.response_model_exclude,
+        by_alias=route.response_model_by_alias,
+        exclude_unset=route.response_model_exclude_unset,
+        exclude_defaults=route.response_model_exclude_defaults,
+        exclude_none=route.response_model_exclude_none,
+        is_coroutine=True,
+        dump_json=dump_json,
     )
 
 
@@ -144,8 +136,8 @@ async def render_response(result: Any, *, request: Request, endpoint: Any, sub_r
     FastAPI's request handler does it: with the matched route's response_model (and its include/exclude/by_alias
     options), response_class and status_code, plus the status code and headers set on FastAPI's temporary `Response`
     (`sub_response`, shared by the endpoint and its dependencies). Like FastAPI, a response_model on a route with the
-    default response_class is dumped to JSON bytes by Pydantic when the installed FastAPI does so. Without a matching
-    route the value is rendered with `jsonable_encoder` into a `JSONResponse`.
+    default response_class is dumped to JSON bytes by Pydantic. Without a matching route the value is rendered with
+    `jsonable_encoder` into a `JSONResponse`.
     """
     if isinstance(result, Response):
         return result
@@ -157,12 +149,11 @@ async def render_response(result: Any, *, request: Request, endpoint: Any, sub_r
         content = jsonable_encoder(result)
         response_class: type[Response] = JSONResponse
     else:
-        field = getattr(route, 'secure_cloned_response_field', None) or getattr(route, 'response_field', None)
         response_class = route.response_class
-        dump_json = _SUPPORTS_DUMP_JSON and field is not None and isinstance(response_class, DefaultPlaceholder)
+        dump_json = route.response_field is not None and isinstance(response_class, DefaultPlaceholder)
         if isinstance(response_class, DefaultPlaceholder):
             response_class = response_class.value
-        content = await _serialize_for_route(route, field, result, dump_json=dump_json)
+        content = await _serialize_for_route(route, result, dump_json=dump_json)
         status_code = route.status_code
 
     if sub_response is not None and sub_response.status_code:

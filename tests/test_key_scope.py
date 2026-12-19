@@ -1617,9 +1617,8 @@ class TakesTheRequestAndAnOption:
         return f'user-v1:{option}'
 
 
-# A __call__ that is not a plain function: Python 3.10's inspect.signature() says that each of these takes nothing.
-# idemptx goes by their code there, as on every version: those that take the Request alone are accepted, and those
-# that take an option too are refused, on every version.
+# A __call__ that is not a plain function: idemptx goes by its code, so those that take the Request alone are accepted,
+# and those that take an option too are refused.
 class CallIsAClassMethod:
     @classmethod
     def __call__(cls, request: Request) -> str:
@@ -1745,10 +1744,6 @@ class PartialOverridingItsCallWithAnUnreadableSignature(PartialOverridingItsCall
 
 class CallIsAStaticOverridingPartial:
     __call__ = staticmethod(PartialOverridingItsCall(user_scope))
-
-
-# A builtin written in C that calls what it gets: operator.call from Python 3.11, the same through a context before.
-CALL = getattr(operator, 'call', contextvars.Context().run)
 
 
 class PartialSubclass(partial):
@@ -2441,8 +2436,8 @@ class CallIsABuiltin:
 
 
 # Builtins written in C that call what they get, and what they are given: idemptx refuses them whatever they get, rather
-# than guess how they call it. Context.run on every version, and operator.call from Python 3.11.
-FORWARDERS = {'context-run': contextvars.copy_context().run, 'operator-call': CALL}
+# than guess how they call it.
+FORWARDERS = {'context-run': contextvars.copy_context().run, 'operator-call': operator.call}
 FORWARDED = {
     'function-taking-the-request': ((user_scope,), {}),
     'function-taking-fewer': ((scope_taking_one_argument, 'v1'), {}),  # would call it with 'v1' and the Request
@@ -2450,7 +2445,7 @@ FORWARDED = {
     'keyword': ((scope_with_keyword_only_prefix,), {'prefix': 'v1:'}),
     'header-default': ((scope_with_header_default,), {}),
     'partial-binding-header': ((partial(scope_taking_user_first, Header()),), {}),
-    'forwarder': ((CALL, user_scope), {}),
+    'forwarder': ((operator.call, user_scope), {}),
 }
 
 
@@ -2498,7 +2493,9 @@ def test_builtins_and_other_callables_written_in_c_are_refused(make_value):
 @pytest.mark.asyncio
 async def test_closure_that_makes_the_call_of_a_forwarding_builtin_is_accepted():
     """The way to call a function through a builtin: a closure, whose code is read, and runs."""
-    app, runs = user_app(InMemoryBackend(), 'async', key_scope=lambda request: CALL(scope_with_prefix, request, 'v2-'))
+    app, runs = user_app(
+        InMemoryBackend(), 'async', key_scope=lambda request: operator.call(scope_with_prefix, request, 'v2-')
+    )
 
     async with client_for(app) as http:
         response = await http.post('/pay', headers=headers('alice'))
@@ -3120,7 +3117,7 @@ def test_markers_idemptx_refuses_are_the_classes_fastapi_resolves():
 
 
 # Type aliases of the type statement (PEP 695), which needs Python 3.12: compiled from this source, so that this module
-# still compiles on Python 3.10 and 3.11.
+# still compiles on Python 3.11.
 TYPE_STATEMENT_SCOPES = """
 type HeaderAlias = Annotated[str, Header()]
 type DependsAlias = Annotated[str, Depends(authenticate)]
