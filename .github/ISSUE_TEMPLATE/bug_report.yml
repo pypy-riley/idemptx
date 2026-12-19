@@ -18,7 +18,7 @@ body:
     id: idemptx-version
     attributes:
       label: idemptx version
-      placeholder: '0.5.3'
+      placeholder: '0.6.0'
     validations:
       required: true
   - type: input
@@ -32,7 +32,7 @@ body:
     id: fastapi-version
     attributes:
       label: FastAPI version
-      placeholder: '0.115.6'
+      placeholder: '0.130.0'
     validations:
       required: true
   - type: input
