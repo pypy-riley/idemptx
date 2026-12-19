@@ -318,13 +318,21 @@ async def test_request_with_other_content_that_waits_for_the_first_gets_422(back
     hooked = HookedBackend(backend)
     acquired = []
     b_refused = asyncio.Event()
+    a_committed = asyncio.Event()
 
     async def note_acquire(info):
         acquired.append(info.result)
         if info.result is False:  # B found the lock that A holds: it waits for A
             b_refused.set()
+            # B looks in the cache again only once A has stored its response, so it finds the response there and never
+            # finds the lock free instead, whatever the order in which the two requests are run.
+            await wait_for(a_committed)
 
-    hooked.after['acquire_lock'] = note_acquire
+    async def note_commit(info):
+        if info.result:
+            a_committed.set()
+
+    hooked.after.update(acquire_lock=note_acquire, commit_result=note_commit)
     handler = Handler()
     gate = handler.block(1)
     handler.responses[1] = receipt()
@@ -627,15 +635,24 @@ LONG_LOCK_TTL = 60
 LOCK_SECONDS_LEFT = 5
 
 
-async def lock_after(storage, command) -> tuple[bool, float, float]:
+async def lock_after(storage, command, *, seconds_left: float | None = None) -> tuple[bool, float, float]:
     """
-    Sends `command()` to `storage`, and returns its result, the time the lock on 'k' has left after it, and the time
-    that went by on the backend's clock from before the command until that time left was read.
+    Sends `command()` to `storage`, once the lock on 'k' was set to expire `seconds_left` from now if given, and returns
+    its result, the time the lock has left after it, and the time that went by on the backend's clock from before the
+    lock was set, or else before the command, until that time left was read.
     """
     started = await backend_time(storage)
+    if seconds_left is not None:
+        await set_lock_seconds_left(storage, 'k', seconds_left)
     result = await resolve(command())
     left = await lock_seconds_left(storage, 'k')
     return result, left, await backend_time(storage) - started
+
+
+def assert_expiry_kept(left: float, elapsed: float) -> None:
+    """A lock set to expire LOCK_SECONDS_LEFT from now has `left`, `elapsed` seconds later: its expiry did not move."""
+    assert 0 < left <= LOCK_SECONDS_LEFT
+    assert LOCK_SECONDS_LEFT - elapsed - EXPIRY_RESOLUTION <= left
 
 
 @pytest.mark.asyncio
@@ -648,12 +665,13 @@ async def test_lock_lives_for_the_ttl_of_its_acquire_which_no_later_acquire_move
 
     # Another request's acquire is refused, and the owner's acquire sent again succeeds: neither moves the expiry.
     for token in ('b', 'a'):
-        await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
-        acquired, left, _ = await lock_after(
-            lock_backend, partial(lock_backend.acquire_lock, 'k', ttl=LONG_LOCK_TTL, token=token)
+        acquired, left, elapsed = await lock_after(
+            lock_backend,
+            partial(lock_backend.acquire_lock, 'k', ttl=LONG_LOCK_TTL, token=token),
+            seconds_left=LOCK_SECONDS_LEFT,
         )
         assert acquired is (token == 'a')
-        assert 0 < left <= LOCK_SECONDS_LEFT
+        assert_expiry_kept(left, elapsed)
 
 
 @pytest.mark.asyncio
@@ -661,19 +679,19 @@ async def test_each_refresh_of_the_owner_gives_the_lock_its_whole_ttl_and_no_oth
     assert await resolve(lock_backend.acquire_lock('k', ttl=LONG_LOCK_TTL, token='a')) is True
 
     for ttl in (LONG_LOCK_TTL, 2 * LONG_LOCK_TTL):
-        await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
         refreshed, left, elapsed = await lock_after(
-            lock_backend, partial(lock_backend.refresh_lock, 'k', ttl=ttl, token='a')
+            lock_backend, partial(lock_backend.refresh_lock, 'k', ttl=ttl, token='a'), seconds_left=LOCK_SECONDS_LEFT
         )
         assert refreshed is True
         assert ttl - elapsed - EXPIRY_RESOLUTION <= left <= ttl
 
-    await set_lock_seconds_left(lock_backend, 'k', LOCK_SECONDS_LEFT)
-    refreshed, left, _ = await lock_after(
-        lock_backend, partial(lock_backend.refresh_lock, 'k', ttl=LONG_LOCK_TTL, token='b')
+    refreshed, left, elapsed = await lock_after(
+        lock_backend,
+        partial(lock_backend.refresh_lock, 'k', ttl=LONG_LOCK_TTL, token='b'),
+        seconds_left=LOCK_SECONDS_LEFT,
     )
     assert refreshed is False
-    assert 0 < left <= LOCK_SECONDS_LEFT
+    assert_expiry_kept(left, elapsed)
 
 
 @pytest.mark.asyncio
@@ -3704,11 +3722,11 @@ async def test_response_is_replayed_for_the_key_ttl_it_was_given(key_ttl, shortl
     handler = Handler()
 
     async with client_for(build_app(ClockedMemoryBackend(clock), handler, key_ttl=key_ttl)) as client:
-        first = await send(client, 'custom-ttl')
+        first = await response_to(send(client, 'custom-ttl'))
         clock.advance(shortly_before)
-        replay = await send(client, 'custom-ttl')
+        replay = await response_to(send(client, 'custom-ttl'))
         clock.advance(key_ttl - shortly_before)
-        after_key_ttl = await send(client, 'custom-ttl')
+        after_key_ttl = await response_to(send(client, 'custom-ttl'))
 
     assert (status(first), status(replay), status(after_key_ttl)) == ('new', 'hit', 'new')
     assert handler.calls == 2
@@ -3730,7 +3748,7 @@ async def store_response(backend, key: str, **options) -> tuple[list, float, flo
 
     async with client_for(build_app(hooked, Handler(), **options)) as client:
         started = await backend_time(backend)
-        assert status(await send(client, key)) == 'new'
+        assert status(await response_to(send(client, key))) == 'new'
         left = await response_seconds_left(backend, decorator_module._storage_key('POST', '/pay', key))
         elapsed = await backend_time(backend) - started
     return ttls, left, elapsed

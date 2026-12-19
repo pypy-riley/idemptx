@@ -14,6 +14,8 @@ from idemptx import (
     install_exception_handlers,
 )
 
+from tests.helpers import STEP_TIMEOUT
+
 
 def make_app(backend, release: asyncio.Event | None = None, entered: asyncio.Event | None = None) -> FastAPI:
     """An app that relies on install_exception_handlers only: no handler is registered by hand."""
@@ -106,7 +108,7 @@ async def test_retry_after_given_to_the_exception_takes_precedence_over_the_defa
     async def default():
         raise RequestInProgressException()
 
-    async with make_client(app) as client:
+    async with make_client(app) as client, asyncio.timeout(STEP_TIMEOUT):
         responses = [await client.post('/given'), await client.post('/default')]
 
     assert [(response.status_code, response.headers['Retry-After']) for response in responses] == [

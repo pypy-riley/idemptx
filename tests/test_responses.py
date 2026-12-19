@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import inspect
 import json
@@ -18,7 +19,7 @@ from idemptx.responses import SUB_RESPONSE_PARAMETER, dump_response, expose_sub_
 from pydantic import BaseModel, ConfigDict, Field
 
 from tests import future_annotations
-from tests.helpers import client_for, resolve
+from tests.helpers import STEP_TIMEOUT, client_for, resolve
 
 pytestmark = pytest.mark.asyncio
 
@@ -816,7 +817,7 @@ async def test_replayed_201_has_the_headers_of_the_first_response_in_their_order
         calls['orders'] += 1
         return created()
 
-    async with client_for(app) as client:
+    async with client_for(app) as client, asyncio.timeout(STEP_TIMEOUT):
         first, second = await post_twice(client, '/orders')
 
     def headers_but(response, *names: str) -> list[tuple[str, str]]:
@@ -1081,7 +1082,7 @@ async def test_client_error_that_the_endpoint_returns_is_cached_unless_its_statu
     backend, calls, status_code, cache_status_codes
 ):
     app = client_error_app(backend, calls, status_code, **CACHE_STATUS_CODES[cache_status_codes](status_code))
-    async with client_for(app) as client:
+    async with client_for(app) as client, asyncio.timeout(STEP_TIMEOUT):
         first, second = await post_twice(client, '/returns')
 
     assert (first.status_code, first.json()) == (status_code, {'calls': 1})
@@ -1098,7 +1099,7 @@ async def test_client_error_that_the_endpoint_returns_is_cached_unless_its_statu
 @pytest.mark.parametrize('cache_status_codes', ['default', 'included'])
 async def test_client_error_that_the_endpoint_raises_is_never_cached(backend, calls, status_code, cache_status_codes):
     app = client_error_app(backend, calls, status_code, **CACHE_STATUS_CODES[cache_status_codes](status_code))
-    async with client_for(app) as client:
+    async with client_for(app) as client, asyncio.timeout(STEP_TIMEOUT):
         first, second = await post_twice(client, '/raises')
 
     assert [(response.status_code, response.json()) for response in (first, second)] == [
