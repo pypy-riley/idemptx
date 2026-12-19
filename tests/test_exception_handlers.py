@@ -14,7 +14,7 @@ from idemptx import (
     install_exception_handlers,
 )
 
-from tests.helpers import STEP_TIMEOUT
+from tests.helpers import STEP_TIMEOUT, response_to
 
 
 def make_app(backend, release: asyncio.Event | None = None, entered: asyncio.Event | None = None) -> FastAPI:
@@ -83,10 +83,10 @@ async def test_request_in_progress_returns_409_with_retry_after(backend, monkeyp
         await asyncio.wait_for(entered.wait(), timeout=5)
 
         try:
-            second = await client.post('/orders', json={'item': 1}, headers=headers)
+            second = await response_to(client.post('/orders', json={'item': 1}, headers=headers))
         finally:
             release.set()
-        first_resp = await first
+        first_resp = await response_to(first)
 
     assert second.status_code == 409
     assert second.headers['Retry-After'] == ('1' if default_retry_after is None else str(default_retry_after))

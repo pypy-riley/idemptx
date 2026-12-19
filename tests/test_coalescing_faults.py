@@ -300,11 +300,12 @@ async def test_probe_of_a_cancelled_request_is_settled_once_as_its_reply_says(
         scopes[0].cancel()
     await asyncio.sleep(0)  # the cancellation reaches the shielded wait
     ops.go.set()
+    await ended(task)
     if source == 'task-cancel':
         with pytest.raises(asyncio.CancelledError):
-            await task
+            task.result()
     else:
-        await task
+        task.result()
     (result,) = results
     assert result.reply.kind == 'error' and isinstance(result.cancellation, asyncio.CancelledError)
     assert ops.breaker.state == 'open' and ops.breaker.probe is None and ops.breaker.epoch == epoch + 1

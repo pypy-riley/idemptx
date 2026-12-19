@@ -116,7 +116,9 @@ The time limit for each test includes setup and teardown. After 90 seconds, pyte
 stacks. At 120 seconds, pytest-timeout uses a separate thread to print available captured output and the stacks of the
 other threads, then exit the test process. This avoids raising an exception inside the code under test. Many individual
 waits have shorter limits, such as five seconds for a step and up to 60 seconds for some subprocess waits. Several waits
-can count towards the same test limit.
+can count towards the same test limit. When a test waits for a concurrent request or task that has no time limit of its
+own, use `ended` or `response_to` from `tests/helpers.py` to bound the wait to one step. Release gates and events in a
+`finally` block or during fixture teardown. Sequential requests may still rely on the per-test time limit.
 
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
 resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
@@ -148,10 +150,12 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
 - Test cancellation in each way a request gets cancelled: by the server's `Task.cancel()`, delivered once; by an anyio
   cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which cancels again
   at every await until the request leaves the scope; and by `asyncio.run`, which, as it ends, cancels every task that is
-  left, once, the tasks that idemptx made for the request included, also after one of the other two. `CANCEL_SOURCES` in
-  `tests/locking_helpers.py` provides the first two, `tests/loop_shutdown_helpers.py` the third, with a real
-  `asyncio.run` (see "Shutdown of the event loop" below). Code that keeps going after catching a cancellation must wait
-  inside `anyio.CancelScope(shield=True)` and re-raise the exception it caught. On asyncio, AnyIO follows
+  left, once, the tasks that idemptx made for the request included, also after one of the other two.
+  `FIRST_REQUEST_CANCEL_SOURCES` in `tests/locking_helpers.py` provides the first two for the first request that the
+  app sees, `NAMED_CANCEL_SOURCES` in `tests/coalescing_helpers.py` for a request by its name, and
+  `tests/loop_shutdown_helpers.py` the third, with a real `asyncio.run` (see "Shutdown of the event loop" below). Code
+  that keeps going after catching a cancellation must wait inside `anyio.CancelScope(shield=True)` and re-raise the
+  exception it caught. On asyncio, AnyIO follows
   the `__context__` chain of `CancelledError` exceptions and can recognize a replacement exception
   if that chain leads back to the scope's cancellation. A fresh exception without that connection
   can escape the scope. After the shield, it takes the cancellation that an anyio scope has pending
@@ -190,7 +194,7 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   loop or the process: a backend call that does not give in to a cancellation, or a worker thread, goes on for as long
   as it takes. `tests/test_loop_shutdown.py` has the tests, whose clock and steps the test moves itself. Run cases that
   could prevent the loop from closing or the process from exiting in a child process (`tests/loop_shutdown_child.py`)
-  with a deadline enforced by its parent.
+  with a deadline enforced by its parent (`tests/process_helpers.py`).
 - pytest-asyncio runs in its default strict mode, so async tests need `@pytest.mark.asyncio`.
 
 Without `key_scope`, the storage key and the Redis key names of a method, path and `Idempotency-Key` value (the value
@@ -328,12 +332,12 @@ that prove them under concurrency:
   `redis_server_url` fixture of `tests/conftest.py` skips them, saying why, without one), and what a server without
   scripts does on fakeredis (`run_no_scripts` in `tests/redis_compat.py`); and use the `coalescing_state` fixture, which checks at the end of each test that no group
   of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
-  for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
-  processes share a Redis through ends with `stop_requests`, which ends the requests of `named` that the test left,
-  waits for what is sent in the background, and fails a test that passed but left a request; and a step that swallows
-  cancellations swallows one only, or is let go in a `finally`: the event loop waits for it as it closes. Count the
-  commands of a client with the proxy, never from the server's `INFO`, which counts those of every other client too,
-  such as a health check's PING.
+  for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: each test that
+  sends requests with `named` ends with `stop_requests`, which opens the gates that the test made, ends the requests
+  of `named` that the test left, waits for what is sent in the background, and fails a test that passed but left a
+  request; and a step that swallows cancellations swallows one only, or is let go in a `finally`: the event loop waits
+  for it as it closes. Count the commands of a client with the proxy, never from the server's `INFO`, which counts those
+  of every other client too, such as a health check's PING.
 
 ## Code style
 

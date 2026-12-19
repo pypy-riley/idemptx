@@ -19,7 +19,7 @@ from idemptx import decorator as decorator_module
 from idemptx import idempotent, install_exception_handlers
 from idemptx.backend import AsyncRedisBackend, RedisBackend
 
-from tests.helpers import STEP_TIMEOUT, client_for, resolve
+from tests.helpers import STEP_TIMEOUT, client_for, resolve, response_to
 from tests.locking_helpers import spy_on
 
 # (method, path, Idempotency-Key, the bytes 0.3.0 hashed, the SHA-256 digest 0.3.0 passed to the backend)
@@ -161,7 +161,7 @@ async def test_redis_key_names_written_are_the_ones_of_0_3_0(kind, options):
         await asyncio.wait_for(entered.wait(), STEP_TIMEOUT)
         keys_while_running = set(await resolve(client.keys('*')))
         release.set()
-        await task
+        await response_to(task)
     keys_after = set(await resolve(client.keys('*')))
 
     assert keys_while_running == {f'idempotency:lock:{{{digest}}}'}

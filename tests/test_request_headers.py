@@ -22,7 +22,7 @@ from idemptx import decorator as decorator_module
 from idemptx import idempotent, install_exception_handlers
 
 from tests.coalescing_helpers import Handler, named
-from tests.helpers import STEP_TIMEOUT, client_for, wait_for
+from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for
 from tests.locking_helpers import HookedBackend, spy_on
 
 KINDS = pytest.mark.parametrize('kind', ['async', 'sync'])
@@ -110,10 +110,11 @@ async def test_request_with_the_key_of_a_running_one_in_another_case_does_not_ru
             b = named('b', lambda: client.post('/orders', headers={'idempotency-key': 'k-1'}))
             await wait_for(refused)  # b found the lock that a holds
             if wait_timeout == 0:
-                await b
+                await ended(b)
         finally:
             gate.open()
-        first, second = await a, await b
+        await ended(a, b)
+        first, second = a.result(), b.result()
         later = await named('c', lambda: client.post('/orders', headers=raw(('IDEMPOTENCY-KEY', 'k-1'))))
     expected = (200, 'hit') if wait_timeout else (409, None)
     assert statuses(first, second, later) == [(200, 'new'), expected, (200, 'hit')]

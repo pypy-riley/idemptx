@@ -42,6 +42,16 @@ async def ended(*tasks: 'asyncio.Future[Any]') -> None:
     assert all(task.done() for task in tasks), 'a request never ended'
 
 
+async def response_to(request: Any) -> Any:
+    """
+    The response to `request`, a coroutine, which runs in a task of its own, or a task, which must end within a step:
+    what it returns, or raises.
+    """
+    task = asyncio.ensure_future(request)
+    await ended(task)
+    return task.result()
+
+
 async def stopped(*tasks: 'asyncio.Future[Any]') -> None:
     """
     Cancels those of `tasks` that have not ended, as after a step that failed, and waits for a step at most for them to

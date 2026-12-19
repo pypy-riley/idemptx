@@ -36,9 +36,10 @@ from tests.helpers import (
 # task copies the context it is created in, and so do the tasks and threads that run its request.
 REQUEST_NAME: ContextVar[str] = ContextVar('request_name', default='')
 
-# The tasks of the requests that `named` sent during a test that uses the coalescing_state fixture: see
-# holding_requests.
+# The tasks of the requests that `named` sent, and the gates that the test made, during a test that uses the
+# coalescing_state fixture: see holding_requests.
 _held: 'set[asyncio.Task[Response]] | None' = None
+_gates: 'list[Gate] | None' = None
 
 
 def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[Response]':
@@ -57,17 +58,17 @@ def named(name: str, send: Callable[[], Awaitable[Response]]) -> 'asyncio.Task[R
 @contextlib.contextmanager
 def holding_requests(test_failed: Callable[[], bool]) -> Iterator[None]:
     """
-    Keeps the tasks sent by named until the block ends. During teardown, stop_requests can cancel pending requests.
-    If the test failed, retrieves exceptions from completed requests before releasing the references, so that asyncio
-    does not report them during a later test.
+    Keeps the tasks sent by named, and the gates that the test makes, until the block ends. During teardown,
+    stop_requests can open the gates and cancel pending requests. If the test failed, retrieves exceptions from
+    completed requests before releasing the references, so that asyncio does not report them during a later test.
     """
-    global _held
+    global _held, _gates
     held: set[asyncio.Task[Response]] = set()
-    _held = held
+    _held, _gates = held, []
     try:
         yield
     finally:
-        _held = None
+        _held = _gates = None
         if test_failed():
             for task in held:
                 if task.done() and not task.cancelled():
@@ -76,14 +77,16 @@ def holding_requests(test_failed: Callable[[], bool]) -> Iterator[None]:
 
 async def stop_requests(state: Any) -> None:
     """
-    Ends what a test left under way, at its end, while the event loop still runs: cancels its requests (those that
-    `named` sent) and waits until they have ended, then until what was sent to Redis in the background has too. Were
-    they cancelled as the loop closes, what they send to Redis then would be left pending, which the next test may be
-    blamed for.
+    Ends what a test left under way, at its end, while the event loop still runs: opens the gates that the test made,
+    cancels its requests (those that `named` sent) and waits until they have ended, then until what was sent to Redis
+    in the background has too. Were they cancelled as the loop closes, what they send to Redis then would be left
+    pending, which the next test may be blamed for.
 
     A test that passed must have left no request: one that did fails here. After a test that failed, its own failure
     says what went wrong. `state` is that of the `coalescing_state` fixture.
     """
+    for gate in _gates or ():
+        gate.open()
     left = [task for task in _held or () if not task.done()]
     for task in left:
         task.cancel()
@@ -104,6 +107,8 @@ class Gate:
         self.entered = asyncio.Event()
         self._open = threading.Event()
         self._opened = asyncio.Event()
+        if _gates is not None:
+            _gates.append(self)
 
     def enter(self) -> None:
         """Called by the run, from the event loop or from its worker thread."""

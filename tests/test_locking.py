@@ -51,6 +51,7 @@ from tests.helpers import (
     client_for,
     ended,
     resolve,
+    response_to,
     stopped,
     wait_for,
     wait_for_abandoned_tasks,
@@ -189,9 +190,11 @@ async def test_lock_winner_rechecks_cache_before_running_handler(backend):
     async with client_for(build_app(hooked, handler)) as client:
         task_b = asyncio.create_task(send(client, 'toctou'))
         await wait_for(b_missed)
-        resp_a = await send(client, 'toctou')  # A runs, caches and releases the lock while B is paused
-        resume_b.set()  # B now wins the lock A released
-        resp_b = await task_b
+        try:
+            resp_a = await response_to(send(client, 'toctou'))  # A runs, caches and releases the lock while B is paused
+        finally:
+            resume_b.set()  # B now wins the lock A released
+        resp_b = await response_to(task_b)
 
     assert status(resp_a) == 'new'
     assert status(resp_b) == 'hit'
@@ -222,7 +225,8 @@ async def test_concurrent_requests_with_same_key_run_handler_once(backend):
         others = [asyncio.create_task(send(client, 'burst')) for _ in range(waiters)]
         await wait_for(all_waiting)
         gate.set()
-        responses = await asyncio.gather(first, *others)
+        await ended(first, *others)
+        responses = [task.result() for task in (first, *others)]
 
     assert handler.calls == 1
     assert [status(r) for r in responses] == ['new'] + ['hit'] * waiters
@@ -258,13 +262,6 @@ async def send_payment(client, **changes):
         'Cookie': payment['cookie'],
     }
     return await client.post(f'/pay?{payment["query"]}', content=payment['body'], headers=headers)
-
-
-async def response_to(request):
-    """The response to `request`, a coroutine, which must end within STEP_TIMEOUT."""
-    task = asyncio.ensure_future(request)
-    await ended(task)
-    return task.result()
 
 
 def receipt() -> JSONResponse:
@@ -383,9 +380,11 @@ async def test_recheck_reply_crossing_lease_expiry_replays_newer_result():
         task_a = asyncio.create_task(send(client, 'slow-recheck'))
         await wait_for(a_rechecking)
         clock.advance(31)  # A's lease runs out while its re-check reply is in flight
-        resp_b = await send(client, 'slow-recheck')
-        resume_a.set()
-        resp_a = await task_a
+        try:
+            resp_b = await response_to(send(client, 'slow-recheck'))
+        finally:
+            resume_a.set()
+        resp_a = await response_to(task_a)
         replay = await send(client, 'slow-recheck')
 
     assert status(resp_b) == 'new'
@@ -417,9 +416,11 @@ async def test_acquire_reply_crossing_lease_expiry_does_not_start_handler():
         task_b = asyncio.create_task(send(client, 'slow-grant'))
         await wait_for(handler.started[1])  # B took the expired lock and is running
         resume_a.set()
-        resp_a = await task_a
-        gate_b.set()
-        resp_b = await task_b
+        try:
+            resp_a = await response_to(task_a)
+        finally:
+            gate_b.set()
+        resp_b = await response_to(task_b)
 
     assert is_in_progress(resp_a)
     assert status(resp_b) == 'new'
@@ -451,7 +452,7 @@ async def test_heartbeat_starts_as_soon_as_lock_is_acquired():
         await wait_for(rechecking)
         await wait_for(refreshed_while_rechecking)
         resume.set()
-        resp = await task
+        resp = await response_to(task)
 
     assert status(resp) == 'new'
     assert handler.calls == 1
@@ -726,7 +727,7 @@ async def test_expired_holder_cannot_release_lock_of_next_holder(caplog):
             gate_a.set()
             await ended(task_a)  # A releases with its own token: B's lock must survive
 
-            resp_c = await send(client, 'stale')
+            resp_c = await response_to(send(client, 'stale'))
             gate_b.set()
             await ended(task_b)
         finally:
@@ -773,9 +774,11 @@ async def test_heartbeat_keeps_lock_while_handler_outlives_lock_ttl():
     async with client_for(build_app(hooked, handler, lock_ttl=lock_ttl)) as client:
         task_a = asyncio.create_task(send(client, 'slow'))
         await wait_for(refreshed)
-        resp_b = await send(client, 'slow')
-        gate.set()
-        resp_a = await task_a
+        try:
+            resp_b = await response_to(send(client, 'slow'))
+        finally:
+            gate.set()
+        resp_a = await response_to(task_a)
 
     assert all(refresh_results)
     assert is_in_progress(resp_b)
@@ -808,7 +811,7 @@ async def test_heartbeat_reports_lost_lock_and_release_leaves_new_owner_alone(ca
         task = asyncio.create_task(send(client, 'lost'))
         await wait_for(lost)
         gate.set()
-        resp = await task
+        resp = await response_to(task)
 
     assert status(resp) == 'new'
     assert hooked.counts['refresh_lock'] == 2  # the pre-handler check, then one beat: it stops once the lock is lost
@@ -847,9 +850,12 @@ async def test_heartbeat_survives_refresh_errors(caplog):
     async with client_for(build_app(hooked, handler, lock_ttl=0.3)) as client:
         task = asyncio.create_task(send(client, 'blip'))
         await wait_for(refreshed)
-        contender = await send(client, 'blip')  # the lock is still exclusively ours after the failed beat
-        gate.set()
-        resp = await task
+        try:
+            # The lock is still exclusively ours after the failed beat.
+            contender = await response_to(send(client, 'blip'))
+        finally:
+            gate.set()
+        resp = await response_to(task)
 
     assert results_after_error[:2] == [True, True]
     assert is_in_progress(contender)
@@ -918,10 +924,12 @@ async def test_stale_holder_cannot_overwrite_newer_result():
         task_a = asyncio.create_task(send(client, 'stale-commit'))
         await wait_for(handler.started[1])
         clock.advance(31)  # A's lease runs out while its handler is still working
-        resp_b = await send(client, 'stale-commit')
-        before = await send(client, 'stale-commit')
-        gate_a.set()
-        resp_a = await task_a
+        try:
+            resp_b = await response_to(send(client, 'stale-commit'))
+            before = await response_to(send(client, 'stale-commit'))
+        finally:
+            gate_a.set()
+        resp_a = await response_to(task_a)
         after = await send(client, 'stale-commit')
 
     assert resp_a.json() == {'call': 1}
@@ -944,7 +952,7 @@ async def test_response_is_stored_when_lease_lapsed_without_contender():
         await wait_for(handler.started[1])
         clock.advance(31)  # the lease runs out, but no other request claims the key
         gate.set()
-        resp = await task
+        resp = await response_to(task)
         replay = await send(client, 'lapsed')
 
     assert status(resp) == 'new'
@@ -1093,8 +1101,9 @@ async def test_cache_write_failure_still_returns_response_when_holding_lock_fail
 
 async def cancel_and_wait(task: asyncio.Task) -> None:
     task.cancel()
+    await ended(task)
     with pytest.raises(asyncio.CancelledError):
-        await task
+        task.result()
 
 
 async def _block_forever(info):
@@ -1197,8 +1206,9 @@ async def test_cleanup_finishes_even_if_cancelled_while_releasing():
         await asyncio.sleep(0)  # deliver the cancellation while the release is still in flight
         assert not task.done()
         finish_release.set()
+        await ended(task)
         with pytest.raises(asyncio.CancelledError):
-            await task
+            task.result()
 
         assert running_heartbeats() == []
         assert inner._locks == {}  # the release completed despite the cancellation
@@ -1237,8 +1247,9 @@ async def test_cleanup_finishes_even_if_cancelled_while_holding_lock():
         await asyncio.sleep(0)
         assert not task.done()
         finish_hold.set()
+        await ended(task)
         with pytest.raises(asyncio.CancelledError):
-            await task
+            task.result()
 
         assert running_heartbeats() == []
         assert hold_results == [True]
@@ -1520,13 +1531,14 @@ async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(monke
             beats = len(refreshed)
             # Four more beats (lock_ttl / 3 apart) outlast a whole lock_ttl: only the heartbeat keeps the lock.
             await wait_until(lambda: len(refreshed) >= beats + 4)
-            retry_while_running = await send(client, 'sync-cancel')
+            retry_while_running = await response_to(send(client, 'sync-cancel'))
             assert not task.done() and len(calls) == 1
             assert all(refreshed)  # each beat renewed the lock
         finally:
             release.set()
+        await ended(task)
         with pytest.raises(asyncio.CancelledError):
-            await task
+            task.result()
 
         assert running_heartbeats() == []
         retry_after = await send(client, 'sync-cancel')
@@ -2824,8 +2836,9 @@ async def test_stopped_work_that_goes_on_although_cancelled_calls_the_backend_no
     work = decorator_module._Detached(swallows_its_cancellation())
     await wait_for(waiting)
     work.stop()
+    await ended(work.task)
     with pytest.raises(asyncio.CancelledError):
-        await work.task
+        work.task.result()
     assert called == []
 
 
@@ -3161,7 +3174,7 @@ async def test_redis_keys_use_one_prefix_and_a_separate_lock_namespace():
         await wait_for(handler.started[1])
         keys_while_running = set(client.keys('*'))
         gate.set()
-        await task
+        await response_to(task)
     keys_after = set(client.keys('*'))
 
     digest = decorator_module._storage_key('POST', '/pay', 'layout')
@@ -3193,8 +3206,8 @@ async def test_waiter_takes_over_lock_released_without_cached_response(backend):
         task_b = asyncio.create_task(send(client, 'handover'))
         await wait_for(b_waiting)
         gate_a.set()
-        resp_a = await task_a
-        resp_b = await task_b
+        await ended(task_a, task_b)
+        resp_a, resp_b = task_a.result(), task_b.result()
         elapsed = time.monotonic() - started
 
     assert resp_a.status_code == 503
@@ -3222,7 +3235,8 @@ async def test_waiter_replays_response_cached_while_waiting(backend):
         task_b = asyncio.create_task(send(client, 'replay'))
         await wait_for(b_waiting)
         gate.set()
-        resp_a, resp_b = await asyncio.gather(task_a, task_b)
+        await ended(task_a, task_b)
+        resp_a, resp_b = task_a.result(), task_b.result()
 
     assert status(resp_a) == 'new'
     assert status(resp_b) == 'hit'
@@ -3599,12 +3613,14 @@ async def test_stalled_sync_backend_call_does_not_stop_other_heartbeats():
         task_a = asyncio.create_task(send(client, 'long-running'))
         await wait_for(handler.started[1])
         task_c = asyncio.create_task(send(client, 'unrelated'))  # its sync GET stalls on the same event loop
-        assert await asyncio.to_thread(storage.stalled.wait, STEP_TIMEOUT)
-        assert await asyncio.to_thread(storage.refreshed_twice_during_stall.wait, STEP_TIMEOUT)
-        storage.resume.set()
-        gate.set()
-        resp_a = await task_a
-        resp_c = await task_c
+        try:
+            assert await asyncio.to_thread(storage.stalled.wait, STEP_TIMEOUT)
+            assert await asyncio.to_thread(storage.refreshed_twice_during_stall.wait, STEP_TIMEOUT)
+        finally:
+            storage.resume.set()
+            gate.set()
+        await ended(task_a, task_c)
+        resp_a, resp_c = task_a.result(), task_c.result()
 
     assert storage.refreshes_during_stall >= 2  # A's heartbeat kept renewing while C's GET was stuck
     assert status(resp_a) == 'new'

@@ -19,12 +19,14 @@ import sys
 import tempfile
 import threading
 import types
+from collections.abc import AsyncIterator
 from contextvars import Context, ContextVar, copy_context
 from typing import Any
 
 import anyio.lowlevel
 import anyio.to_thread
 import pytest
+import pytest_asyncio
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
@@ -50,6 +52,7 @@ from tests.coalescing_helpers import (
     keeping_lines,
     named,
     responding_with,
+    stop_requests,
     together,
 )
 from tests.coalescing_redis_helpers import coalescer_of, text
@@ -63,6 +66,13 @@ pytestmark = [
 ]
 
 KINDS = ['async', 'def']
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def requests_end_with_their_test(coalescing_state: Any) -> AsyncIterator[None]:
+    """Ends what a test left under way, held or waiting, while its event loop still runs (see stop_requests)."""
+    yield
+    await stop_requests(coalescing_state)
 
 
 @pytest.fixture(params=KINDS)
@@ -103,7 +113,8 @@ async def test_concurrent_identical_requests_share_one_run_with_responses_of_the
         others = [named(name, lambda: client.get('/r')) for name in 'bcd']
         await watch.joined_by('b', 'c', 'd')
         gate.open()
-        replies = [await a] + [await task for task in others]
+        await ended(a, *others)
+        replies = [a.result()] + [task.result() for task in others]
 
     assert handler.calls == ['a']
     assert [reply.json() for reply in replies] == [{'ran': 'a'}] * 4
@@ -131,7 +142,8 @@ async def test_request_arriving_once_the_response_was_handed_out_runs_the_endpoi
         await wait_for(sending)  # a's response was handed out, and its client has not got it yet
         b = await asyncio.wait_for(named('b', lambda: client.get('/r')), STEP_TIMEOUT)
         send_on.set()
-        assert (await a).json() == {'ran': 'a'}
+        await ended(a)
+        assert a.result().json() == {'ran': 'a'}
 
     assert b.json() == {'ran': 'b'}
     assert handler.calls == ['a', 'b']
@@ -159,7 +171,8 @@ async def test_new_key_runs_alone_once_max_in_flight_keys_are_coalesced(handler,
         (registry,) = coalescing_state.registries
         assert len(registry.flights) == 1 and len(registry.slots) == 1
         gate.open()
-        assert [(await a).json(), (await c).json()] == [{'ran': 'a'}, {'ran': 'a'}]
+        await ended(a, c)
+        assert [a.result().json(), c.result().json()] == [{'ran': 'a'}, {'ran': 'a'}]
 
     assert b.json() == {'ran': 'b'}
     assert handler.calls == ['a', 'b']
@@ -294,8 +307,8 @@ async def test_each_endpoint_has_a_registry_of_its_own_in_an_event_loop(handler,
         a, b = await together(other, watch, lambda: client.get('/r'), lambda: client.get('/r'))
         assert not x.done()
         gate.open()
-        x = await x
-    assert (x.json(), a.json(), b.json()) == ({'ran': 'x'}, {'ran': 'a'}, {'ran': 'a'})
+        await ended(x)
+    assert (x.result().json(), a.json(), b.json()) == ({'ran': 'x'}, {'ran': 'a'}, {'ran': 'a'})
     assert (handler.calls, other.calls) == (['x'], ['a'])
     assert len(coalescing_state.registries) == 2
 
@@ -418,7 +431,8 @@ async def test_public_response_varying_on_an_unlisted_header_goes_only_to_reques
         c = named('c', lambda: client.get('/r', headers={'x-group': 'red'}))
         await watch.joined_by('b', 'c')
         gate.open()
-        replies = [(await task).json() for task in (a, b, c)]
+        await ended(a, b, c)
+        replies = [task.result().json() for task in (a, b, c)]
 
     assert replies == [
         {'ran': 'a', 'group': 'red'},
@@ -914,7 +928,9 @@ async def test_key_func_and_key_scope_are_called_once_for_each_request_that_gets
         ]:
             await asyncio.wait_for(named(name, send), STEP_TIMEOUT)
         gate.open()
-        await asyncio.gather(a, b, c)
+        await ended(a, b, c)
+        for task in (a, b, c):
+            task.result()
     assert sorted(keys) == sorted(scopes) == ['a', 'b', 'c']
     assert handler.calls == ['a', 'range', 'post', 'keyed']
 
@@ -1046,7 +1062,8 @@ async def test_redirects_and_client_errors_are_not_shared_and_each_request_waiti
         await wait_for(gate_c.entered)  # both run at once, neither waits for the other
         gate_b.open()
         gate_c.open()
-        replies = await asyncio.gather(a, b, c)
+        await ended(a, b, c)
+        replies = [task.result() for task in (a, b, c)]
     assert [reply.status_code for reply in replies] == [status] * 3
     assert sorted(handler.calls) == ['a', 'b', 'c']
 
@@ -1479,9 +1496,10 @@ async def test_response_that_fails_to_render_is_not_shared(handler):
         b = named('b', lambda: client.get('/r'))
         await watch.joined_by('b')
         gate.open()
+        await ended(a, b)
         with pytest.raises(Exception) as failed:
-            await a
-        assert (await b).json() == {'ran': 1}
+            a.result()
+        assert b.result().json() == {'ran': 1}
     assert leaving == [failed.value]
     assert handler.calls == ['a', 'b']
 
@@ -1534,7 +1552,8 @@ async def test_request_cancelled_while_it_waits_leaves_alone(handler, source, co
         await cancel.ended_cancelled(b)
         assert list(flight_of(coalescing_state).waiting) == [watch.joined['c']]
         gate.open()
-        assert [(await a).json(), (await c).json()] == [{'ran': 'a'}, {'ran': 'a'}]
+        await ended(a, c)
+        assert [a.result().json(), c.result().json()] == [{'ran': 'a'}, {'ran': 'a'}]
     assert handler.calls == ['a']
 
 
@@ -1552,8 +1571,8 @@ async def test_request_cancelled_as_it_is_handed_the_response_never_runs_the_end
         await watch.joined_by('b')
         cancel_once_handed(watch, cancel, 'b', b)
         gate.open()
-        assert (await a).json() == {'ran': 'a'}
-        await ended(b)
+        await ended(a, b)
+        assert a.result().json() == {'ran': 'a'}
         # b ends cancelled, or sends the response it was handed before anything checks for the cancellation of its
         # scope: either way, it never runs the endpoint.
         if source == 'cancel-scope' and b.result().status_code == 200:
@@ -1579,7 +1598,8 @@ async def test_async_driver_cancelled_while_its_endpoint_runs_hands_the_run_on(s
         cancel.cancel('a', a)
         await ended(a)
         await cancel.ended_cancelled(a)
-        replies = [(await task).json() for task in others]
+        await ended(*others)
+        replies = [task.result().json() for task in others]
     assert handler.calls == ['a', 'b']
     assert replies == [{'ran': 'b'}] * 4
     flight = flight_of(coalescing_state)
@@ -1642,11 +1662,13 @@ async def test_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_free(so
         a.cancel()  # the server cancels the driver while its endpoint runs: b is handed the run
         await ended(b)
         await cancel.ended_cancelled(b)
+        await ended(a)
         with pytest.raises(asyncio.CancelledError):
-            await a
+            a.result()
         flight = flight_of(coalescing_state)
         if next_in_line:
-            assert (await c).json() == {'ran': 'c'}
+            await ended(c)
+            assert c.result().json() == {'ran': 'c'}
             assert (flight.starts, flight.handoffs) == (2, 2)  # the run that b never started is not counted
         else:
             assert flight.closed
@@ -1671,10 +1693,10 @@ async def test_request_cancelled_as_it_is_told_to_run_alone_never_runs_the_endpo
         await watch.joined_by('c')
         cancel_once_handed(watch, cancel, 'b', b)
         gate.open()  # a's 404 is not shared: each request that waited runs the endpoint itself
-        assert (await a).status_code == 404
-        await ended(b)
+        await ended(a, b, c)
+        assert a.result().status_code == 404
         await cancel.ended_cancelled(b)
-        assert (await c).json() == {'ran': 'c'}
+        assert c.result().json() == {'ran': 'c'}
     assert handler.calls == ['a', 'c']
 
 
@@ -1765,7 +1787,8 @@ async def test_def_driver_cancelled_before_its_thread_starts_hands_the_run_on_fo
         await cancel.ended_cancelled(a)
         await pool.waiting(1)  # b drives now, and waits for the thread
         await pool.free()
-        assert (await b).json() == {'ran': 'b'}
+        await ended(b)
+        assert b.result().json() == {'ran': 'b'}
     assert handler.calls == ['b']
     flight = flight_of(coalescing_state)
     assert (flight.starts, flight.handoffs) == (1, 1)
@@ -1787,13 +1810,14 @@ async def test_def_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_fre
         await watch.joined_by('c')
         cancel_once_handed(watch, cancel, 'b', b)
         a.cancel()  # a waits for a thread: its endpoint never started, and b is handed the run for free
-        await ended(b)
+        await ended(a, b)
         await cancel.ended_cancelled(b)
         with pytest.raises(asyncio.CancelledError):
-            await a
+            a.result()
         await pool.waiting(1)  # c drives now, and waits for the thread
         await pool.free()
-        assert (await c).json() == {'ran': 'c'}
+        await ended(c)
+        assert c.result().json() == {'ran': 'c'}
     assert handler.calls == ['c']
     flight = flight_of(coalescing_state)
     assert (flight.starts, flight.handoffs) == (1, 2)
@@ -1824,9 +1848,9 @@ async def test_def_driver_cancelled_once_its_thread_started_shares_its_result(mo
         cancel.cancel('a', a)
         await cancel.issued('a')
         gate.open()
-        await ended(a)
+        await ended(a, b)
         await cancel.ended_cancelled(a)
-        assert (await b).json() == {'ran': 'a'}
+        assert b.result().json() == {'ran': 'a'}
     assert handler.calls == ['a']
 
 
@@ -1849,7 +1873,8 @@ async def test_run_is_handed_on_at_most_three_times_then_each_request_runs_alone
             cancel.cancel(name, tasks[name])
             await ended(tasks[name])
             await cancel.ended_cancelled(tasks[name])
-        assert (await tasks['e']).json() == {'ran': 'e'}
+        await ended(tasks['e'])
+        assert tasks['e'].result().json() == {'ran': 'e'}
         assert coalescing_state.registries[0].slots == {}
         later = await client.get('/r')
     assert handler.calls == ['a', 'b', 'c', 'd', 'e', '']
@@ -1878,9 +1903,10 @@ async def test_driver_interrupted_otherwise_than_by_a_cancellation_hands_nothing
         b = named('b', lambda: client.get('/r'))
         await watch.joined_by('b')
         gate.open()
+        await ended(a, b)
         with pytest.raises(Interrupted):
-            await a
-        assert (await b).json() == {'ran': 'b'}
+            a.result()
+        assert b.result().json() == {'ran': 'b'}
     assert handler.calls == ['a', 'b']
     assert flight_of(coalescing_state).handoffs == 0
 
@@ -1909,7 +1935,8 @@ async def test_cancellation_and_end_of_the_endpoint_at_once(handler, source, ord
             assert (await a).json() == {'ran': 'a'}  # its middleware got its response before it gave up
         else:
             await cancel.ended_cancelled(a)
-        reply = (await b).json()
+        await ended(b)
+        reply = b.result().json()
     # The endpoint ran to its end and its result was shared, or it was interrupted and b ran it: never both.
     assert (handler.calls, reply) in ((['a'], {'ran': 'a'}), (['a', 'b'], {'ran': 'b'}))
     if handler.kind == 'def':
@@ -1986,7 +2013,8 @@ async def test_def_endpoint_run_alone_keeps_its_dependencies_until_its_thread_re
         await ended(b)
         await cancel.ended_cancelled(b)
         gate_a.open()
-        await a
+        await ended(a)
+        a.result()
     assert order.index('returned:b') < order.index('closed:b')
     assert sorted(handler.calls) == ['a', 'b']
 
@@ -2013,8 +2041,8 @@ async def test_driver_cancelled_twice_keeps_the_first_cancellation(monkeypatch, 
         else:
             scopes.cancel('a', a)
         gate.open()
-        await ended(a)
-        assert (await b).json() == {'ran': 'a'}
+        await ended(a, b)
+        assert b.result().json() == {'ran': 'a'}
     assert [exc.args for exc in leaving] == [('first',)]
     assert handler.calls == ['a']
 
@@ -2103,7 +2131,8 @@ async def test_driver_cancelled_while_the_flight_before_it_finishes_hands_its_pl
         await cancel.ended_cancelled(b)
         assert watch.drove == ['a', 'b', 'c'] and handler.calls == ['a']  # c still waits for the first flight
         finish.set()
-        assert [(await a).json(), (await c).json()] == [{'ran': 'a'}, {'ran': 'c'}]
+        await ended(a, c)
+        assert [a.result().json(), c.result().json()] == [{'ran': 'a'}, {'ran': 'c'}]
     assert handler.calls == ['a', 'c']
     assert coalescing_state.flights[1].starts == 1
 
@@ -2133,10 +2162,12 @@ async def test_driver_cancelled_as_the_flight_before_it_finishes_hands_its_place
         await watch.joined_by('c')
         cancel_once_settled(coalescing_state.flights[0].done, cancel, 'b', b)
         finish.set()
-        assert (await a).json() == {'ran': 'a'}
+        await ended(a)
+        assert a.result().json() == {'ran': 'a'}
         await ended(b)
         await cancel.ended_cancelled(b)
-        assert (await c).json() == {'ran': 'c'}
+        await ended(c)
+        assert c.result().json() == {'ran': 'c'}
     assert watch.drove == ['a', 'b', 'c'] and handler.calls == ['a', 'c']
     assert (coalescing_state.flights[1].starts, coalescing_state.flights[1].handoffs) == (1, 1)
 
@@ -2171,7 +2202,8 @@ async def test_async_driver_cancelled_while_its_response_renders_hands_the_run_o
         cancel.cancel('a', a)
         await ended(a)
         await cancel.ended_cancelled(a)
-        assert (await b).json() == {'ran': 'b'}
+        await ended(b)
+        assert b.result().json() == {'ran': 'b'}
     assert handler.calls == ['a', 'b']
     assert flight_of(coalescing_state).starts == 2
 
@@ -2204,7 +2236,8 @@ async def test_def_driver_cancelled_while_its_endpoint_runs_and_then_fails_share
         await ended(a)
         if not a.cancelled():
             a.exception()
-        assert (await b).json() == {'ran': 1}
+        await ended(b)
+        assert b.result().json() == {'ran': 1}
     assert handler.calls == ['a', 'b']
     (cancellation,) = leaving
     assert isinstance(cancellation, asyncio.CancelledError)  # the request's own cancellation, from what failed
@@ -2231,7 +2264,8 @@ async def test_each_waiting_request_runs_alone_once_its_own_deadline_passes(hand
         clock.advance(6)  # past b's deadline, not c's
         assert (await asyncio.wait_for(b, STEP_TIMEOUT)).json() == {'ran': 'b'}
         gate.open()
-        replies = [(await a), (await c)]
+        await ended(a, c)
+        replies = [a.result(), c.result()]
     assert [reply.status_code for reply in replies] == [200, 200]
     assert [reply.json() for reply in replies] == [{'ran': 'a'}, {'ran': 'a'}]
     assert handler.calls == ['a', 'b']
@@ -2255,7 +2289,8 @@ async def test_response_handed_out_once_a_deadline_passed_goes_to_the_request_ru
         else:
             gate.open()
             clock.advance(11)
-        assert [(await a).json(), (await b).json()] == [{'ran': 'a'}, {'ran': 'b'}]
+        await ended(a, b)
+        assert [a.result().json(), b.result().json()] == [{'ran': 'a'}, {'ran': 'b'}]
     assert handler.calls == ['a', 'b']
 
 
@@ -2276,7 +2311,8 @@ async def test_request_whose_deadline_passed_is_never_handed_the_run(coalescing_
         await watch.joined_by('c')
         clock.advance(6, wake=False)  # past b's deadline: b has not noticed
         a.cancel()
-        assert [(await b).json(), (await c).json()] == [{'ran': 'b'}, {'ran': 'c'}]
+        await ended(b, c)
+        assert [b.result().json(), c.result().json()] == [{'ran': 'b'}, {'ran': 'c'}]
         await ended(a)
     assert watch.drove == ['a', 'c']
     assert sorted(handler.calls) == ['a', 'b', 'c']
@@ -2295,7 +2331,8 @@ async def test_driver_whose_endpoint_runs_is_not_held_to_its_deadline(handler):
         b = named('b', lambda: client.get('/r'))
         await watch.joined_by('b')
         gate.open()
-        assert [(await a).json(), (await b).json()] == [{'ran': 'a'}, {'ran': 'a'}]
+        await ended(a, b)
+        assert [a.result().json(), b.result().json()] == [{'ran': 'a'}, {'ran': 'a'}]
     assert handler.calls == ['a']
 
 
@@ -2326,9 +2363,11 @@ async def test_driver_whose_deadline_passed_before_it_started_hands_the_run_on_a
             c = named('c', lambda: client.get('/r'))
             await watch.joined_by('c')
         a.cancel()
-        assert (await b).json() == {'ran': 'b'}
+        await ended(b)
+        assert b.result().json() == {'ran': 'b'}
         if next_in_line:
-            assert (await c).json() == {'ran': 'c'}
+            await ended(c)
+            assert c.result().json() == {'ran': 'c'}
         await ended(a)
     assert watch.drove == (['a', 'b', 'c'] if next_in_line else ['a', 'b'])
     assert sorted(handler.calls) == (['a', 'b', 'c'] if next_in_line else ['a', 'b'])
@@ -2361,7 +2400,8 @@ async def test_driver_whose_deadline_passes_while_the_flight_before_it_finishes_
         await wait_until(lambda: watch.drove == ['a', 'b', 'c'])  # c waits for the first flight in turn
         assert handler.calls == ['a', 'b']
         finish.set()
-        assert [(await a).json(), (await c).json()] == [{'ran': 'a'}, {'ran': 'c'}]
+        await ended(a, c)
+        assert [a.result().json(), c.result().json()] == [{'ran': 'a'}, {'ran': 'c'}]
     assert handler.calls == ['a', 'b', 'c']
 
 
@@ -2379,7 +2419,8 @@ async def test_def_driver_whose_deadline_passes_while_it_waits_for_a_thread_neve
         await watch.joined_by('b')
         clock.advance(6, wake=False)  # past a's deadline, not b's
         await pool.free()
-        assert sorted([(await a).json()['ran'], (await b).json()['ran']]) == ['a', 'b']
+        await ended(a, b)
+        assert sorted([a.result().json()['ran'], b.result().json()['ran']]) == ['a', 'b']
     assert sorted(handler.calls) == ['a', 'b']
     assert watch.drove == ['a', 'b']
     assert flight_of(coalescing_state).starts == 1  # only b's run: a's never started
@@ -2404,7 +2445,8 @@ async def test_async_driver_whose_deadline_passes_right_before_its_endpoint_star
     async with client_for(app) as client:
         assert (await client.get('/r')).json() == {'ran': ''}
         a = named('a', lambda: client.get('/r'))
-        assert (await a).json() == {'ran': 'a'}
+        await ended(a)
+        assert a.result().json() == {'ran': 'a'}
     assert handler.calls == ['', 'a']
     assert [flight.starts for flight in coalescing_state.flights] == [1, 0]
     assert watch.drove == ['', 'a']
@@ -2445,7 +2487,8 @@ async def test_request_running_alone_once_its_deadline_passed_ends_as_its_own_ru
             await cancel.ended_cancelled(b)
             assert [type(exc) for exc in leaving] == [asyncio.CancelledError]
         gate_a.open()
-        assert (await a).json() == {'ran': 'a'}
+        await ended(a)
+        assert a.result().json() == {'ran': 'a'}
     assert handler.calls == ['a', 'b']
 
 
@@ -2631,7 +2674,9 @@ async def test_each_flight_logs_one_debug_line_without_anything_from_the_request
         b = named('b', lambda: client.get('/r?secret=alice', headers={'x-token': 'alice'}))
         await wait_until(lambda: len(flight_of(coalescing_state).waiting) == 1)  # no hook set on this endpoint
         gate.open()
-        await asyncio.gather(a, b)
+        await ended(a, b)
+        for task in (a, b):
+            task.result()
     (line,) = (m for m in records_of(caplog, logging.DEBUG) if m.startswith('@coalesce GET'))
     assert line.startswith(
         '@coalesce GET /r (local): 1 requests waited, 1 got the shared response, outcome shared; the endpoint started '
