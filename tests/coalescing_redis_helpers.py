@@ -317,17 +317,33 @@ class OpGate:
 class ReplyGate:
     """
     Holds the reply of one Redis operation of a process, which Redis answered already, until the test opens its gate:
-    `entered` is set once the operation has its reply. The operation sends nothing more meanwhile.
+    `entered` is set once the operation has its reply. The operation sends nothing more meanwhile. With a sync adapter,
+    `thread` is the thread of the call, which hands the reply over to the event loop once the gate opens, and ends.
     """
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
         self.opened = asyncio.Event()
         self.opened_for_thread = threading.Event()
+        self.thread: threading.Thread | None = None
 
     def open(self) -> None:
         self.opened.set()
         self.opened_for_thread.set()
+
+
+def open_together(*gates: ReplyGate) -> None:
+    """
+    Opens `gates`, whose operations have their replies (see ReplyGate.entered), so that the event loop gets the replies
+    together, in the order of `gates`: in one step, before anything that one of them wakes runs. The thread of each call
+    of a sync adapter hands its reply over by itself, whenever the OS runs it: this keeps the event loop waiting until
+    each of them, let go in turn, has handed its reply over and ended.
+    """
+    for gate in gates:
+        gate.open()
+        if gate.thread is not None:
+            gate.thread.join(STEP_TIMEOUT)
+            assert not gate.thread.is_alive(), 'a call of a sync adapter did not hand its reply over'
 
 
 class Process:
@@ -397,6 +413,7 @@ class Process:
                 finally:
                     if gates:
                         gate = gates.pop(0)
+                        gate.thread = threading.current_thread()
                         loop.call_soon_threadsafe(gate.entered.set)
                         gate.opened_for_thread.wait(STEP_TIMEOUT)
 

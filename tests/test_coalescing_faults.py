@@ -54,6 +54,7 @@ from tests.coalescing_redis_helpers import (
     ended_in_redis,
     following,
     leading,
+    open_together,
     poll_once,
     processes,
     with_select,
@@ -2654,8 +2655,7 @@ async def test_refresh_whose_script_is_missing_as_its_driver_is_cancelled_may_lo
     cancelled_as_its_next_redis_wait_ends(monkeypatch, lambda: a1, partial(cancel.cancel, 'a1', a1))
     handler.gates['a1'].open()
     await wait_for(finished.entered)
-    refreshed.open()  # the two replies come together, that of REFRESH first
-    finished.open()
+    open_together(refreshed, finished)  # the two replies come together, that of REFRESH first
     await ended(a1, a2)
     await cancel.ended_cancelled(a1)
     await wait_for_abandoned_tasks()
