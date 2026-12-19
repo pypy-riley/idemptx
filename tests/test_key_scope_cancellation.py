@@ -653,6 +653,81 @@ async def test_future_that_cannot_be_waited_for_fails_the_request_with_the_fixed
     assert 'alice@example.com' not in caplog.text
 
 
+class UninitializedFuture(asyncio.Future):
+    """A Future whose __init__ never calls that of asyncio.Future: it has no event loop, and asking for it raises."""
+
+    def __init__(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_future_without_an_event_loop_fails_the_request_without_being_waited_for(monkeypatch, caplog):
+    # Which event loop it belongs to cannot be told: it is refused, as a Future of another event loop is.
+    returned = UninitializedFuture()
+    with pytest.raises(RuntimeError):
+        asyncio.Future.get_loop(returned)
+    assert decorator_module._of_another_loop(returned)
+    waited: list[object] = []
+    await_once = decorator_module._await_once
+
+    async def watched_await_once(awaitable: object):
+        waited.append(awaitable)
+        return await await_once(awaitable)
+
+    monkeypatch.setattr(decorator_module, '_await_once', watched_await_once)
+    storage = HookedBackend(InMemoryBackend())
+    calls: list[str] = []
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=lambda request: returned)
+    async with client_for(app) as client:
+        with pytest.raises(RuntimeError, match='key_scope did not return a valid scope'):  # answered with a 500
+            await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+    assert waited == []
+    assert calls == []
+    assert sum(storage.counts.values()) == 0
+    [record] = idemptx_records(caplog)
+    assert '.<lambda> failed for POST /pay: wrong type (UninitializedFuture).' in record.getMessage()
+
+
+class HidingItsDict(type):
+    """A metaclass whose classes raise when their __dict__ is read: what they define cannot be told."""
+
+    def __getattribute__(cls, name: str):
+        if name == '__dict__':
+            raise LookupError('alice@example.com')
+        return super().__getattribute__(name)
+
+
+class Untold(metaclass=HidingItsDict):
+    """An awaitable that gives a valid scope, of a class whose __dict__ cannot be read."""
+
+    def __init__(self) -> None:
+        self.awaited = 0
+
+    def __await__(self):
+        self.awaited += 1
+        yield from ()
+        return 'user-v1:alice'
+
+
+@pytest.mark.asyncio
+async def test_result_of_a_class_that_hides_what_it_defines_fails_the_request_without_being_awaited(caplog):
+    # Whether it can be awaited is told from its class, which does not tell: it is checked as a scope, and refused.
+    returned = Untold()
+    assert decorator_module._is_awaitable(returned) is False
+    storage = HookedBackend(InMemoryBackend())
+    calls: list[str] = []
+    app = build_sync_app(storage, counting_endpoint(calls), key_scope=lambda request: returned)
+    async with client_for(app) as client:
+        with pytest.raises(RuntimeError, match='key_scope did not return a valid scope'):  # answered with a 500
+            await asyncio.wait_for(send_as(client, 'alice'), STEP_TIMEOUT)
+    assert returned.awaited == 0
+    assert calls == []
+    assert sum(storage.counts.values()) == 0
+    [record] = idemptx_records(caplog)
+    assert '.<lambda> failed for POST /pay: wrong type (Untold).' in record.getMessage()
+    assert 'alice@example.com' not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first', ['returns', 'gives-up'])
 async def test_what_a_plain_key_scope_returns_is_disposed_of_once_whichever_comes_first(monkeypatch, first):
@@ -674,6 +749,50 @@ async def test_what_a_plain_key_scope_returns_is_disposed_of_once_whichever_come
 
     assert disposed == [value]
     assert handoff.take() is None
+
+
+def test_coroutine_a_plain_key_scope_returns_once_its_event_loop_has_closed_is_closed_in_its_thread(monkeypatch):
+    """
+    Its request gave up on key_scope, and its event loop closed, before key_scope returned: the worker thread disposes
+    of what it returned itself, once, as no event loop is left to do it on.
+    """
+    disposed: list[tuple[object, threading.Thread]] = []
+    dispose = decorator_module._dispose
+
+    def counted(value: object) -> None:
+        disposed.append((value, threading.current_thread()))
+        dispose(value)
+
+    monkeypatch.setattr(decorator_module, '_dispose', counted)
+
+    async def scope() -> str:
+        return 'user-v1:alice'
+
+    returned = scope()
+    loop = asyncio.new_event_loop()  # not the test's: none runs here
+    handoff = decorator_module._KeyScopeHandoff(loop)
+    returns = threading.Event()
+    failed: list[BaseException] = []
+
+    def worker() -> None:  # what the worker thread does once key_scope returns
+        try:
+            if returns.wait(STEP_TIMEOUT):
+                handoff.deliver(returned)
+        except BaseException as exc:
+            failed.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        handoff.abandon()  # the request gives up on key_scope
+        loop.close()
+    finally:
+        returns.set()
+    thread.join(STEP_TIMEOUT)
+    assert not thread.is_alive()
+    assert failed == []
+    assert disposed == [(returned, thread)]
+    assert inspect.getcoroutinestate(returned) == inspect.CORO_CLOSED
 
 
 @pytest.mark.asyncio
