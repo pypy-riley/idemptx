@@ -57,6 +57,7 @@ from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
 
 LEASE_MS = 3000
+RETENTION_MS = 2000
 
 
 @pytest_asyncio.fixture(params=adapter_params())
@@ -139,6 +140,54 @@ async def test_a_generation_goes_from_its_claim_to_its_result(side: Side) -> Non
     state = await side.state(d)
     assert set(state) == {'gen', f'result:{gen}'} and state['gen'][0] == third.gen
     assert_every_key_expires(state)
+
+
+def least_left(full_ms: int, since: float) -> float:
+    """The least that a time to live of `full_ms`, set after `since` (time.monotonic()), may have left by now."""
+    return full_ms - (time.monotonic() - since) * 1000 - 1  # PTTL rounds down to the millisecond
+
+
+@pytest.mark.asyncio
+async def test_refresh_gives_the_claim_and_the_mark_of_its_generation_a_whole_lease_again(side: Side) -> None:
+    d, owner = digest(), token()
+    gen = (await side.op('claim', d, owner)).gen
+    assert await side.op('claim', d, token()) == _Reply('follower', gen=gen)
+    for which in ('active', 'joined'):
+        await side.redis('pexpire', side.key(d, which), 1000)  # as if most of the lease had passed
+    since = time.monotonic()
+    assert await side.op('refresh', d, f'{gen}.{owner}', gen) == _Reply('value', value=1)
+    state = await side.state(d)
+    for which in ('active', 'joined'):
+        assert least_left(LEASE_MS, since) <= state[which][1] <= LEASE_MS
+
+
+@pytest.mark.asyncio
+async def test_refresh_leaves_the_mark_of_another_generation_alone(side: Side) -> None:
+    d, owner = digest(), token()
+    gen = (await side.op('claim', d, owner)).gen
+    other = '1700000000000001'  # an earlier generation
+    key = side.key(d, 'joined')
+    await side.redis('set', key, other, px=10_000)
+    expires = await side.redis('execute_command', 'PEXPIRETIME', key)
+    assert expires > 0
+    assert await side.op('refresh', d, f'{gen}.{owner}', gen) == _Reply('value', value=1)
+    joined, ttl = (await side.state(d))['joined']
+    assert joined == other and 0 < ttl <= 10_000
+    assert await side.redis('execute_command', 'PEXPIRETIME', key) == expires
+
+
+@pytest.mark.asyncio
+async def test_published_outcome_is_kept_for_the_whole_retention(side: Side) -> None:
+    d, owner = digest(), token()
+    gen = (await side.op('claim', d, owner)).gen
+    value = f'{gen}.{owner}'
+    assert await side.op('claim', d, token()) == _Reply('follower', gen=gen)
+    assert await side.op('finish', d, value, gen) == _Reply('value', value=1)
+    payload = payload_of(gen)
+    since = time.monotonic()
+    assert await side.op('publish', d, value, gen, payload) == _Reply('value', value=1)
+    kept, ttl = (await side.state(d))[f'result:{gen}']
+    assert kept == payload and least_left(RETENTION_MS, since) <= ttl <= RETENTION_MS
 
 
 def claim_in_thread(side: Side, d: str, budget: _OpBudget) -> _Reply:
@@ -531,6 +580,8 @@ MALFORMED_ACTIVE = {
     'generation-with-leading-zero': ('0700000000000001.' + 'a' * 32, LEASE_MS),
     'long-string': ('1' * 1000, LEASE_MS),
     'not-a-string': (None, LEASE_MS),
+    'short-token': ('1700000000000001.' + 'a' * 31, LEASE_MS),
+    'long-token': ('170000000000001.' + 'a' * 33, LEASE_MS),  # as long as a valid claim: a digit less in its generation
 }
 
 
