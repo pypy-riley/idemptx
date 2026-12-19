@@ -83,24 +83,20 @@ in a child process (`tests/loop_shutdown_child.py`) with a deadline enforced by 
 every change to a task that `@idempotent` makes, or to what a request does once it was cancelled.
 
 Poetry needs filelock, and every filelock release with the fixes for its security advisories needs Python 3.11:
-install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. idemptx itself can
-still be developed on Python 3.10: to give its environment that Python, run `poetry env use python3.10` before
-`make install`.
+install Poetry with Python 3.11 or later, for instance `pipx install --python python3.11 poetry`. To give the
+environment of idemptx another Python than Poetry's, run `poetry env use` with it, e.g. `poetry env use python3.11`,
+before `make install`.
 
 `.pre-commit-config.yaml` runs Ruff's linter and formatter on the files of each commit, once you turn its hooks on
 with `poetry run pre-commit install`. The hooks are optional, and `make install` installs pre-commit, which needs
-filelock as well, on Python 3.11 and later only. On Python 3.10, either install pre-commit with Python 3.11 or later,
-for instance `pipx install --python python3.11 pre-commit`, then run `pre-commit install`, or do without the hooks and
-run `make lint` and `make format` yourself. A Poetry environment set up on Python 3.10 before pre-commit was limited
-to Python 3.11 still holds filelock, pre-commit and virtualenv, which `make install` leaves in place: recreate the
-environment, or run `poetry lock` and then `poetry sync`, which removes the packages that the lock file does not list.
+filelock as well. Without the hooks, run `make lint` and `make format` yourself.
 
 ### Type checking
 
 idemptx ships `py.typed`, so its annotations are part of its public API. The files in `tests/typing/` show what a
 user's type checker must make of it: each `assert_type` states a type it must infer, and each
 `# type: ignore[<code>]` an error it must report on that line. `make typecheck` checks them with mypy `--strict`
-for Python 3.10 (configured under `[tool.mypy]` in `pyproject.toml`), and fails on an ignore that is not needed. They
+for Python 3.11 (configured under `[tool.mypy]` in `pyproject.toml`), and fails on an ignore that is not needed. They
 are imported by the tests as well, so they must also run. When you change a public signature, update them.
 `make typecheck` checks the code in `examples/` the same way.
 
@@ -114,43 +110,40 @@ poetry run pyright --verifytypes idemptx --ignoreexternal   # completeness of th
 
 ### Other redis-py and FastAPI versions
 
-`make install` installs the versions Poetry resolves for all of `python = "^3.10"`, i.e. the newest ones that still
-support Python 3.10 (redis-py 8.1, for instance). To run the tests with other versions, as the CI jobs do, install
-them over those with pip, in the same environment:
+`make install` installs the versions Poetry resolves for all of `python = "^3.11"`, i.e. the newest ones that still
+support Python 3.11. To run the tests with other versions, as the CI jobs do, install them over those with pip, in the
+same environment:
 
 ```bash
 make install
-poetry run python -m pip install --upgrade --upgrade-strategy eager 'redis==4.5.5' 'fastapi==0.110.1' 'pydantic>=2,<3'
+poetry run python -m pip install --upgrade --upgrade-strategy eager 'redis==4.5.5' 'fastapi==0.130.0' 'anyio>=4.10.0,<5' 'pydantic>=2,<3'
 poetry run python -m pip check
 IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 make test
 ```
 
-- For the newest versions allowed, use `'redis>=4.5.5,<9'` and `'fastapi>=0.110.1'` (on Python 3.11+ they are
+- For the newest versions allowed, use `'redis>=4.5.5,<9'` and `'fastapi>=0.130.0'` (on a newer Python they may be
   newer than what Poetry installed). `--upgrade-strategy eager` moves their own dependencies (starlette,
   pydantic-core, ...) up as well.
 - Don't run `poetry install` or `poetry sync` afterwards: they put Poetry's versions back. `make install` is how you
   return to them.
 - For another Redis server version, run it in Docker, e.g. `docker run --rm -p 127.0.0.1:6379:6379 redis:7-alpine`.
 
-The **Test (lowest versions)** job of CI tests one combination of old versions: the lowest redis-py and FastAPI that
-idemptx supports, Starlette 0.37.2, the one FastAPI 0.110.1 requires, and anyio 3.7.1, the last anyio 3, as the
-baseline tested for anyio 3 (`pyproject.toml` accepts anyio 3.4.0 and later); Pydantic is any 2.x. It installs them
-without `--upgrade-strategy eager`, so that the dependencies of FastAPI and redis-py stay at those versions too. To
-run it locally, use Python 3.10 and a Redis 7 server:
+The **Test (lowest versions)** job of CI tests one combination of old versions: the lowest Python, redis-py, FastAPI
+and anyio that idemptx supports, and Starlette 0.40.0 and Pydantic 2.7.0, the lowest that FastAPI 0.130.0 accepts. It
+installs them without `--upgrade-strategy eager`, so that the dependencies of FastAPI and redis-py stay at those
+versions too. To run it locally, use Python 3.11 and a Redis 7 server:
 
 ```bash
 make install
-poetry run python -m pip install 'redis==4.5.5' 'fastapi==0.110.1' 'starlette==0.37.2' 'anyio==3.7.1' 'pydantic>=2,<3'
+poetry run python -m pip install 'redis==4.5.5' 'fastapi==0.130.0' 'starlette==0.40.0' 'anyio==4.10.0' 'pydantic==2.7.0'
 poetry run python -m pip check
-poetry run python -I -c "import importlib.metadata as md; print([md.version(n) for n in ('redis', 'fastapi', 'starlette', 'anyio')])"
+poetry run python -I -c "import importlib.metadata as md; print([md.version(n) for n in ('redis', 'fastapi', 'starlette', 'anyio', 'pydantic')])"
 docker run --rm -d --name idemptx-redis7 -p 127.0.0.1:6379:6379 redis:7-alpine
 IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test-cov
 docker stop idemptx-redis7
 ```
 
-The versions printed must be `4.5.5`, `0.110.1`, `0.37.2` and `3.7.1`: the job fails otherwise. anyio 3 and anyio 4
-deliver the cancellation of a cancel scope differently (anyio 3 cancels a task whose wait is already over, anyio 4
-does not), which is why a cancellation test can pass with one and fail with the other.
+The versions printed must be `4.5.5`, `0.130.0`, `0.40.0`, `4.10.0` and `2.7.0`: the job fails otherwise.
 
 ### The payments example
 
@@ -163,7 +156,7 @@ runs the idemptx it is next to. Neither the wheel nor the sdist includes `exampl
 
 `make example` starts the app with `docker compose up --wait`, runs `client.py --check`, prints the app's logs if
 that fails, and removes the containers, network and volumes in any case. It needs Docker with Compose v2 and Python
-3.10 or later, but not `make install`. If port 8000 is taken, choose another one: `APP_PORT=8001 make example`. The
+3.11 or later, but not `make install`. If port 8000 is taken, choose another one: `APP_PORT=8001 make example`. The
 Payments example job of CI runs it, for pull requests and before every release as well.
 
 When you change behavior, defaults, response headers or the public API, run `make example`, and update the example,
@@ -176,24 +169,25 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
 
 - **Lint**: `make lint` and `make typecheck`, then `make check-links` and the tests of its script,
   `tests/test_check_doc_links.py`, with cmarkgfm, which only this job installs (see [Documentation](#documentation)).
-- **README translations**: `make check-translations`, on Python 3.10 (see [README translations](#readme-translations)).
-- **Payments example**: `make example`, with `client.py` on Python 3.10 (see
+- **README translations**: `make check-translations`, on Python 3.11 (see [README translations](#readme-translations)).
+- **Payments example**: `make example`, with `client.py` on Python 3.11 (see
   [The payments example](#the-payments-example)).
-- **Test**, twelve jobs, named after what they install: a Python version (3.10 to 3.15), a redis-py version (4.5.5,
+- **Test**, ten jobs, named after what they install: a Python version (3.11 to 3.15), a redis-py version (4.5.5,
   the newest 5.x, 6.x or 7.x, or `latest`, the newest release the range in `pyproject.toml` allows on that Python), a
-  FastAPI version (0.110.1 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
+  FastAPI version (0.130.0 or the newest) and a Redis server (7 or 8). Each Python version runs with each FastAPI
   version and with redis-py `latest`, and redis-py 4.5.5 and `latest` each run with each FastAPI version, each Redis
   server and the newest Python. Each job installs its versions as above, runs `pip check`, prints the versions under
   test and runs `make test-cov` against its Redis server, then uploads the coverage to Codecov (see
   [Coverage](#coverage)). The job with the newest Python, redis-py and FastAPI then runs `make typecheck`, and mypy for
   its own Python version.
-- **Test (lowest versions)**: Python 3.10, redis-py 4.5.5, FastAPI 0.110.1, Starlette 0.37.2, anyio 3.7.1 and Redis
-  7, pinned with pip and checked before `make test-cov` runs (see
-  [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette and anyio
-  to their newest versions, so only this job runs anyio 3. Unlike them, it does not upload its coverage to Codecov.
-  This job and the twelve test jobs, which take 3 to 9 minutes, are cancelled after 30 (`timeout-minutes`), to limit
-  how long one that hangs, such as a run of the tests that never exits, takes up a runner.
-- **Build**, on Python 3.10 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
+- **Test (lowest versions)** runs on Python 3.11 with the Redis 7 service image. It pins redis-py 4.5.5, FastAPI
+  0.130.0, Starlette 0.40.0, anyio 4.10.0 and Pydantic 2.7.0 with pip. It checks the Python version and all five package
+  versions before running `make test-cov` (see
+  [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette, anyio and
+  Pydantic to their newest versions, so only this job runs these. Unlike them, it does not upload its coverage to
+  Codecov. This job and the ten test jobs, which take 3 to 9 minutes, are cancelled after 30 (`timeout-minutes`), to
+  limit how long one that hangs, such as a run of the tests that never exits, takes up a runner.
+- **Build**, on Python 3.11 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 
 The jobs that use Poetry (Lint, the test jobs and the [redis-py canary](#redis-py-canary)) install it with Python
@@ -202,9 +196,9 @@ The jobs that use Poetry (Lint, the test jobs and the [redis-py canary](#redis-p
 prints the Python and the filelock of both environments, and fails on a filelock older than 4.3.0.
 
 The ruleset that protects `main` (see [Branches, commits and pull requests](#branches-commits-and-pull-requests))
-requires these 18 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
-`README translations`, `Payments example`, `Test (lowest versions)`, `Build and smoke-test wheel (Python 3.10)`,
-`Build and smoke-test wheel (Python 3.15)`, and the twelve
+requires these 16 checks, with GitHub Actions as their source, by the names GitHub shows for the jobs: `Lint`,
+`README translations`, `Payments example`, `Test (lowest versions)`, `Build and smoke-test wheel (Python 3.11)`,
+`Build and smoke-test wheel (Python 3.15)`, and the ten
 `Test (Python <python>, redis-py <redis-py>, FastAPI <fastapi>, Redis <redis-server>)` jobs, one for each entry of
 the matrix of the `test` job in `.github/workflows/ci.yml`: their full names come from there. A required check that
 no job reports any more keeps every pull request waiting for it, and a new job is not required until it is added to
@@ -227,7 +221,7 @@ badge in the same pull request, in `README.md` and, unchanged, in every translat
 
 ### Coverage
 
-Once its tests pass, each of the twelve test jobs (the matrix of the `test` job) uploads the `coverage.xml` that
+Once its tests pass, each of the ten test jobs (the matrix of the `test` job) uploads the `coverage.xml` that
 `make test-cov` writes to [Codecov](https://app.codecov.io/gh/pypy-riley/idemptx), with `codecov/codecov-action`;
 **Test (lowest versions)** does not. Codecov merges the reports of all the test jobs of a commit into one; each upload
 carries the name of its job, which Codecov lists under the commit.
@@ -248,7 +242,7 @@ downloads the Codecov CLI over a connection that stalls: without it, the step wo
 failed, and `continue-on-error` then lets the job go on. The test jobs, which the ruleset on `main` requires (see
 [CI](#ci)) and a release waits for, still run all their existing checks, including the type checks in the
 newest-version job; a failed coverage upload does not change their result. The upload is a step of the test jobs, not a
-job: it adds no check, and the 18 required checks stay those listed in [CI](#ci).
+job: it adds no check, and the 16 required checks stay those listed in [CI](#ci).
 
 `codecov.yml`, at the root of the repository, sets what Codecov reports. It posts no comment on pull requests
 (`comment: false`), and its two statuses are informational: `codecov/project`, the coverage of the whole project, and
@@ -520,7 +514,7 @@ The checklist in `.github/PULL_REQUEST_TEMPLATE.md`, which GitHub puts in every 
 rules: when you change one of them, change the checklist too.
 
 `main` is protected by a ruleset, **Protect main**: changes reach it only through a pull request, and only once all
-18 checks of CI pass (see [CI](#ci)); no approving review is required. Nobody can push to `main` directly, force-push
+16 checks of CI pass (see [CI](#ci)); no approving review is required. Nobody can push to `main` directly, force-push
 it or delete it. Repository admins can bypass the ruleset, but only to merge a pull request: they cannot push to
 `main` directly either.
 

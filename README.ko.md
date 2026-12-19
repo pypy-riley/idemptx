@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:eecba2a812d00a984c7ec980cebf0cd6f3ec281617351f4c700b7827e21d7eef -->
+<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -10,7 +10,7 @@
 [![Coverage](https://img.shields.io/codecov/c/github/pypy-riley/idemptx)](https://app.codecov.io/gh/pypy-riley/idemptx)
 [![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
 [![Downloads](https://img.shields.io/pepy/dt/idemptx?label=downloads)](https://pepy.tech/projects/idemptx)
-[![Python versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
+[![Python versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -42,7 +42,7 @@
 pip install idemptx
 ```
 
-Python 3.10 이상이 필요하며, redis-py `>=4.5.5,<9`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
+Python 3.11 이상과 FastAPI 0.130.0 이상(따라서 Pydantic 2)이 필요하며, redis-py `>=4.5.5,<9`와 AnyIO `>=4.10.0,<5`가 함께 설치됩니다. 지원하는 Redis 서버와 주의해야 할 클라이언트 설정은 [Redis 호환성](#-redis-호환성)을 참고하십시오.
 
 ---
 

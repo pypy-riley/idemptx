@@ -3,14 +3,13 @@
 # pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 
 from collections.abc import Coroutine
-from typing import Annotated, Any
+from typing import Annotated, Any, assert_type
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from idemptx import idempotent
 from idemptx.backend import InMemoryBackend
 from pydantic import BaseModel
-from typing_extensions import assert_type
 
 app = FastAPI()
 router = APIRouter()

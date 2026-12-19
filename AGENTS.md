@@ -115,12 +115,12 @@ IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 mak
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
 resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
 included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally. Each of the
-twelve test jobs of the `test` matrix also uploads the `coverage.xml` of `make test-cov` to Codecov, authenticated with
-a GitHub OIDC token rather than a stored secret; the `Test (lowest versions)` job, which runs the lowest redis-py and
-FastAPI with anyio 3, uploads nothing and has no `id-token: write`. The upload must never fail a job or hold it up: keep
-`fail_ci_if_error: false`, `continue-on-error: true` and `timeout-minutes` on that step, so that a failed or hanging
-upload leaves the job's result to its other checks; `codecov.yml` keeps Codecov's statuses informational (see "Coverage"
-in CONTRIBUTING.md).
+ten test jobs of the `test` matrix also uploads the `coverage.xml` of `make test-cov` to Codecov, authenticated with a
+GitHub OIDC token rather than a stored secret; the `Test (lowest versions)` job, which runs the lowest Python, redis-py,
+FastAPI and anyio that idemptx supports, uploads nothing and has no `id-token: write`. The upload must never fail a job
+or hold it up: keep `fail_ci_if_error: false`, `continue-on-error: true` and `timeout-minutes` on that step, so that a
+failed or hanging upload leaves the job's result to its other checks; `codecov.yml` keeps Codecov's statuses
+informational (see "Coverage" in CONTRIBUTING.md).
 
 Every CI job that uses Poetry installs it with Python 3.12, in a virtualenv of its own, gives the project the job's
 Python with `poetry env use`, and runs `scripts/check_filelock.py` in both environments: keep it so in a job you add or
@@ -300,7 +300,7 @@ that prove them under concurrency:
   the event loop, as anyio's do. `daemon=True` would cut short the calls of every application as it exits, and
   `daemon=False` would make an application whose loop runs in a daemon thread wait for a Redis that does not answer. The
   thread hands over a result or an exception as a value (`_ThreadOutcome`), never with `Future.set_exception`, which on
-  some supported versions of Python, such as 3.10, refuses a StopIteration, and which leaves an exception that nobody
+  some supported versions of Python, such as 3.11, refuses a StopIteration, and which leaves an exception that nobody
   retrieves once the loop has closed. It runs in a copy of the context without the name of the async library that
   sniffio keeps there (`_thread_context`), as anyio's do. It sends the one command of its step: what follows NOSCRIPT is
   the request's to start, so a claim may outlive a process that exits, and the documentation promises neither that it is
@@ -331,10 +331,10 @@ that prove them under concurrency:
 
 - Put all imports at the top of the file, unless a circular import or another specific, justified reason requires
   otherwise.
-- Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.10.
+- Ruff is configured in `pyproject.toml` under `[tool.ruff]`: line length 120, single quotes, target Python 3.11.
   Run `make format` and `make lint` before committing.
-- Code must run on Python 3.10 (CI tests 3.10–3.15): no 3.11+ APIs such as `tomllib`, `asyncio.timeout` or
-  `asyncio.TaskGroup` in `src/`, `tests/`, `scripts/` or `examples/`.
+- Code must run on Python 3.11 (CI tests 3.11–3.15): no 3.12+ APIs such as `itertools.batched`, `typing.override` or
+  `asyncio.eager_task_factory` in `src/`, `tests/`, `scripts/` or `examples/`.
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).

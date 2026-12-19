@@ -316,25 +316,23 @@ qualified name, as long as that module holds that same class under that name (se
 the constraints `Gt`, `Ge`, `Lt`, `Le`, `Interval`, `MultipleOf`, `MinLen`, `MaxLen` and `Len` of `annotated_types`
 with such values; and pydantic's `Field` whose arguments are such values, and whose constraints are among `gt`, `ge`,
 `lt`, `le`, `multiple_of`, `min_length` and `max_length` (with Pydantic 2, other constraints, such as `pattern` or
-`strict`, are not encoded, nor is a float, a function or an `AliasPath`). A route whose response model or settings it
-cannot encode that way is coalesced within each event loop only, and a warning is logged once: say, one whose response
-model is a class defined in a function, a type alias (`TypeAliasType`, or `type Items = ...`), a type variable, a
-reference by name or a generic model of Pydantic 1, or holds other metadata in `Annotated`, such as a serializer or a
-validator.
+`strict`, are not encoded, nor is a float, a function or an `AliasPath`). A route whose response model or settings
+idemptx cannot encode that way is coalesced within each event loop only, and a warning is logged once. Examples include
+a class defined in a function, a type alias (`TypeAliasType` or `type Items = ...`), a type variable, a reference by
+name, or an `Annotated` type with a serializer or validator that idemptx cannot encode.
 
-A class is found by what its module holds, not by how it was made. One defined at the top level of a module is found,
-and so is one that pydantic's `create_model` made, if the module holds it under the name it was made with:
-`Page = create_model('Page', ...)`, or `Page = make()` where the function `make` returns `create_model('Page', ...)`
-(with Pydantic 1, pass `__module__=__name__`: its classes name `pydantic.main` as their module otherwise). One held
-under another name, such as `Rows = create_model('Page', ...)` or `Rows = make()`, is not, nor is a class that a `class`
-statement defines in the body of a function (its qualified name holds `<locals>`), even once the function returned it
-and the module holds it under its name: its route is coalesced within each event loop only. idemptx checks this again
-for each request and before each claim in Redis: from the moment the module holds another class under that name, or
-none, the route's requests are coalesced within each event loop only, and never join a group that waits for a run of
-another process. What it cannot check is that a name stands for the same class in every process: each process that takes
-part in a run, from its claim to the last response handed out, must hold the same class under that name. To change the
-class behind a name while other processes still run the old one, as in a rolling deploy, change `namespace` with it (see
-above).
+A class is found by what its module holds, not by how it was made. A class defined at the top level of a module is
+found, as is one made by Pydantic's `create_model` if the module holds it under the name it was made with. For example,
+both `Page = create_model('Page', ...)` and `Page = make()` work when `make` returns `create_model('Page', ...)` and the
+class names that module. One held under another name, such as `Rows = create_model('Page', ...)` or `Rows = make()`, is
+not, nor is a class that a `class` statement defines in the body of a function (its qualified name holds `<locals>`),
+even once the function returned it and the module holds it under its name: its route is coalesced within each event loop
+only. idemptx checks this again for each request and before each claim in Redis: from the moment the module holds
+another class under that name, or none, the route's requests are coalesced within each event loop only, and never join a
+group that waits for a run of another process. What it cannot check is that a name stands for the same class in every
+process: each process that takes part in a run, from its claim to the last response handed out, must hold the same class
+under that name. To change the class behind a name while other processes still run the old one, as in a rolling deploy,
+change `namespace` with it (see above).
 
 |               | `@idempotent`                                                 | `@coalesce` with Redis                                |
 |---------------|---------------------------------------------------------------|-------------------------------------------------------|

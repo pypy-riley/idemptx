@@ -3,7 +3,7 @@
 # pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 
 from collections.abc import Awaitable, Coroutine
-from typing import Any
+from typing import Any, assert_type
 
 from fastapi import FastAPI, Request, Response
 from idemptx import CoalesceKeyFunc, coalesce, idempotent
@@ -11,7 +11,6 @@ from idemptx.backend import AsyncRedisBackend, InMemoryBackend, RedisBackend
 from idemptx.backend.base import StorageBackend
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
-from typing_extensions import assert_type
 
 app = FastAPI()
 backend = InMemoryBackend()

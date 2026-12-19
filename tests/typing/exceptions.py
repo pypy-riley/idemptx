@@ -2,6 +2,8 @@
 
 # pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 
+from typing import assert_type
+
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from idemptx import (
@@ -13,7 +15,6 @@ from idemptx import (
     idempotency_exception_handler,
     install_exception_handlers,
 )
-from typing_extensions import assert_type
 
 app = FastAPI()
 install_exception_handlers(app)

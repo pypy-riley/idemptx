@@ -77,7 +77,7 @@ jobs:
       # The oldest Python idemptx supports; the check needs only the standard library.
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       # Every README.<language>.md must name the hash of the current README.md in its first line: a change to
       # README.md needs the same change in each translation (see "README translations" in CONTRIBUTING.md).
       - name: Check that each translation matches README.md
@@ -93,7 +93,7 @@ jobs:
       # client.py needs only the standard library: run it on the oldest Python idemptx supports.
       - uses: actions/setup-python@v7
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       # Builds the app's image with the idemptx of this checkout, starts it with Redis, runs client.py --check, which
       # checks the payment status codes, selected headers, replayed bodies and charge counts after the first replay and
       # at the end (it fails if one is not what examples/payments/README.md describes), and removes the containers.
@@ -123,17 +123,15 @@ jobs:
         # The newest Python runs both redis-py 4.5.5 and latest, and every Python runs latest. `typecheck` runs the
         # type checks as well (see that step).
         include:
-          - {python: '3.10', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
           - {python: '3.14', redis-py: '4.5.5', fastapi: 'latest', redis-server: '8'}
-          - {python: '3.15', redis-py: '4.5.5', fastapi: '0.110.1', redis-server: '7'}
+          - {python: '3.15', redis-py: '4.5.5', fastapi: '0.130.0', redis-server: '7'}
           - {python: '3.11', redis-py: '5.*', fastapi: 'latest', redis-server: '7'}
-          - {python: '3.12', redis-py: '6.*', fastapi: '0.110.1', redis-server: '8'}
+          - {python: '3.12', redis-py: '6.*', fastapi: '0.130.0', redis-server: '8'}
           - {python: '3.13', redis-py: '7.*', fastapi: 'latest', redis-server: '8'}
-          - {python: '3.10', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
-          - {python: '3.11', redis-py: 'latest', fastapi: '0.110.1', redis-server: '8'}
+          - {python: '3.11', redis-py: 'latest', fastapi: '0.130.0', redis-server: '8'}
           - {python: '3.12', redis-py: 'latest', fastapi: 'latest', redis-server: '7'}
-          - {python: '3.13', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
-          - {python: '3.14', redis-py: 'latest', fastapi: '0.110.1', redis-server: '7'}
+          - {python: '3.13', redis-py: 'latest', fastapi: '0.130.0', redis-server: '7'}
+          - {python: '3.14', redis-py: 'latest', fastapi: '0.130.0', redis-server: '7'}
           - {python: '3.15', redis-py: 'latest', fastapi: 'latest', redis-server: '8', typecheck: true}
     services:
       redis:
@@ -180,8 +178,8 @@ jobs:
           poetry env use "$PYTHON"
           make install
           poetry run python -I scripts/check_filelock.py
-      # Poetry resolves one set of versions for all of python = "^3.10", so `make install` gives every Python the
-      # newest versions that still support 3.10. Install this job's versions over them with pip, and never run
+      # Poetry resolves one set of versions for all of python = "^3.11", so `make install` gives every Python the
+      # newest versions that still support 3.11. Install this job's versions over them with pip, and never run
       # `poetry install` or `poetry sync` afterwards, which would put Poetry's back.
       - name: Install redis-py ${{ matrix.redis-py }} and FastAPI ${{ matrix.fastapi }}
         env:
@@ -201,18 +199,20 @@ jobs:
           }
           redis_spec="$(spec redis "$REDIS_PY")"
           fastapi_spec="$(spec fastapi "$FASTAPI")"
-          echo "Installing $redis_spec $fastapi_spec"
+          # pip resolves these without the requirements of idemptx itself: give it the anyio range of pyproject.toml.
+          anyio_spec="$(spec anyio latest)"
+          echo "Installing $redis_spec $fastapi_spec $anyio_spec"
           # eager: also move the dependencies of these (starlette, pydantic-core, ...) to the newest versions they
-          # allow on this Python, rather than keeping the ones Poetry chose for Python 3.10.
+          # allow on this Python, rather than keeping the ones Poetry chose for Python 3.11.
           poetry run python -m pip install --upgrade --upgrade-strategy eager \
-            "$redis_spec" "$fastapi_spec" 'pydantic>=2,<3'
+            "$redis_spec" "$fastapi_spec" "$anyio_spec" 'pydantic>=2,<3'
           poetry run python -m pip check
       - name: Show the versions under test
         run: |
           poetry run python -I -c "
           import importlib.metadata as md
 
-          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis', 'lupa'):
+          for name in ('redis', 'fastapi', 'starlette', 'anyio', 'pydantic', 'fakeredis', 'lupa'):
               print(name, md.version(name))
           "
       - name: Test with coverage
@@ -249,11 +249,10 @@ jobs:
 
   # The test jobs install their redis-py and FastAPI with --upgrade-strategy eager, which moves every other dependency
   # (Starlette, anyio, ...) to the newest version allowed. This job tests one combination of old versions instead, and
-  # fails if pip installed any other: the lowest redis-py and FastAPI that idemptx supports, Starlette 0.37.2, the one
-  # FastAPI 0.110.1 requires, and anyio 3.7.1, the last anyio 3, as the baseline tested for anyio 3 (pyproject.toml
-  # accepts anyio 3.4.0 and later). Pydantic is any 2.x. CONTRIBUTING.md ("Other redis-py and FastAPI versions") shows
-  # how to run it locally. Unlike the test jobs, it uploads no coverage to Codecov, so it needs no id-token: write and
-  # has the workflow's permissions.
+  # fails if pip installed any other: the lowest Python, redis-py, FastAPI and anyio that idemptx supports, and the
+  # lowest Starlette and Pydantic that FastAPI 0.130.0 accepts. CONTRIBUTING.md ("Other redis-py and FastAPI versions")
+  # shows how to run it locally. Unlike the test jobs, it uploads no coverage to Codecov, so it needs no id-token: write
+  # and has the workflow's permissions.
   test-lowest:
     name: Test (lowest versions)
     runs-on: ubuntu-latest
@@ -271,10 +270,10 @@ jobs:
     env:
       IDEMPTX_TEST_REDIS_URL: redis://localhost:6379/0
       IDEMPTX_REQUIRE_REAL_REDIS: '1'
-      LOWEST: redis==4.5.5 fastapi==0.110.1 starlette==0.37.2 anyio==3.7.1
+      LOWEST: redis==4.5.5 fastapi==0.130.0 starlette==0.40.0 anyio==4.10.0 pydantic==2.7.0
     steps:
       - uses: actions/checkout@v7
-      # As in the lint job: Poetry runs on Python 3.12, the project on Python 3.10, set up last, the python on PATH.
+      # As in the lint job: Poetry runs on Python 3.12, the project on Python 3.11, set up last, the python on PATH.
       - uses: actions/setup-python@v7
         id: poetry-python
         with:
@@ -282,7 +281,7 @@ jobs:
       - uses: actions/setup-python@v7
         id: python
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       - name: Install Poetry
         env:
           POETRY_PYTHON: ${{ steps.poetry-python.outputs.python-path }}
@@ -306,7 +305,7 @@ jobs:
         run: |
           # $LOWEST unquoted: one argument per requirement.
           # shellcheck disable=SC2086
-          poetry run python -m pip install $LOWEST 'pydantic>=2,<3'
+          poetry run python -m pip install $LOWEST
           poetry run python -m pip check
       - name: Check the versions under test
         run: |
@@ -323,7 +322,7 @@ jobs:
               if installed != expected:
                   wrong.append(f'{name} {installed}, not {expected}')
           print('Python', sys.version)
-          assert sys.version_info[:2] == (3, 10), sys.version
+          assert sys.version_info[:2] == (3, 11), sys.version
           assert not wrong, wrong
           "
       - name: Test with coverage
@@ -335,7 +334,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.10', '3.15']
+        python-version: ['3.11', '3.15']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

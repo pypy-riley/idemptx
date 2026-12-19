@@ -84,9 +84,8 @@ connections. What follows is what the client's settings mean for idemptx.
   (`Could not confirm storing the response ...`) and its lock stays until `lock_ttl` expires.
 - **Servers and proxies without `HELLO`**: redis-py 8 speaks RESP3 by default, which opens every connection with
   `HELLO`. Redis before 6 and some proxies and Redis-compatible services do not support it: redis-py 8.2 then falls
-  back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`, and 8.1 is what pip installs on
-  Python 3.10 (8.2 needs Python 3.11). Create the client with `protocol=2` for such a server:
-  `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
+  back to RESP2 with a warning, but 8.0 and 8.1 fail with `unknown command 'HELLO'`. Create the client with
+  `protocol=2` for such a server: `redis.Redis(host='localhost', port=6379, protocol=2)` (redis-py 5+).
 - **What is at the other end must be Redis**: a lock counts as taken, extended or released, and a response as stored,
   only on a value that redis-py returns when Redis did so (*Response callbacks* below lists these values). When redis-py
   returns any other value to `RedisBackend` or `AsyncRedisBackend`, the operation raises `redis.InvalidResponse`, a

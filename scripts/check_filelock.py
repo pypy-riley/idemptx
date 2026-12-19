@@ -1,10 +1,9 @@
 """Print the Python and the filelock of the environment that runs this script; fail on a filelock older than 4.3.0.
 
 CI runs it in the environment of Poetry and in the project's (see "CI" in CONTRIBUTING.md): filelock releases before
-4.3.0 have known security advisories, and every release with their fixes needs Python 3.11, so an environment on
-Python 3.10 must not have filelock at all. Versions compare as PEP 440 orders them, so a pre-release of 4.3.0 fails as
-well. That needs packaging, which both environments have: Poetry depends on it, and it is a dev dependency of the
-project. Without it, the script fails at its import.
+4.3.0 have known security advisories. An environment without filelock passes, as it has none to fix. Versions compare
+as PEP 440 orders them, so a pre-release of 4.3.0 fails as well. That needs packaging, which both environments have:
+Poetry depends on it, and it is a dev dependency of the project. Without it, the script fails at its import.
 """
 
 import importlib.metadata

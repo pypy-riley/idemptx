@@ -11,6 +11,13 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ### Breaking changes
 
+- **Python 3.11, FastAPI 0.130.0 and anyio 4.10.0 or later.** idemptx now requires Python `>=3.11` (was `>=3.10`),
+  FastAPI `>=0.130.0` (was `>=0.110.1`) and anyio `>=4.10.0,<5` (was `>=3.4.0,<5`); redis-py stays `>=4.5.5,<9`. pip
+  does not install this version on Python 3.10. FastAPI 0.130.0 requires Starlette `>=0.40.0,<1.0.0` and Pydantic
+  `>=2.7.0`. It raises `PydanticV1NotSupportedError` when you declare a `pydantic.v1` model as a request body or
+  response model. If you return an instance without declaring a response model, the error can occur when FastAPI encodes
+  the response. Migrate these models to Pydantic 2 before upgrading, and read
+  [Upgrading from 0.5.x](#upgrading-from-05x).
 - `RedisBackend` and `AsyncRedisBackend` need a Redis server that runs Lua scripts (`EVALSHA` and `SCRIPT LOAD`). The
   `WATCH`/`MULTI`/`EXEC` transactions that the lock fell back to on a server without them are gone: on such a server,
   each request that needs the lock now fails before it takes the lock and before its endpoint runs, with a
@@ -55,10 +62,14 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ### Upgrading from 0.5.x
 
-The options and their defaults and the supported versions of Python, redis-py and FastAPI are those of 0.5.3, and the
-backend interface is that of 0.5.3 without `set`.
+The options and their defaults and the supported versions of redis-py are those of 0.5.3, and the backend interface is
+that of 0.5.3 without `set`. The lowest supported versions of Python, FastAPI and anyio are higher than those of 0.5.3
+(see *Breaking changes*).
 
-1. **Check that your Redis runs Lua scripts**, with the connection settings and the user of your application. Load a
+1. **Move to Python 3.11, FastAPI 0.130.0 and anyio 4.10.0 or later first, on 0.5.x**, which supports them, and
+   migrate any model of Pydantic 1 or of `pydantic.v1` to Pydantic 2. Check your application and its responses before
+   upgrading idemptx so you can distinguish dependency and model changes from the idemptx upgrade.
+2. **Check that your Redis runs Lua scripts**, with the connection settings and the user of your application. Load a
    script, then run it by the SHA that this prints:
 
    ```bash
@@ -73,19 +84,19 @@ backend interface is that of 0.5.3 without `set`.
 
    If another user loads the scripts for your application, run `SCRIPT LOAD` as that user and `EVALSHA` as the user of
    your application, and have the new script, the one that takes the lock, loaded too.
-2. **If it does not run them, change that before you upgrade.** Allow the scripts, or move to a Redis that runs them. If
+3. **If it does not run them, change that before you upgrade.** Allow the scripts, or move to a Redis that runs them. If
    you move, take the keys along with the time they have left, and never let instances on the old and the new server
    serve the same requests: each server would have locks and responses of its own.
-3. **Keep `+watch +multi +exec +unwatch`, if your Redis user has them, until no process runs 0.5.x any more.** You can
+4. **Keep `+watch +multi +exec +unwatch`, if your Redis user has them, until no process runs 0.5.x any more.** You can
    then remove any of these permissions that nothing else using this Redis account needs. A backend object of 0.5.x that
    once found no scripts uses the transactions for as long as its process runs, also after you allow the scripts.
    Without these permissions, it would take locks that it cannot release.
-4. **In tests with fakeredis**, install `fakeredis[lua]`.
-5. **If your code calls `set` of a backend**, write with `commit_result` instead, and read with `get` (see *Breaking
+5. **In tests with fakeredis**, install `fakeredis[lua]`.
+6. **If your code calls `set` of a backend**, write with `commit_result` instead, and read with `get` (see *Breaking
    changes*).
-6. **If you write cached responses yourself**, ensure that records under current keys use format version 2 before you
+7. **If you write cached responses yourself**, ensure that records under current keys use format version 2 before you
    upgrade. Preserve their remaining TTL and do not discard live idempotency records.
-7. **If you override `default_detail` or match lock errors in logs**, check the response text and log patterns listed
+8. **If you override `default_detail` or match lock errors in logs**, check the response text and log patterns listed
    under *Changed*.
 
 This version computes the same storage keys and signatures as 0.5.x and uses the same Redis key names, locks and cache
@@ -94,6 +105,10 @@ of both can serve the same requests at the same time, as during a rolling deploy
 unversioned 0.2.x format, which 0.5.x can still replay if signature validation is disabled or the signature matches, it
 refuses (see *Breaking changes*). On a Redis that does not run them, don't deploy it: each request that needs the lock
 fails with a `redis.ResponseError` (a `500`, unless your application handles it).
+
+Replaying a cached response preserves the stored body bytes. When FastAPI serializes a new return value, a different
+version of FastAPI may produce different bytes for the same value. If the endpoint returns a `Response` directly,
+idemptx uses its body as supplied.
 
 If you upgrade from a version before 0.5.3, read [Upgrading from 0.5.2](#upgrading-from-052) as well, which also says
 what to read when you upgrade from an earlier version.

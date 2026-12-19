@@ -14,7 +14,7 @@ import asyncio
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import redis
 import redis.asyncio as aioredis
@@ -104,7 +104,7 @@ class FakePaymentProvider:
             order_id=order_id,
             amount=amount,
             currency=currency,
-            created_at=datetime.now(timezone.utc),
+            created_at=datetime.now(UTC),
         )
         self.ledger.append(charge)
         return charge

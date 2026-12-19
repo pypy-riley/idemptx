@@ -6,7 +6,7 @@
 [![Coverage](https://img.shields.io/codecov/c/github/pypy-riley/idemptx)](https://app.codecov.io/gh/pypy-riley/idemptx)
 [![PyPI - Version](https://img.shields.io/pypi/v/idemptx?color=blue)](https://pypi.org/project/idemptx/)
 [![Downloads](https://img.shields.io/pepy/dt/idemptx?label=downloads)](https://pepy.tech/projects/idemptx)
-[![Python versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
+[![Python versions](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue)](https://github.com/pypy-riley/idemptx/blob/main/.github/workflows/ci.yml)
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
@@ -41,8 +41,9 @@ Supports Redis as backend for deduplication, distributed locking, and response c
 pip install idemptx
 ```
 
-Requires Python 3.10+, and installs redis-py `>=4.5.5,<9`. See [Redis Compatibility](#-redis-compatibility) for the
-supported Redis servers and the client settings that matter.
+Requires Python 3.11+ and FastAPI 0.130.0+ (and with it Pydantic 2), and installs redis-py `>=4.5.5,<9` and AnyIO
+`>=4.10.0,<5`. See [Redis Compatibility](#-redis-compatibility) for the supported Redis servers and the client settings
+that matter.
 
 ---
 
