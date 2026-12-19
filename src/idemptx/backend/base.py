@@ -36,7 +36,6 @@ class StorageBackend(ABC):
         :param key: The cache key used for retrieval
         :return: A dictionary containing cached response data, or None if not found or expired
         """
-        pass
 
     @abstractmethod
     def acquire_lock(
@@ -58,7 +57,6 @@ class StorageBackend(ABC):
         :param token: Unique token identifying the caller; required to release or refresh the lock
         :return: True if the lock is held by ``token`` (acquired now or already), False if another token holds it
         """
-        pass
 
     @abstractmethod
     def release_lock(
@@ -75,7 +73,6 @@ class StorageBackend(ABC):
             not mean that another caller holds the lock: it may have expired, or an earlier attempt of the same
             release (a command retried after its reply was lost) may have released it already.
         """
-        pass
 
     @abstractmethod
     def refresh_lock(
@@ -92,7 +89,6 @@ class StorageBackend(ABC):
         :param token: The token passed to ``acquire_lock``
         :return: True if the lock is still held by ``token`` and was extended, False otherwise
         """
-        pass
 
     @abstractmethod
     def commit_result(
@@ -119,7 +115,6 @@ class StorageBackend(ABC):
             another caller owns the key: an earlier attempt of the same commit (a command retried after its reply
             was lost) may have stored ``value`` and released the lock already.
         """
-        pass
 
 
 class AsyncStorageBackend(ABC):
@@ -140,7 +135,6 @@ class AsyncStorageBackend(ABC):
         :param key: The cache key used for retrieval
         :return: A dictionary containing cached response data, or None if not found or expired
         """
-        pass
 
     @abstractmethod
     async def acquire_lock(self, key: Annotated[str, 'Lock key'], ttl: float, token: str) -> bool:
@@ -157,7 +151,6 @@ class AsyncStorageBackend(ABC):
         :param token: Unique token identifying the caller; required to release or refresh the lock
         :return: True if the lock is held by ``token`` (acquired now or already), False if another token holds it
         """
-        pass
 
     @abstractmethod
     async def release_lock(self, key: Annotated[str, 'Lock key'], token: str) -> bool:
@@ -170,7 +163,6 @@ class AsyncStorageBackend(ABC):
             not mean that another caller holds the lock: it may have expired, or an earlier attempt of the same
             release (a command retried after its reply was lost) may have released it already.
         """
-        pass
 
     @abstractmethod
     async def refresh_lock(self, key: Annotated[str, 'Lock key'], ttl: float, token: str) -> bool:
@@ -182,7 +174,6 @@ class AsyncStorageBackend(ABC):
         :param token: The token passed to ``acquire_lock``
         :return: True if the lock is still held by ``token`` and was extended, False otherwise
         """
-        pass
 
     @abstractmethod
     async def commit_result(
@@ -201,4 +192,3 @@ class AsyncStorageBackend(ABC):
             another caller owns the key: an earlier attempt of the same commit (a command retried after its reply
             was lost) may have stored ``value`` and released the lock already.
         """
-        pass

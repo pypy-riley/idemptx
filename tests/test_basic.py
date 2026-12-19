@@ -1,10 +1,12 @@
 import functools
+import inspect
 from typing import Any
 
 import pytest
 from fastapi import Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from idemptx import coalesce, idempotent
+from idemptx import decorator as decorator_module
 from idemptx.backend import InMemoryBackend
 
 PLACEHOLDER = getattr(functools, 'Placeholder', None)
@@ -82,3 +84,25 @@ async def test_placeholder_of_functools_reaches_a_def_endpoint_as_any_other_valu
         response = await client.get('/value', headers=headers)
 
     assert (response.status_code, response.json()) == (200, {'as it was': True})
+
+
+class AsyncCall:
+    async def __call__(self, request: Request, extra: str = '') -> dict[str, str]:
+        return {'extra': extra}
+
+
+class PlainCall:
+    def __call__(self, request: Request, extra: str = '') -> dict[str, str]:
+        return {'extra': extra}
+
+
+@pytest.mark.parametrize(('endpoint', 'is_async'), [(AsyncCall(), True), (PlainCall(), False)], ids=['async', 'plain'])
+def test_partial_of_an_object_is_an_async_endpoint_if_the_call_of_the_object_is(endpoint: Any, is_async: bool) -> None:
+    # The partial wraps a callable instance, so inspect.iscoroutinefunction does not see its async __call__ method.
+    assert not inspect.iscoroutinefunction(functools.partial(AsyncCall()))
+    inner = functools.partial(endpoint)
+    inner.label = 'inner'
+    outer = functools.partial(inner, extra='bound')
+    assert outer.func is inner
+    for wrapped in (inner, outer):
+        assert decorator_module._is_async_callable(wrapped) is is_async

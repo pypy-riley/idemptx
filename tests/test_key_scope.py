@@ -310,10 +310,27 @@ SCOPE_FORMS = [
     'lambda',
     'partial',
     'def-returning-coroutine',
+    'def-returning-generator-coroutine',
     'def-returning-future',
     'falsey',
     'async-object',
 ]
+
+
+def returning_generator_coroutine(record: Callable[[], None], calls: list[str]) -> Callable[[Request], Any]:
+    """A plain-function key_scope that returns a generator-based coroutine, which gives the scope once awaited."""
+
+    @types.coroutine
+    def awaited_in_steps(request: Request):
+        calls.append('await')
+        yield  # gives the event loop a turn, as a generator-based coroutine may
+        return user_scope(request)
+
+    def returns_generator_coroutine(request: Request):
+        record()
+        return awaited_in_steps(request)
+
+    return returns_generator_coroutine
 
 
 def scope_of_form(form: str, calls: list[str], threads: list[bool], loop: asyncio.AbstractEventLoop):
@@ -357,6 +374,7 @@ def scope_of_form(form: str, calls: list[str], threads: list[bool], loop: asynci
         'lambda': lambda request: (record(), user_scope(request))[1],
         'partial': partial(with_prefix, 'v2-'),
         'def-returning-coroutine': returns_coroutine,
+        'def-returning-generator-coroutine': returning_generator_coroutine(record, calls),
         'def-returning-future': returns_future,
         'falsey': FalseyScope(calls),
         'async-object': AsyncScope(calls),
@@ -380,7 +398,7 @@ async def test_every_form_of_key_scope_is_called_once_per_request_with_a_key(for
         retry_calls = list(calls)
         other = await http.post('/pay', headers=headers('bob'))
 
-    awaited = form == 'def-returning-coroutine'
+    awaited = form in ('def-returning-coroutine', 'def-returning-generator-coroutine')
     assert first_calls == retry_calls == ['call'] + ['await'] * awaited
     assert (status(first), status(retry), status(other)) == ('new', 'hit', 'new')
     assert other.json() == {'paid_by': 'bob'}
@@ -392,7 +410,14 @@ async def test_every_form_of_key_scope_is_called_once_per_request_with_a_key(for
     }
     assert spy.keys() == expected_keys
     # A plain function runs in the threadpool, as FastAPI runs sync dependencies; a coroutine function on the loop.
-    if form in ('def', 'lambda', 'partial', 'def-returning-coroutine', 'def-returning-future'):
+    if form in (
+        'def',
+        'lambda',
+        'partial',
+        'def-returning-coroutine',
+        'def-returning-generator-coroutine',
+        'def-returning-future',
+    ):
         assert threads and not any(threads)
     elif form == 'async':
         assert threads and all(threads)
@@ -956,6 +981,16 @@ class Renamed(metaclass=RenamingType):
     pass
 
 
+def returns_generator(request: Request):
+    """A key_scope that returns a plain generator, not a coroutine, which would give a scope if it were awaited."""
+
+    def steps():
+        yield
+        return f'user-v1:{SECRET_ID}'
+
+    return steps()
+
+
 def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
     """A key_scope that fails in the given way; SECRET_ID is in every value it returns and every message it raises."""
 
@@ -1008,6 +1043,7 @@ def failing_scope(case: str, loop: asyncio.AbstractEventLoop):
         'raises-unicode-error': raises_unicode_error,
         'future-after-one-await': returns_nested_future,
         'coroutine-after-one-await': returns_coroutine,
+        'generator': returns_generator,
     }[case]
 
 
@@ -1026,6 +1062,7 @@ FAILURES = {
     'future-after-one-await': ('wrong type', 'Future'),
     'coroutine-after-one-await': ('wrong type', 'coroutine'),
     'coroutine-whose-cleanup-raises': ('wrong type', 'coroutine'),
+    'generator': ('wrong type', 'generator'),
     'claims-to-be-str': ('wrong type', 'Mock'),
     # Checked from its actual type: what __class__ raises never reaches the client or the log.
     'class-raises-http-exception': ('wrong type', 'ClassRaises'),
@@ -1118,6 +1155,41 @@ async def test_result_whose_cleanup_raises_still_fails_with_the_fixed_error(capl
     assert 'cleanup failed' not in caplog.text and SECRET_ID not in caplog.text
     assert 'cleanup failed' not in ''.join(traceback.format_exception(error))
     assert 'key_scope scope failed for POST <unknown>: wrong type (coroutine).' in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['generator-based coroutine', 'generator'])
+async def test_generator_that_key_scope_returns_is_awaited_once_only_if_it_is_a_coroutine(kind, monkeypatch):
+    steps: list[str] = []
+
+    def steps_to_a_scope():
+        steps.append('started')
+        yield  # gives the event loop a turn when awaited
+        steps.append('resumed')
+        return 'user-v1:alice'
+
+    make = types.coroutine(steps_to_a_scope) if kind == 'generator-based coroutine' else steps_to_a_scope
+    returned = make()
+
+    waits = []
+    await_once = decorator_module._await_once
+
+    async def counted(value):
+        waits.append(value)
+        return await await_once(value)
+
+    monkeypatch.setattr(decorator_module, '_await_once', counted)
+    result = await decorator_module._call_key_scope(lambda request: returned, False, direct_request())
+    assert waits == ([returned] if kind == 'generator-based coroutine' else [])
+
+    if kind == 'generator-based coroutine':
+        assert result == ('user-v1:alice', None)
+        assert steps == ['started', 'resumed']
+        assert inspect.getgeneratorstate(returned) == inspect.GEN_CLOSED
+    else:  # not awaitable: returned as it is, to be checked as a scope, and refused
+        assert result == (returned, None)
+        assert steps == []
+        assert inspect.getgeneratorstate(returned) == inspect.GEN_CREATED
 
 
 @pytest.mark.asyncio
