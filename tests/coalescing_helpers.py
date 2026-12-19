@@ -10,7 +10,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import Any, NamedTuple
 from weakref import WeakSet
 
 import anyio
@@ -19,6 +19,7 @@ from fastapi import FastAPI, Request
 from httpx import Response
 from idemptx import coalesce
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response as StarletteResponse
 
 from tests.helpers import STEP_TIMEOUT, wait_for, wait_for_abandoned_tasks, wait_until
 
@@ -176,6 +177,58 @@ def adding_header_lines(app: Any, lines: Callable[[str], list[Any]]) -> Any:
         await app(scope, receive, send)
 
     return middleware
+
+
+class KeepingHeader(NamedTuple):
+    """
+    A header of a response that keeps it from a request that waited for it: its name, the options of the route that
+    make it count, the headers of two requests that have one key (a's, then b's), and the values of its lines in the
+    response of the request called `name` (with one line, the last of them).
+    """
+
+    name: str
+    options: dict[str, Any]
+    requests: tuple[dict[str, str], dict[str, str]]
+    values: Callable[[str], list[str]]
+
+
+# The headers that @coalesce reads in a response whatever the case of their names: a cookie of the request that ran the
+# endpoint; a Vary on a header that the key of a public route leaves out, whose value differs between the two requests;
+# Cache-Control: private on a public route, whose key leaves out the credentials that differ; a Content-Length that is
+# not the size of the body.
+KEEPING_HEADERS = {
+    'set-cookie': KeepingHeader('Set-Cookie', {}, ({}, {}), lambda name: [f'theme={name}', f'sid={name}']),
+    'vary': KeepingHeader(
+        'Vary', {'public': True}, ({'x-group': 'red'}, {'x-group': 'blue'}), lambda name: ['Accept-Language', 'X-Group']
+    ),
+    'cache-control': KeepingHeader(
+        'Cache-Control',
+        {'public': True},
+        ({'authorization': 'Bearer alice'}, {'authorization': 'Bearer bob'}),
+        lambda name: ['max-age=60', 'private'],
+    ),
+    'content-length': KeepingHeader('Content-Length', {}, ({}, {}), lambda name: ['7', '7']),
+}
+
+
+def keeping_lines(header: str, names: list[str], name: str) -> list[tuple[str, str]]:
+    """The lines of `header` (see KEEPING_HEADERS), one for each of `names`, in the response of request `name`."""
+    values = KEEPING_HEADERS[header].values(name)[-len(names) :]
+    return list(zip(names, values, strict=True))
+
+
+def responding_with(header: str, names: list[str]) -> Callable[[Request, str], Any]:
+    """A `respond` of Handler: a body naming the request, with the lines of `header` for it, named `names`."""
+
+    def respond(request: Request, name: str) -> Any:
+        response = StarletteResponse(name.encode())
+        if header == 'content-length':  # in place of the line that Starlette wrote
+            response.raw_headers = [line for line in response.raw_headers if line[0] != b'content-length']
+        lines = keeping_lines(header, names, name)
+        response.raw_headers.extend((line_name.encode(), value.encode()) for line_name, value in lines)
+        return response
+
+    return respond
 
 
 def hooks_of(wrapper: Any) -> Any:

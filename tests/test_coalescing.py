@@ -27,6 +27,7 @@ import anyio.to_thread
 import pytest
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from httpx import ASGITransport, AsyncClient
 from idemptx import coalesce, coalescing
 from idemptx import decorator as decorator_module
 from idemptx._key_scope_check import key_scope_name
@@ -37,6 +38,7 @@ from starlette.testclient import TestClient
 
 from tests.coalescing_helpers import (
     CANCEL_SOURCES,
+    KEEPING_HEADERS,
     REQUEST_NAME,
     Clock,
     Handler,
@@ -45,9 +47,12 @@ from tests.coalescing_helpers import (
     apart,
     build,
     hooks_of,
+    keeping_lines,
     named,
+    responding_with,
     together,
 )
+from tests.coalescing_redis_helpers import coalescer_of, text
 from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for, wait_for_abandoned_tasks, wait_until
 from tests.locking_helpers import RecordLeaving
 
@@ -213,6 +218,26 @@ async def test_requests_differing_in_their_query_body_or_method_do_not_share(han
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('second', 'differs'),
+    [
+        ({'url': 'https://test/r'}, 'scheme'),
+        ({'url': '/r', 'root_path': '/v1'}, 'root_path'),
+        ({'url': '/%72'}, 'raw_path'),
+    ],
+    ids=['scheme', 'root-path', 'raw-path'],
+)
+async def test_requests_differing_only_in_their_scheme_root_path_or_raw_path_do_not_share(handler, second, differs):
+    parts = ('scheme', 'root_path', 'path', 'raw_path')
+    handler.respond = lambda request, name: {part: text(request.scope.get(part)) for part in parts}
+    app, _ = build(handler.endpoint())
+    transport = ASGITransport(app=app, root_path=second.get('root_path', ''))
+    async with client_for(app) as client, AsyncClient(transport=transport, base_url='http://test') as other:
+        a, b = await apart(handler, lambda: client.get('/r'), lambda: other.get(second['url']))
+    assert [part for part in parts if a.json()[part] != b.json()[part]] == [differs]
+
+
+@pytest.mark.asyncio
 async def test_same_endpoint_in_two_apps_with_different_response_models_does_not_share(handler):
     class Short(BaseModel):
         ran: str
@@ -228,6 +253,30 @@ async def test_same_endpoint_in_two_apps_with_different_response_models_does_not
     async with client_for(first) as client_a, client_for(second) as client_b:
         a, b = await apart(handler, lambda: client_a.get('/r'), lambda: client_b.get('/r'))
     assert (a.json(), b.json()) == ({'ran': 'a'}, {'ran': 'b', 'extra': 'long'})
+
+
+@pytest.mark.asyncio
+async def test_apps_that_share_a_route_do_not_share(handler):
+    # The second app holds the very route objects of the first: only the app tells their requests apart.
+    handler.respond = lambda request, name: {'ran': name, 'app': request.app.title}
+    first, wrapper = build(handler.endpoint(), app=FastAPI(title='first'))
+    second = FastAPI(title='second', routes=first.router.routes)
+    watch = Watch(wrapper)
+    gate = handler.hold('a')
+    async with client_for(first) as client_a, client_for(second) as client_b:
+        a = named('a', lambda: client_a.get('/r'))
+        await wait_for(gate.entered)
+        b = named('b', lambda: client_b.get('/r'))
+        try:
+            await wait_until(lambda: 'b' in watch.drove or 'b' in watch.joined)
+            assert 'b' not in watch.joined  # b drives a flight of its own, and gets its response while a is held
+            await ended(b)
+            assert not a.done()
+        finally:
+            gate.open()
+        await ended(a)
+    assert (a.result().json(), b.result().json()) == ({'ran': 'a', 'app': 'first'}, {'ran': 'b', 'app': 'second'})
+    assert handler.calls == ['a', 'b']
 
 
 @pytest.mark.asyncio
@@ -328,6 +377,29 @@ async def test_public_route_keys_only_on_listed_headers(handler):
         )
     assert handler.calls == ['a']
     assert b.json() == {'ran': 'a'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('header', 'values'),
+    [
+        ('Host', ('red.example', 'blue.example')),
+        ('Accept', ('text/plain', 'application/json')),
+        ('Accept-Encoding', ('gzip', 'br')),
+        ('Accept-Language', ('en', 'fr')),
+    ],
+    ids=['host', 'accept', 'accept-encoding', 'accept-language'],
+)
+async def test_public_route_keeps_requests_differing_in_a_listed_header_apart(handler, header, values):
+    handler.respond = lambda request, name: {'ran': name, 'value': request.headers.get(header)}
+    app, _ = build(handler.endpoint(), public=True)
+    async with client_for(app) as client:
+        a, b = await apart(
+            handler,
+            lambda: client.get('/r', headers={header: values[0]}),
+            lambda: client.get('/r', headers={header: values[1]}),
+        )
+    assert (a.json(), b.json()) == ({'ran': 'a', 'value': values[0]}, {'ran': 'b', 'value': values[1]})
 
 
 @pytest.mark.asyncio
@@ -1025,6 +1097,37 @@ async def test_cookie_set_by_a_dependency_keeps_the_request_out(handler):
     assert (a.cookies['session'], b.cookies['session']) == ('a', 'b')
 
 
+# The names of the lines of a header in a response, from the name of the header (see KEEPING_HEADERS): an application
+# or a middleware may write them in any case in its raw headers.
+NAME_FORMS = {
+    'lowercase': lambda name: [name.lower()],
+    'capitalized': lambda name: [name],
+    'uppercase': lambda name: [name.upper()],
+    'two-lines': lambda name: [name, name.upper()],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('form', NAME_FORMS)
+@pytest.mark.parametrize('header', KEEPING_HEADERS)
+async def test_response_header_that_keeps_the_response_from_others_counts_whatever_the_case_of_its_name(
+    handler, header, form
+):
+    kept = KEEPING_HEADERS[header]
+    names = NAME_FORMS[form](kept.name)
+    handler.respond = responding_with(header, names)
+    app, wrapper = build(handler.endpoint(), **kept.options)
+    first, second = kept.requests
+    async with client_for(app) as client:
+        a, b = await together(
+            handler, Watch(wrapper), lambda: client.get('/r', headers=first), lambda: client.get('/r', headers=second)
+        )
+    assert handler.calls == ['a', 'b']
+    for response, name in ((a, 'a'), (b, 'b')):
+        assert response.content == name.encode()
+        assert response.headers.get_list(kept.name) == [value for _, value in keeping_lines(header, names, name)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'headers',
@@ -1170,12 +1273,28 @@ async def test_head_response_whose_content_length_differs_from_its_empty_body_is
 
 
 @pytest.mark.asyncio
-async def test_public_route_never_shares_a_redirect(handler, caplog):
+@pytest.mark.parametrize(
+    ('status', 'listed'),
+    [(307, False), (302, True), (307, True)],
+    ids=['307-left-out-of-share-status-codes', '302-in-share-status-codes', '307-in-share-status-codes'],
+)
+async def test_public_route_never_shares_a_redirect(handler, caplog, status, listed):
     caplog.set_level(logging.DEBUG, logger='idemptx.coalescing')
-    await outcome(handler, lambda request, name: RedirectResponse('/elsewhere', 307), public=True)
+    options = {'share_status_codes': {200, status}} if listed else {}
+
+    def respond(request, name):
+        return RedirectResponse(f'/for/{name}', status)
+
+    a, b = await outcome(handler, respond, public=True, **options)
     assert not shared(handler)
+    assert (a.status_code, b.status_code) == (status, status)
+    assert (a.headers['location'], b.headers['location']) == ('/for/a', '/for/b')
     assert any('(status)' in m for m in records_of(caplog, logging.DEBUG))
-    assert records_of(caplog, logging.WARNING) == []
+    warning = (
+        'share_status_codes of @coalesce lists status codes that are never shared: 1xx and 206, and 3xx with '
+        'public=True.'
+    )
+    assert records_of(caplog, logging.WARNING) == ([warning] if listed else [])
 
 
 def test_share_status_codes_holding_codes_never_shared_warns_when_applied(caplog):
@@ -1465,6 +1584,41 @@ async def test_async_driver_cancelled_while_its_endpoint_runs_hands_the_run_on(s
     assert replies == [{'ran': 'b'}] * 4
     flight = flight_of(coalescing_state)
     assert (flight.starts, flight.handoffs, flight.shared) == (2, 1, 3)
+
+
+@pytest.mark.asyncio
+async def test_request_that_handed_the_drive_role_on_can_no_longer_close_the_flight(coalescing_state):
+    # Only the driver of a flight closes it: once a has handed the drive role to b, closing the flight in a's name
+    # changes nothing, and c, which waits in it, still gets b's response.
+    handler = Handler('async')
+    app, wrapper = build(handler.endpoint())
+    watch = Watch(wrapper)
+    hooks, drivers = hooks_of(wrapper), {}
+    record_drive = hooks.on_drive
+
+    def on_drive(flight, req):
+        drivers[REQUEST_NAME.get()] = req
+        record_drive(flight, req)
+
+    hooks.on_drive = on_drive
+    gate_a, gate_b = handler.hold('a'), handler.hold('b')
+    async with client_for(app) as client:
+        a = named('a', lambda: client.get('/r'))
+        await wait_for(gate_a.entered)
+        b, c = named('b', lambda: client.get('/r')), named('c', lambda: client.get('/r'))
+        await watch.joined_by('b', 'c')
+        a.cancel()  # the server cancels the driver while its endpoint runs: b, the first in line, is handed the run
+        await ended(a)
+        await wait_for(gate_b.entered)
+        flight = flight_of(coalescing_state)
+        assert flight.driver is drivers['b']
+        coalescer_of(wrapper)._retire(flight, drivers['a'], coalescing._Bypass('closed by a'))
+        assert not flight.closed and flight.driver is drivers['b'] and len(flight.waiting) == 1
+        gate_b.open()
+        await ended(b, c)
+    assert a.cancelled()
+    assert handler.calls == ['a', 'b']
+    assert [b.result().json(), c.result().json()] == [{'ran': 'b'}] * 2
 
 
 @pytest.mark.asyncio

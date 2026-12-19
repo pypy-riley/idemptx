@@ -24,6 +24,7 @@ from functools import partial
 from typing import Annotated, Any, ForwardRef, Generic, Literal, Optional, TypeVar, Union
 
 import fakeredis
+import httpx
 import pydantic
 import pytest
 import pytest_asyncio
@@ -39,7 +40,17 @@ from pydantic.v1 import BaseModel as BaseModelV1
 from pydantic.v1.generics import GenericModel as GenericModelV1
 
 from tests import first_models, second_models
-from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named, stop_requests
+from tests.coalescing_helpers import (
+    CANCEL_SOURCES,
+    KEEPING_HEADERS,
+    Clock,
+    Handler,
+    Watch,
+    keeping_lines,
+    named,
+    responding_with,
+    stop_requests,
+)
 from tests.coalescing_redis_helpers import (
     FAKE_KINDS,
     REDIS_KINDS,
@@ -679,6 +690,41 @@ async def test_response_whose_vary_digests_do_not_fit_in_a_payload_is_published_
     assert handler.calls == ['a1', 'b1']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('header', KEEPING_HEADERS)
+async def test_response_that_a_header_keeps_from_others_whatever_the_case_of_its_name_is_not_shared_across_processes(
+    shared: Shared, handler: Handler, header: str, coalescing_state: Any
+) -> None:
+    kept = KEEPING_HEADERS[header]
+    names = [kept.name]  # not the lowercase name that Starlette writes
+    handler.respond = responding_with(header, names)
+    a, b = processes(shared, handler, **kept.options)
+    first, second = kept.requests
+    gate = handler.hold('a1')
+    a1 = named('a1', a.send(headers=first))
+    await wait_for(gate.entered)
+    b.polls.auto = False
+    b1 = named('b1', b.send(headers=second))
+    await b.polls.holding()
+    assert (a.sent('claim'), b.sent('claim')) == (['owner'], ['follower'])
+    gate.open()
+    await ended_in_redis(a1)
+    assert await poll_once(b) == 'ready'
+    await ended(b1)
+    (payload,) = (value for name, (value, _) in shared.keys().items() if name.startswith('result:'))
+    published = json.loads(payload)
+    if header == 'vary':  # shared with the requests that send the values it varies on only
+        expected = coalescing._vary_digest('x-group', ((b'x-group', first['x-group'].encode()),))
+        assert published['kind'] == 'snapshot'
+        assert published['vary'] == [['x-group', expected]]
+    else:
+        assert published['kind'] == 'bypass'
+    assert handler.calls == ['a1', 'b1']
+    for response, name in ((a1.result(), 'a1'), (b1.result(), 'b1')):
+        assert response.content == name.encode()
+        assert response.headers.get_list(kept.name) == [value for _, value in keeping_lines(header, names, name)]
+
+
 # ------------------------------------------------------------------------------------------------ identity
 
 
@@ -716,6 +762,32 @@ async def test_processes_that_differ_in_what_tells_their_requests_apart_do_not_s
     assert response.json() == {'ran': 'b1'} and b.sent('claim') == ['owner']
     handler.gates['a1'].open()
     await ended_in_redis(a1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('options', 'second'),
+    [
+        pytest.param({'public': True}, {'headers': {'host': 'other.example'}}, id='host-on-a-public-route'),
+        pytest.param({}, {'url': 'https://testserver/r'}, id='scheme'),
+        pytest.param({}, {'root_path': '/v1'}, id='root-path'),
+        pytest.param({}, {'url': '/%72'}, id='raw-path'),
+    ],
+)
+async def test_requests_of_two_processes_that_differ_only_in_their_host_scheme_or_paths_claim_generations_of_their_own(
+    shared: Shared, handler: Handler, options: dict[str, Any], second: dict[str, Any], coalescing_state: Any
+) -> None:
+    a, b = processes(shared, handler, **options)
+    transport = httpx.ASGITransport(app=b.app, root_path=second.get('root_path', ''))
+    async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+        a1 = await leading(handler, a, 'a1')
+        b1 = named('b1', lambda: client.get(second.get('url', '/r'), headers=second.get('headers')))
+        await wait_until(lambda: b.sent('claim'))  # as the owner of a generation of its own, b1 runs at once
+        handler.gates['a1'].open()
+        await ended_in_redis(a1, b1)
+    assert (a.sent('claim'), b.sent('claim')) == (['owner'], ['owner'])
+    assert bodies(a1.result(), b1.result()) == [{'ran': 'a1'}, {'ran': 'b1'}]
+    assert handler.calls == ['a1', 'b1']
 
 
 def page_of(item: Any) -> Any:
