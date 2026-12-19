@@ -41,8 +41,8 @@ from pydantic.v1.generics import GenericModel as GenericModelV1
 
 from tests import first_models, second_models
 from tests.coalescing_helpers import (
-    CANCEL_SOURCES,
     KEEPING_HEADERS,
+    NAMED_CANCEL_SOURCES,
     Clock,
     Handler,
     Watch,
@@ -180,12 +180,12 @@ async def test_follower_that_joined_before_the_claim_was_answered_is_confirmed_b
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_owner_whose_driver_is_cancelled_keeps_its_generation(
     shared: Shared, source: str, coalescing_state: Any
 ) -> None:
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     a, b = processes(shared, handler)
     a.install(cancel)
     watch = Watch(a.wrapper)
@@ -217,11 +217,11 @@ async def test_flight_log_says_how_often_redis_was_claimed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_follower_whose_driver_is_cancelled_hands_the_generation_to_a_confirmed_request(
     shared: Shared, handler: Handler, source: str, coalescing_state: Any
 ) -> None:
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     a, b = processes(shared, handler)
     b.install(cancel)
     watch_b = Watch(b.wrapper)
@@ -315,11 +315,11 @@ async def test_requests_that_take_over_one_after_another_are_cancelled_too(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_owner_left_by_its_cancelled_driver_releases_its_claim_once_in_the_background(
     shared: Shared, handler: Handler, source: str, coalescing_state: Any
 ) -> None:
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     a, b = processes(shared, handler)
     a.install(cancel)
     claim, release = a.hold_reply('claim'), a.hold('release')
@@ -343,11 +343,11 @@ async def test_owner_left_by_its_cancelled_driver_releases_its_claim_once_in_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_driver_cancelled_before_its_claim_is_sent_sends_nothing(
     shared: Shared, handler: Handler, source: str, coalescing_state: Any
 ) -> None:
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     a, b = processes(shared, handler)
     a.install(cancel)
     claim = a.hold('claim')  # before the adapter sends EVALSHA
@@ -1526,7 +1526,7 @@ async def test_request_moved_to_the_next_round_that_times_out_runs_alone_with_it
 ) -> None:
     handler = Handler('async')
     a, b = processes(shared, handler, wait_timeout=10)
-    cancel = CANCEL_SOURCES[outcome]() if outcome in CANCEL_SOURCES else None
+    cancel = NAMED_CANCEL_SOURCES[outcome]() if outcome in NAMED_CANCEL_SOURCES else None
     if cancel is not None:
         b.install(cancel)
     clock = Clock().install(b.wrapper)

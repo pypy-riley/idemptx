@@ -30,7 +30,7 @@ from fastapi import HTTPException
 from idemptx import decorator as decorator_module
 
 from tests.helpers import STEP_TIMEOUT
-from tests.locking_helpers import CANCEL_SOURCES, FakeClock, logged, time_limits_run_out_on_demand
+from tests.locking_helpers import FIRST_REQUEST_CANCEL_SOURCES, FakeClock, logged, time_limits_run_out_on_demand
 from tests.loop_shutdown_helpers import (
     BEAT,
     CHILD_TIMEOUT,
@@ -80,7 +80,7 @@ class Cancellation:
     def __init__(self, how: str) -> None:
         self.first, _, self.then = how.partition('-then-')
         sources = {'scope': 'cancel-scope', 'middleware': 'base-http-middleware'}
-        self.source = CANCEL_SOURCES[sources[self.first]]() if self.first in sources else None
+        self.source = FIRST_REQUEST_CANCEL_SOURCES[sources[self.first]]() if self.first in sources else None
 
     def happens_to(self, process: Process, sent: Sent) -> None:
         if self.first == 'request':

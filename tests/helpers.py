@@ -1,6 +1,6 @@
 """
-Helpers for the tests of every part of idemptx: the time limit of a step, waits for a state to come about, and a client
-of an app.
+Helpers for the tests of every part of idemptx: the time limit of a step, waits for a state to come about, what a
+cancelled request ends with, and a client of an app.
 """
 
 import asyncio
@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 from idemptx import decorator as decorator_module
 
@@ -58,6 +59,34 @@ async def wait_for_abandoned_tasks() -> None:
     if decorator_module._abandoned_tasks:
         await asyncio.wait(set(decorator_module._abandoned_tasks), timeout=STEP_TIMEOUT)
     assert decorator_module._abandoned_tasks == set()
+
+
+# What a request that a cancel source cancelled ends with, for its client, checked once a step at most has passed: the
+# cancel sources of tests/locking_helpers.py, which cancel the first request, and those of tests/coalescing_helpers.py,
+# which cancel a request by its name, check it here.
+
+
+class TaskCancelOutcome:
+    async def ended_cancelled(self, task: 'asyncio.Task[Any]') -> None:
+        """The server cancelled the request's task: it ends cancelled."""
+        await ended(task)
+        with pytest.raises(asyncio.CancelledError):
+            task.result()
+
+
+class ScopeCancelOutcome:
+    async def ended_cancelled(self, task: 'asyncio.Task[Any]') -> None:
+        """The cancel scope of a timeout middleware expired: the middleware answers 504."""
+        await ended(task)
+        assert task.result().status_code == 504
+
+
+class CallNextGiveUpOutcome:
+    async def ended_cancelled(self, task: 'asyncio.Task[Any]') -> None:
+        """A BaseHTTPMiddleware gave up on call_next and raised TimeoutError."""
+        await ended(task)
+        with pytest.raises(TimeoutError):  # re-raised by Starlette's ServerErrorMiddleware after its 500
+            task.result()
 
 
 def client_for(app: Any, *, raise_app_exceptions: bool = True) -> AsyncClient:

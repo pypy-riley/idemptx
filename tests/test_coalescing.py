@@ -37,8 +37,8 @@ from starlette.requests import ClientDisconnect
 from starlette.testclient import TestClient
 
 from tests.coalescing_helpers import (
-    CANCEL_SOURCES,
     KEEPING_HEADERS,
+    NAMED_CANCEL_SOURCES,
     REQUEST_NAME,
     Clock,
     Handler,
@@ -948,7 +948,7 @@ def raise_lookup() -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('result', ['scope', 'none', 'raises', 'coroutine', 'future'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 @pytest.mark.parametrize('option', ['key_scope', 'key_func'])
 async def test_request_cancelled_while_its_plain_key_function_runs_never_runs_the_endpoint(
     caplog, option, source, result
@@ -970,7 +970,7 @@ async def test_request_cancelled_while_its_plain_key_function_runs_never_runs_th
         'future': lambda: future,
     }[result]
     key = blocking(then)
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, _ = build(handler.endpoint(), **{option: key})
     limiter = decorator_module._key_scope_limiter()
     async with client_for(cancel.install(app)) as client:
@@ -1517,9 +1517,9 @@ def cancel_once_handed(watch: Watch, cancel: Any, name: str, task: asyncio.Task[
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_request_cancelled_while_it_waits_leaves_alone(handler, source, coalescing_state):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1541,7 +1541,7 @@ async def test_request_cancelled_while_it_waits_leaves_alone(handler, source, co
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', CANCELLED_AS_HANDED)
 async def test_request_cancelled_as_it_is_handed_the_response_never_runs_the_endpoint(handler, source):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1564,10 +1564,10 @@ async def test_request_cancelled_as_it_is_handed_the_response_never_runs_the_end
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_async_driver_cancelled_while_its_endpoint_runs_hands_the_run_on(source, coalescing_state):
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1626,7 +1626,7 @@ async def test_request_that_handed_the_drive_role_on_can_no_longer_close_the_fli
 @pytest.mark.parametrize('source', CANCELLED_AS_HANDED)
 async def test_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_free(source, next_in_line, coalescing_state):
     handler = Handler('async')  # b's run would not await anything: it would run to its end, cancelled or not
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1658,7 +1658,7 @@ async def test_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_free(so
 @pytest.mark.parametrize('source', CANCELLED_AS_HANDED)
 async def test_request_cancelled_as_it_is_told_to_run_alone_never_runs_the_endpoint(handler, source, coalescing_state):
     handler.respond = lambda request, name: JSONResponse({'ran': name}, status_code=404 if name == 'a' else 200)
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1681,7 +1681,7 @@ async def test_request_cancelled_as_it_is_told_to_run_alone_never_runs_the_endpo
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', CANCELLED_AS_HANDED)
 async def test_request_cancelled_as_its_body_arrives_never_runs_the_endpoint(handler, source, coalescing_state):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     asked, body = asyncio.Event(), asyncio.get_running_loop().create_future()
     sent: list[Any] = []
@@ -1749,10 +1749,10 @@ class ThreadPool:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_def_driver_cancelled_before_its_thread_starts_hands_the_run_on_for_free(source, coalescing_state):
     handler = Handler('def')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     async with client_for(cancel.install(app)) as client, ThreadPool() as pool:
@@ -1775,7 +1775,7 @@ async def test_def_driver_cancelled_before_its_thread_starts_hands_the_run_on_fo
 @pytest.mark.parametrize('source', CANCELLED_AS_HANDED)
 async def test_def_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_free(source, coalescing_state):
     handler = Handler('def')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     async with client_for(cancel.install(app)) as client, ThreadPool() as pool:
@@ -1801,7 +1801,7 @@ async def test_def_request_cancelled_as_it_is_handed_the_run_hands_it_on_for_fre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('render_waits', [False, True], ids=['render', 'render-with-checkpoint'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_def_driver_cancelled_once_its_thread_started_shares_its_result(monkeypatch, source, render_waits):
     if render_waits:
         render = coalescing.render_response
@@ -1812,7 +1812,7 @@ async def test_def_driver_cancelled_once_its_thread_started_shares_its_result(mo
 
         monkeypatch.setattr(coalescing, 'render_response', render_after_a_checkpoint)
     handler = Handler('def')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1831,11 +1831,11 @@ async def test_def_driver_cancelled_once_its_thread_started_shares_its_result(mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_run_is_handed_on_at_most_three_times_then_each_request_runs_alone(source, caplog, coalescing_state):
     caplog.set_level(logging.DEBUG, logger='idemptx.coalescing')
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gates = {name: handler.hold(name) for name in 'abcd'}
@@ -1887,9 +1887,9 @@ async def test_driver_interrupted_otherwise_than_by_a_cancellation_hands_nothing
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('order', ['cancel-first', 'finish-first'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_cancellation_and_end_of_the_endpoint_at_once(handler, source, order):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -1938,7 +1938,7 @@ def waiting_for_its_thread(monkeypatch: pytest.MonkeyPatch, name: str) -> asynci
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reason', ['idempotency-key', 'max-in-flight', 'timeout', 'not-shared'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_def_endpoint_run_alone_keeps_its_dependencies_until_its_thread_returns(monkeypatch, source, reason):
     order: list[str] = []
 
@@ -1954,7 +1954,7 @@ async def test_def_endpoint_run_alone_keeps_its_dependencies_until_its_thread_re
 
     handler = Handler('def')
     handler.respond = respond
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     options: dict[str, Any] = {'max_in_flight': 1} if reason == 'max-in-flight' else {}
     if reason == 'timeout':
         options['wait_timeout'] = 1
@@ -1998,7 +1998,7 @@ async def test_driver_cancelled_twice_keeps_the_first_cancellation(monkeypatch, 
     in_thread = waiting_for_its_thread(monkeypatch, 'a')
     leaving: list[BaseException] = []
     app, wrapper = build(handler.endpoint())
-    scopes = CANCEL_SOURCES['cancel-scope']()
+    scopes = NAMED_CANCEL_SOURCES['cancel-scope']()
     watch = Watch(wrapper)
     gate = handler.hold('a')
     async with client_for(scopes.install(RecordLeaving(app, leaving))) as client:
@@ -2021,13 +2021,13 @@ async def test_driver_cancelled_twice_keeps_the_first_cancellation(monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('when_stopped', ['swallows-it', 'gives-in'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_hand_out_that_outlives_its_time_limit_is_abandoned_and_changes_nothing_once_it_resumes(
     monkeypatch, caplog, source, when_stopped, coalescing_state
 ):
     monkeypatch.setattr(coalescing, '_CLEANUP_TIMEOUT', 0.05)  # how long the driver waits: the order holds either way
     handler = Handler('def')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     stopped, resume = asyncio.Event(), asyncio.Event()
@@ -2076,11 +2076,11 @@ async def test_hand_out_that_outlives_its_time_limit_is_abandoned_and_changes_no
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_driver_cancelled_while_the_flight_before_it_finishes_hands_its_place_on(
     handler, source, coalescing_state
 ):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     terminal, finish = asyncio.Event(), asyncio.Event()
@@ -2113,7 +2113,7 @@ async def test_driver_cancelled_while_the_flight_before_it_finishes_hands_its_pl
 async def test_driver_cancelled_as_the_flight_before_it_finishes_hands_its_place_on_for_free(
     handler, source, coalescing_state
 ):
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     terminal, finish = asyncio.Event(), asyncio.Event()
@@ -2157,7 +2157,7 @@ async def test_async_driver_cancelled_while_its_response_renders_hands_the_run_o
 
     monkeypatch.setattr(coalescing, 'render_response', slow_render)
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint())
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -2178,7 +2178,7 @@ async def test_async_driver_cancelled_while_its_response_renders_hands_the_run_o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fails', ['endpoint', 'render'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_def_driver_cancelled_while_its_endpoint_runs_and_then_fails_shares_nothing(source, fails):
     class Counted(BaseModel):
         ran: int
@@ -2188,7 +2188,7 @@ async def test_def_driver_cancelled_while_its_endpoint_runs_and_then_fails_share
         handler.raises['a'] = LookupError('alice@example.com')
     handler.respond = lambda request, name: {'ran': 'not a number' if name == 'a' else 1}
     leaving: list[BaseException] = []
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, wrapper = build(handler.endpoint(), route={'response_model': Counted})
     watch = Watch(wrapper)
     gate = handler.hold('a')
@@ -2416,7 +2416,7 @@ async def test_request_running_alone_once_its_deadline_passed_ends_as_its_own_ru
     error = RuntimeError('own failure')
     if ending == 'raises':
         handler.raises['b'] = error
-    cancel = CANCEL_SOURCES[ending]() if ending in CANCEL_SOURCES else CANCEL_SOURCES['task-cancel']()
+    cancel = NAMED_CANCEL_SOURCES[ending]() if ending in NAMED_CANCEL_SOURCES else NAMED_CANCEL_SOURCES['task-cancel']()
     leaving: list[BaseException] = []
     app, wrapper = build(handler.endpoint(), wait_timeout=10)
     app.add_middleware(RecordLeaving, leaving=leaving)
@@ -2430,7 +2430,7 @@ async def test_request_running_alone_once_its_deadline_passed_ends_as_its_own_ru
         await watch.joined_by('b')
         clock.advance(11)
         await wait_for(gate_b.entered)  # b left the queue, and runs the endpoint alone
-        if ending in CANCEL_SOURCES:
+        if ending in NAMED_CANCEL_SOURCES:
             cancel.cancel('b', b)
         gate_b.open()
         await ended(b)

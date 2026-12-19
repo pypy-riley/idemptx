@@ -22,7 +22,7 @@ from idemptx.backend.memory import InMemoryBackend
 from starlette.concurrency import run_in_threadpool
 
 from tests.coalescing_helpers import (
-    CANCEL_SOURCES,
+    NAMED_CANCEL_SOURCES,
     REQUEST_NAME,
     Handler,
     Watch,
@@ -209,12 +209,12 @@ async def test_each_key_scope_is_called_only_for_the_requests_it_serves(backend)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_request_with_a_key_cancelled_while_its_endpoint_waits_is_interrupted_as_without_coalesce(
     backend, source
 ):
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app, _ = stacked(backend, handler)
     gate = handler.hold('a')
     async with client_for(cancel.install(app)) as client:
@@ -247,7 +247,7 @@ async def test_response_of_a_request_with_a_key_whose_endpoint_returns_after_an_
         await run_in_threadpool(work)
         return {'ran': REQUEST_NAME.get()}
 
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     app = FastAPI()
     app.add_api_route('/r', idempotent(backend, required=False)(coalesce()(endpoint)), methods=['GET'])
     async with client_for(cancel.install(app)) as client:

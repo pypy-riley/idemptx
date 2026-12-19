@@ -42,7 +42,7 @@ from idemptx.coalescing import _SETTLE, _Breaker, _RedisOps
 from idemptx.decorator import _Detached
 from redis.backoff import NoBackoff
 
-from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named, stop_requests
+from tests.coalescing_helpers import NAMED_CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named, stop_requests
 from tests.coalescing_redis_helpers import (
     COALESCE_ACL_RULES,
     REDIS_KINDS,
@@ -1081,12 +1081,12 @@ async def test_open_breaker_holds_back_claims_and_polls_but_not_what_an_owner_se
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', NAMED_CANCEL_SOURCES)
 async def test_owner_reply_that_comes_with_a_cancellation_goes_to_the_next_driver(
     shared: Shared, source: str, coalescing_state: Any
 ) -> None:
     handler = Handler('async')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = NAMED_CANCEL_SOURCES[source]()
     (a,) = processes(shared, handler, count=1)
     a.install(cancel)
     watch = Watch(a.wrapper)
@@ -2772,7 +2772,7 @@ async def test_follower_whose_own_task_cancels_its_scope_as_its_wait_ends_sends_
     # the poll starts. b2, which waits in the same process, drives on and polls itself.
     every_script_loaded(shared)  # each poll is one command
     handler = Handler('async')
-    cancel = CANCEL_SOURCES['cancel-scope']()
+    cancel = NAMED_CANCEL_SOURCES['cancel-scope']()
     a, b = processes(shared, handler)
     b.install(cancel)
     watch_b = Watch(b.wrapper)

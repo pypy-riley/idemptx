@@ -33,7 +33,7 @@ from starlette.concurrency import run_in_threadpool
 from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for_abandoned_tasks, wait_until
 from tests.locking_helpers import (
     ANYIO_CANCEL_SOURCES,
-    CANCEL_SOURCES,
+    FIRST_REQUEST_CANCEL_SOURCES,
     BlockingWork,
     HookedBackend,
     build_sync_app,
@@ -197,13 +197,13 @@ def idemptx_records(caplog) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', SCOPE_KINDS)
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_cancellation_while_key_scope_runs_ends_the_request_before_the_backend_is_called(caplog, source, kind):
     caplog.set_level(logging.DEBUG, logger='idemptx')
     storage = HookedBackend(InMemoryBackend())
     scope = BlockingScope(kind)
     calls: list[str] = []
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     app = build_sync_app(storage, counting_endpoint(calls), key_scope=scope.key_scope)
 
     async with client_for(cancel.install(app)) as client:
@@ -283,7 +283,7 @@ async def test_server_cancellation_that_key_scope_never_awaited_ends_the_request
 @pytest.mark.asyncio
 @pytest.mark.parametrize('then', ['raises', 'http-exception', 'invalid', 'class-raises'])
 @pytest.mark.parametrize('kind', ['def', 'async-thread', 'def-coroutine', 'def-waiting-coroutine'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_cancellation_while_key_scope_runs_goes_through_whatever_it_then_does(caplog, source, kind, then):
     # Neither a worker thread nor the threadpool is interrupted: the cancellation goes through once key_scope or what it
     # returned is done, instead of its error or its invalid result, which is neither logged, nor answered, nor kept with
@@ -292,7 +292,7 @@ async def test_cancellation_while_key_scope_runs_goes_through_whatever_it_then_d
     storage = HookedBackend(InMemoryBackend())
     scope = BlockingScope(kind, then=then)
     calls: list[str] = []
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     app = build_sync_app(storage, counting_endpoint(calls), key_scope=scope.key_scope)
 
     async with client_for(cancel.install(app)) as client:
@@ -323,10 +323,10 @@ async def test_cancellation_while_key_scope_runs_goes_through_whatever_it_then_d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_coroutine_a_plain_key_scope_returns_after_its_request_is_cancelled_is_closed_without_warning(source):
     scope = BlockingScope('def-coroutine')
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     app = build_sync_app(InMemoryBackend(), counting_endpoint([]), key_scope=scope.key_scope)
 
     with warnings.catch_warnings(record=True) as caught:
@@ -399,7 +399,7 @@ def handed_to_the_loop(errors: list) -> list:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_left_running(monkeypatch, source):
     # A Task that key_scope returns may be shared with other code, which owns it: idemptx never cancels it, and an
     # exception it raises later is retrieved, not left for asyncio to hand to the loop's exception handler.
@@ -422,7 +422,7 @@ async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_
         return tasks[0]
 
     storage = HookedBackend(InMemoryBackend())
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     app = build_sync_app(storage, counting_endpoint([]), key_scope=task_scope)
     errors: list[dict] = []
     loop.set_exception_handler(lambda loop, context: errors.append(context))
@@ -455,7 +455,7 @@ async def test_task_a_plain_key_scope_returns_after_its_request_is_cancelled_is_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['future', 'task'])
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_shared_work_that_fails_after_its_request_stopped_waiting_is_not_handed_to_the_event_loop(
     caplog, source, kind
 ):
@@ -476,7 +476,7 @@ async def test_shared_work_that_fails_after_its_request_stopped_waiting_is_not_h
 
     storage = HookedBackend(InMemoryBackend())
     calls: list[str] = []
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     app = build_sync_app(storage, counting_endpoint(calls), key_scope=shared_scope)
     try:
         async with client_for(cancel.install(app)) as client:
@@ -820,14 +820,14 @@ async def test_plain_key_scope_keeps_its_thread_until_it_returns_when_the_server
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('source', CANCEL_SOURCES)
+@pytest.mark.parametrize('source', FIRST_REQUEST_CANCEL_SOURCES)
 async def test_plain_key_scope_still_waiting_for_a_thread_never_starts_once_its_request_is_cancelled(
     monkeypatch, source
 ):
     monkeypatch.setattr(decorator_module, '_KEY_SCOPE_THREAD_LIMIT', 1)
     scope = BlockingScope('def')
     calls: list[str] = []
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
     try:
         async with (
             client_for(build_sync_app(InMemoryBackend(), counting_endpoint(calls), key_scope=scope.key_scope)) as other,
@@ -881,7 +881,7 @@ async def test_key_scope_threads_are_apart_from_backend_threads(monkeypatch):
 
 
 ENDPOINT_CANCELLATIONS = [
-    *(pytest.param('def', source, id=f'def-{source}') for source in CANCEL_SOURCES),
+    *(pytest.param('def', source, id=f'def-{source}') for source in FIRST_REQUEST_CANCEL_SOURCES),
     *(pytest.param('async', source, id=f'async-{source}') for source in ANYIO_CANCEL_SOURCES),
 ]
 
@@ -902,7 +902,7 @@ async def test_response_of_an_endpoint_whose_request_is_cancelled_is_stored_unde
     work = BlockingWork()
     options = {'key_scope': scope_of_user} if scoped else {}
     app = build_users_work_app(write_waits_first(backend), work, endpoint=endpoint, **options)
-    cancel = CANCEL_SOURCES[source]()
+    cancel = FIRST_REQUEST_CANCEL_SOURCES[source]()
 
     async with client_for(cancel.install(app)) as client:
         task = asyncio.create_task(send_as(client, 'alice'))
