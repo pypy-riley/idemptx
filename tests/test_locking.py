@@ -46,7 +46,16 @@ from idemptx.responses import dump_response, load_response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from tests.helpers import STEP_TIMEOUT, client_for, ended, resolve, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.helpers import (
+    STEP_TIMEOUT,
+    client_for,
+    ended,
+    resolve,
+    stopped,
+    wait_for,
+    wait_for_abandoned_tasks,
+    wait_until,
+)
 from tests.locking_helpers import (
     ANYIO_CANCEL_SOURCES,
     CANCEL_SOURCES,
@@ -491,31 +500,47 @@ async def test_refresh_lock_requires_live_owned_lock(lock_backend):
 
 
 @pytest.mark.asyncio
-async def test_expired_holder_cannot_release_lock_of_next_holder():
+async def test_expired_holder_cannot_release_lock_of_next_holder(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
     clock = FakeClock()
     handler = Handler()
     gate_a = handler.block(1)
     handler.errors[1] = HTTPException(status_code=503)  # A fails, so nothing is cached for C to replay
     gate_b = handler.block(2)
+    storage = ClockedMemoryBackend(clock)
 
-    async with client_for(build_app(ClockedMemoryBackend(clock), handler, lock_ttl=10)) as client:
+    async with client_for(build_app(storage, handler, lock_ttl=10)) as client:
         task_a = asyncio.create_task(send(client, 'stale'))
-        await wait_for(handler.started[1])
-        clock.advance(11)  # A's lock expires while A is still running (heartbeat is ~3.3s of real time away)
+        tasks = [task_a]
+        try:
+            await wait_for(handler.started[1])
+            clock.advance(11)  # A's lock expires while A is still running (heartbeat is ~3.3s of real time away)
 
-        task_b = asyncio.create_task(send(client, 'stale'))
-        await wait_for(handler.started[2])
-        gate_a.set()
-        resp_a = await task_a  # A releases with its own token: B's lock must survive
+            task_b = asyncio.create_task(send(client, 'stale'))
+            tasks.append(task_b)
+            await wait_for(handler.started[2])
+            gate_a.set()
+            await ended(task_a)  # A releases with its own token: B's lock must survive
 
-        resp_c = await send(client, 'stale')
-        gate_b.set()
-        resp_b = await task_b
+            resp_c = await send(client, 'stale')
+            gate_b.set()
+            await ended(task_b)
+        finally:
+            # Should a step fail, A and B end here, or are cancelled: what they log as they release goes with the test,
+            # not with its teardown.
+            gate_a.set()
+            gate_b.set()
+            await asyncio.wait(tasks, timeout=STEP_TIMEOUT)
+            await stopped(*tasks)
 
-    assert resp_a.status_code == 503
+    assert task_a.result().status_code == 503
     assert is_in_progress(resp_c)
-    assert status(resp_b) == 'new'
+    assert status(task_b.result()) == 'new'
     assert handler.calls == 2
+    # A's release, with its token, found B's lock: it left it alone, and said so.
+    (key,) = storage._store  # where B stored its response, under the key of the lock
+    records = [(r.levelname, r.getMessage().partition(':')[0]) for r in caplog.records if r.name.startswith('idemptx')]
+    assert records == [('WARNING', f'Could not confirm the release of idempotency lock {key}')]
 
 
 @pytest.mark.asyncio

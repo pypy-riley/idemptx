@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import logging
 import os
 import shutil
 import socket
@@ -45,7 +46,29 @@ if REDIS_URL:
 TEST_FAILED = pytest.StashKey[bool]()
 
 
+class OutsideTestBodies(logging.Handler):
+    """
+    Keeps each record of idemptx, WARNING and above, that comes outside the body of a test: in its setup or its
+    teardown, or after it, from what it left running. They are printed at the end of the run, with the test and the
+    phase each came in, and fail nothing: a test checks what its body logs itself.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.where: str | None = 'before the first test'
+        self.records: list[tuple[str, logging.LogRecord]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        where = self.where
+        if where is not None:
+            self.records.append((where, record))
+
+
+OUTSIDE_TEST_BODIES = OutsideTestBodies()
+
+
 def pytest_configure(config):
+    logging.getLogger('idemptx').addHandler(OUTSIDE_TEST_BODIES)
     if not REQUIRE_REAL_REDIS:
         return
     if not REDIS_URL:
@@ -60,6 +83,41 @@ def pytest_configure(config):
         raise pytest.UsageError(
             f'IDEMPTX_REQUIRE_REAL_REDIS is set, but no Redis server answers at IDEMPTX_TEST_REDIS_URL: {exc}'
         ) from exc
+
+
+def pytest_unconfigure(config):
+    logging.getLogger('idemptx').removeHandler(OUTSIDE_TEST_BODIES)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_setup(item):
+    OUTSIDE_TEST_BODIES.where = f'setup of {item.nodeid}'
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    OUTSIDE_TEST_BODIES.where = None
+    try:
+        return (yield)
+    finally:
+        OUTSIDE_TEST_BODIES.where = f'teardown of {item.nodeid}'
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    OUTSIDE_TEST_BODIES.where = f'teardown of {item.nodeid}'
+    try:
+        return (yield)
+    finally:
+        OUTSIDE_TEST_BODIES.where = f'after {item.nodeid}'
+
+
+def pytest_terminal_summary(terminalreporter):
+    if OUTSIDE_TEST_BODIES.records:
+        terminalreporter.section('idemptx warnings outside the body of a test')
+        for where, record in OUTSIDE_TEST_BODIES.records:
+            terminalreporter.line(f'{where}: {record.levelname} {record.name}: {record.getMessage()}')
 
 
 @pytest.hookimpl(wrapper=True)
