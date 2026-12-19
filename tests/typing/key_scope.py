@@ -5,12 +5,11 @@
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, assert_type
 
 from fastapi import Depends, FastAPI, Request, Response
 from idemptx import KeyScope, idempotent
 from idemptx.backend import InMemoryBackend
-from typing_extensions import assert_type
 
 app = FastAPI()
 backend = InMemoryBackend()

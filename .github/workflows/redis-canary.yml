@@ -89,7 +89,7 @@ jobs:
           poetry run python -I -c "
           import importlib.metadata as md
 
-          for name in ('redis', 'fastapi', 'starlette', 'pydantic', 'fakeredis', 'lupa'):
+          for name in ('redis', 'fastapi', 'starlette', 'anyio', 'pydantic', 'fakeredis', 'lupa'):
               print(name, md.version(name))
           "
       - name: Test

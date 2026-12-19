@@ -1986,7 +1986,7 @@ async def test_heartbeat_stops_once_the_lock_is_settled_even_if_its_refresh_igno
 # Codex review, item 6: a TimeoutError of the response itself is not mistaken for the time limit.
 class TimingOutResponse(JSONResponse):
     def render(self, content) -> bytes:
-        raise asyncio.TimeoutError('rendering failed')
+        raise TimeoutError('rendering failed')
 
 
 @pytest.mark.asyncio

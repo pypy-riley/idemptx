@@ -2,7 +2,8 @@
 
 # pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 
+from typing import assert_type
+
 import idemptx
-from typing_extensions import assert_type
 
 assert_type(idemptx.__version__, str)

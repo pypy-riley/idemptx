@@ -2,7 +2,7 @@
 
 # pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 
-from typing import Any
+from typing import Any, assert_type
 
 import redis
 import redis.asyncio as aioredis
@@ -10,7 +10,6 @@ from fastapi import FastAPI, Request
 from idemptx import idempotent
 from idemptx.backend import AsyncRedisBackend, InMemoryBackend, RedisBackend
 from idemptx.backend.base import AsyncStorageBackend, StorageBackend
-from typing_extensions import assert_type
 
 
 class DictBackend(StorageBackend):

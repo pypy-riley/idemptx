@@ -12,7 +12,7 @@ see how often the customer was charged.
 
 ## Run it
 
-You need Docker with Docker Compose v2, and Python 3.10 or later for the demo client, which uses only the standard
+You need Docker with Docker Compose v2, and Python 3.11 or later for the demo client, which uses only the standard
 library. In this directory:
 
 ```bash
