@@ -6,17 +6,17 @@ Security fixes are released as a new version of the newest release line only:
 
 | Version                                        | Gets security fixes                  |
 |------------------------------------------------|--------------------------------------|
-| 0.5.x                                          | Yes, in a new 0.5.x release          |
-| 0.4.x                                          | No: upgrade to the newest 0.5.x      |
-| 0.3.x                                          | No: upgrade to the newest 0.5.x      |
-| Release candidates of 0.3.0 (`0.3.0rc1`, ...)  | No: upgrade to the newest 0.5.x      |
+| 0.6.x                                          | Yes, in a new 0.6.x release          |
+| 0.5.x                                          | No: upgrade to the newest 0.6.x      |
+| 0.4.x                                          | No: upgrade to the newest 0.6.x      |
+| 0.3.x                                          | No: upgrade to the newest 0.6.x      |
+| Release candidates of 0.3.0 (`0.3.0rc1`, ...)  | No: upgrade to the newest 0.6.x      |
 | 0.2.x and earlier                              | No                                   |
 
-To get a fix, upgrade to the newest release. Moving from 0.4 to 0.5 needs no change to the code or configuration of
-most applications: see [Upgrading from 0.4.x](CHANGELOG.md#upgrading-from-04x) in the changelog, which also says what
-to read when you upgrade from 0.4.0 or 0.3.x. Some applications have something to check first, listed in
-[Upgrading from 0.5.0](CHANGELOG.md#upgrading-from-050), [Upgrading from 0.5.1](CHANGELOG.md#upgrading-from-051) and
-[Upgrading from 0.5.2](CHANGELOG.md#upgrading-from-052). 0.2.x is no longer maintained: to move from it, follow
+To get a fix, upgrade to the newest release. 0.6 has breaking changes: it needs Python 3.11, FastAPI 0.130.0 and anyio
+4.10.0 or later, and, with a Redis backend, a server that runs Lua scripts; and the backends no longer have `set`.
+Follow [Upgrading from 0.5.x](CHANGELOG.md#upgrading-from-05x) in the changelog before you upgrade; it also says what
+to read when you upgrade from an earlier version. 0.2.x is no longer maintained: to move from it, follow
 [Upgrading from 0.2.x](CHANGELOG.md#upgrading-from-02x) first.
 
 ## Reporting a vulnerability
