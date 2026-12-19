@@ -16,9 +16,11 @@ import importlib.metadata
 import inspect
 import logging
 import os
+import sys
 import tempfile
 import threading
-from contextvars import ContextVar
+import types
+from contextvars import Context, ContextVar, copy_context
 from typing import Any
 
 import anyio.lowlevel
@@ -2308,6 +2310,37 @@ async def test_endpoint_runs_in_the_task_and_context_it_runs_in_without_the_deco
         assert seen['task'] is seen['outer task']
 
 
+def test_copy_of_the_context_for_a_thread_leaves_out_the_async_library_that_sniffio_keeps(monkeypatch):
+    """
+    sniffio keeps the name of the async library that runs in a ContextVar, which a copy of the context would take into a
+    thread of @coalesce: the copy has None there, once sniffio is imported, and all the rest as it was.
+    """
+    library: ContextVar[str | None] = ContextVar('library', default=None)
+    other: ContextVar[str] = ContextVar('other')
+    sniffio = types.ModuleType('sniffio')
+    sniffio.current_async_library_cvar = library  # type: ignore[attr-defined]
+
+    def without(context: Context, left_out: ContextVar[Any]) -> dict[ContextVar[Any], Any]:
+        return {var: value for var, value in context.items() if var is not left_out}
+
+    def check() -> None:
+        library.set('asyncio')
+        other.set('kept')
+        with monkeypatch.context() as patch:  # around the copy only: no other code sees the stand-in
+            patch.setitem(sys.modules, 'sniffio', sniffio)
+            copy = coalescing._thread_context()
+        assert copy.run(library.get) is None
+        assert library.get() == 'asyncio'
+        assert without(copy, library) == without(copy_context(), library)
+        with monkeypatch.context() as patch:
+            patch.delitem(sys.modules, 'sniffio', raising=False)
+            copy = coalescing._thread_context()
+        assert dict(copy) == dict(copy_context())
+        assert copy.run(library.get) == 'asyncio' and copy.run(other.get) == 'kept'
+
+    Context().run(check)  # a context of its own, which the test's own never sees
+
+
 def test_app_served_by_one_event_loop_then_another(coalescing_state):
     handler = Handler('def')
     app, _ = build(handler.endpoint())
@@ -2357,6 +2390,34 @@ def test_invalid_options_are_refused_when_applied(options, error, message):
     with pytest.raises(error, match=None) as raised:
         coalesce(**options)
     assert message in str(raised.value)
+
+
+class Plain:
+    pass
+
+
+def test_type_whose_name_cannot_be_read_is_named_unknown_in_an_error(monkeypatch):
+    """
+    The name of a static type of a C extension is decoded from UTF-8 each time it is read, which fails if the extension
+    gave it bytes that are not valid UTF-8: the error then names the type '<unknown>', and is still the one raised.
+    """
+
+    class UndecodableName:
+        """Takes the place of `type` where idemptx reads the name of a type, which fails as that of such a type does."""
+
+        def __init__(self, value: object) -> None:
+            pass
+
+        @property
+        def __name__(self) -> str:
+            raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid start byte')
+
+    with pytest.raises(TypeError, match='^public must be True or False, got an object of type Plain$'):
+        coalesce(public=Plain())
+    with monkeypatch.context() as patch:
+        patch.setattr(decorator_module, 'type', UndecodableName, raising=False)
+        with pytest.raises(TypeError, match='^public must be True or False, got an object of type <unknown>$'):
+            coalesce(public=Plain())
 
 
 def test_valid_options_are_accepted():
