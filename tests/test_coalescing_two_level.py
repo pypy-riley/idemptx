@@ -79,11 +79,14 @@ def handler(request: pytest.FixtureRequest) -> Handler:
 @pytest_asyncio.fixture(params=REDIS_KINDS)
 async def shared(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, coalescing_state: Any) -> Any:
     # Each Redis operation may take as long as a step: a slow machine never makes one time out, unless a test says so.
-    # What a flight sends once it closed, in the background, has ended before coalescing_state checks that no task is
-    # left.
+    # Redis holds the script of every operation as the test starts, whatever a test before flushed: an operation that
+    # the test holds or follows is one command, EVALSHA. What a flight sends once it closed, in the background, has ended
+    # before coalescing_state checks that no task is left.
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
     made = Shared.of(request, request.param)
     try:
+        for script in _SCRIPTS.values():
+            made.admin.script_load(script)
         yield made
     finally:
         try:
