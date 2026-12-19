@@ -52,6 +52,8 @@ httpx = "^0.28.1"
 # The lua extra (lupa) lets fakeredis run the Lua scripts of the lock.
 fakeredis = { version = "^2.28.1", extras = ["lua"] }
 pytest-cov = "^6.1.1"
+# The time limit of each test: `timeout` under [tool.pytest.ini_options].
+pytest-timeout = "^2.4.0"
 # Imported by .github/workflows/redis-canary.yml to compare redis-py versions, and by scripts/check_filelock.py. No
 # caret: the major version of packaging is the year, so ^ would cap it there.
 packaging = ">=20"
@@ -81,6 +83,12 @@ pythonpath = ["src"]
 # Each asynchronous fixture runs in the event loop of its test, as all of them are function-scoped. pytest-asyncio
 # warns at every run while this is unset.
 asyncio_default_fixture_loop_scope = "function"
+# Both timers cover the test, including setup and teardown. Individual steps may have shorter deadlines.
+# Ask for thread stacks first. The timeout thread then tries to print captured output and the other threads'
+# stacks before exiting the test process. A signal could raise inside code that handles exceptions.
+faulthandler_timeout = 90
+timeout = 120
+timeout_method = "thread"
 
 # `make typecheck`: the public API as a user's type checker sees it, on the oldest supported Python, and the examples.
 [tool.mypy]

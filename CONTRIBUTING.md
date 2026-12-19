@@ -42,6 +42,12 @@ within a short time can make a published port unreachable for a while (`Connecti
 before you run the tests again, or use a Redis that is not reached through a forwarded port, such as a `redis-server`
 installed on the machine.
 
+The time limit for each test includes setup and teardown. After 90 seconds, pytest asks faulthandler to print thread
+stacks. At 120 seconds, pytest-timeout uses a separate thread to print available captured output and the stacks of the
+other threads, then exit the test process. This avoids raising an exception inside the code under test. Many individual
+waits have shorter limits, such as five seconds for a step and up to 60 seconds for some subprocess waits. Several waits
+can count towards the same test limit.
+
 `tests/test_redis_replies.py` lists, for each command whose reply the Redis backends read, the values that they accept
 from redis-py (what its own response callback makes of Redis's reply, and that reply as it is, of exactly the built-in
 type) and others that must raise `redis.InvalidResponse`: a command that a backend starts to use, or a value that it
@@ -186,7 +192,8 @@ type-checked with the rest (`make lint`, `make format`, `make typecheck`).
   [Other redis-py and FastAPI versions](#other-redis-py-and-fastapi-versions)). The test jobs move Starlette, anyio and
   Pydantic to their newest versions, so only this job runs these. Unlike them, it does not upload its coverage to
   Codecov. This job and the ten test jobs, which take 3 to 9 minutes, are cancelled after 30 (`timeout-minutes`), to
-  limit how long one that hangs, such as a run of the tests that never exits, takes up a runner.
+  limit how long one that hangs, such as a run of the tests that never exits, takes up a runner. The per-test timeout
+  can stop a run earlier (see [Development](#development)).
 - **Build**, on Python 3.11 and 3.15, the oldest and the newest Python tested: the wheel is installed into a clean
   virtualenv and imported, and the redis requirement in its metadata is checked.
 

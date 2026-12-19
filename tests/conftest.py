@@ -1,14 +1,17 @@
 import asyncio
+import faulthandler
 import gc
 import logging
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import uuid
 import warnings
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import fakeredis
@@ -207,7 +210,22 @@ def redis_server_url():
 
     port = _free_port()
     process = subprocess.Popen(
-        [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'],
+        [
+            sys.executable,
+            '-m',
+            'tests.redis_parent',
+            binary,
+            '--port',
+            str(port),
+            '--bind',
+            '127.0.0.1',
+            '--save',
+            '',
+            '--appendonly',
+            'no',
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -224,9 +242,11 @@ def redis_server_url():
                 time.sleep(0.05)
         yield f'redis://127.0.0.1:{port}/0'
     finally:
-        close_client(client)
-        process.terminate()
-        process.wait(STEP_TIMEOUT)
+        try:
+            close_client(client)
+        finally:
+            process.stdin.close()
+            process.wait(2 * STEP_TIMEOUT)
 
 
 @pytest.fixture
@@ -311,3 +331,49 @@ def coalescing_state(request, monkeypatch):
     assert [flight for flight in state.flights if not flight.closed] == []
     assert [state.unregistered[flight] for flight in state.flights] == [1] * len(state.flights)
     assert left == set()
+
+
+_KEEP_TIMER = pytest.StashKey[bool]()
+_DUMP = pytest.StashKey[tuple[float, int]]()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):
+    if not item.config.pluginmanager.hasplugin('faulthandler'):
+        return (yield)
+    delay = float(item.config.getini('faulthandler_timeout'))
+    if not delay:
+        return (yield)
+    handle = os.dup(sys.__stderr__.fileno())
+    item.stash[_DUMP] = (time.monotonic() + delay, handle)
+    try:
+        return (yield)
+    finally:
+        del item.stash[_DUMP]
+        os.close(handle)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_exception_interact(node, report):
+    # An ordinary failure calls this hook even without a debugger. Both timers would stop before teardown.
+    if getattr(report, 'when', None) not in ('setup', 'call') or node.config.getoption('usepdb', False):
+        return (yield)
+    node.stash[_KEEP_TIMER] = True
+    try:
+        return (yield)
+    finally:
+        del node.stash[_KEEP_TIMER]
+        if _DUMP in node.stash:
+            deadline, handle = node.stash[_DUMP]
+            left = deadline - time.monotonic()
+            if left > 0:
+                faulthandler.dump_traceback_later(
+                    left, file=handle, exit=node.config.getini('faulthandler_exit_on_timeout')
+                )
+
+
+@pytest.hookimpl(tryfirst=True, optionalhook=True)
+def pytest_timeout_cancel_timer(item):
+    if item.stash.get(_KEEP_TIMER, False):
+        return True
+    return None

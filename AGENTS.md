@@ -112,6 +112,12 @@ answer, instead of testing less:
 IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 IDEMPTX_REQUIRE_REAL_REDIS=1 make test
 ```
 
+The time limit for each test includes setup and teardown. After 90 seconds, pytest asks faulthandler to print thread
+stacks. At 120 seconds, pytest-timeout uses a separate thread to print available captured output and the stacks of the
+other threads, then exit the test process. This avoids raising an exception inside the code under test. Many individual
+waits have shorter limits, such as five seconds for a step and up to 60 seconds for some subprocess waits. Several waits
+can count towards the same test limit.
+
 CI's test jobs each install one combination of Python, redis-py, FastAPI and Redis server over what `make install`
 resolved, with pip; a weekly workflow (`.github/workflows/redis-canary.yml`) tests the newest redis-py, pre-releases
 included. "Other redis-py and FastAPI versions" in CONTRIBUTING.md shows how to run a combination locally. Each of the
