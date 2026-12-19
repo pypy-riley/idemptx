@@ -1476,7 +1476,6 @@ async def test_cancellation_goes_through_when_the_response_fails_to_render_after
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not hasattr(asyncio.Task, 'cancelling'), reason='Task.cancelling() needs Python 3.11')
 async def test_anyio_cancellation_reaches_a_waiting_def_endpoint_request_once():
     # An anyio cancel scope cancels its task again at every await: waiting for the worker thread must not turn into a
     # loop that wakes up on every iteration of the event loop until the endpoint returns.
@@ -1618,8 +1617,9 @@ async def test_cancellation_while_the_lock_is_settled_goes_through_and_only_one_
 @pytest.mark.parametrize('first', ['task-cancel', 'cancel-scope'])
 async def test_cancellation_while_the_lock_is_settled_does_not_replace_the_one_going_on(first):
     # Cancelled while its endpoint ran, the request then fails to store the response, and the server cancels it again
-    # while it releases the lock: it goes on with its first cancellation, the same exception, which a cancel scope
-    # catches as its own (anyio 4 then still lets it through, since the server's cancellation is pending as well).
+    # while it releases the lock: it goes on with its first cancellation, the same exception. A cancel scope catches it
+    # as its own with anyio 4.10 to 4.15, and lets it through with anyio 4.16, since the server's cancellation is
+    # pending as well.
     inner = InMemoryBackend()
     hooked = HookedBackend(inner)
     releasing = asyncio.Event()
@@ -1650,7 +1650,9 @@ async def test_cancellation_while_the_lock_is_settled_does_not_replace_the_one_g
         finally:
             finish.set()
         await ended(task)
-        if not task.cancelled():  # anyio 3 lets the cancel scope catch any CancelledError once it was cancelled
+        if first == 'task-cancel':
+            assert task.cancelled()
+        elif not task.cancelled():  # caught by the cancel scope of the middleware
             assert task.result().status_code == 504
         assert running_heartbeats() == []
 
@@ -1704,9 +1706,8 @@ async def test_cancellation_while_an_unconfirmed_lock_is_given_back_does_not_rep
 # Codex review, item 3: a CancelledError that a def endpoint raises itself does not replace the request's cancellation.
 def is_from_the_endpoint(error: BaseException | None) -> bool:
     """
-    Whether `error` is the CancelledError that the endpoint raised, or, on Python 3.10, the one that stands for it once
-    it ended the task that called the endpoint: Python 3.10 raises a new CancelledError for a cancelled task, with the
-    original as its context.
+    Whether `error`, or a CancelledError in the chain of its context, is the CancelledError that the endpoint raised:
+    anyio follows that chain to tell whether a CancelledError is the cancellation of one of its cancel scopes.
     """
     while isinstance(error, asyncio.CancelledError):
         if error.args == ('raised by the endpoint',):
@@ -1752,12 +1753,14 @@ async def test_cancelled_error_raised_by_a_def_endpoint_does_not_replace_the_req
         retry = await asyncio.wait_for(send(client, 'endpoint-cancelled-error'), STEP_TIMEOUT)
 
     [error] = leaving
+    assert isinstance(error, asyncio.CancelledError)
     if cancel is None:
-        assert is_from_the_endpoint(error)
+        assert error.args == ('raised by the endpoint',)
     else:
         assert error.args != ('raised by the endpoint',)
-        assert is_from_the_endpoint(error.__cause__)
-        assert not is_from_the_endpoint(error.__context__)  # anyio 3 would take it for the one that ended the task
+        assert isinstance(error.__cause__, asyncio.CancelledError)
+        assert error.__cause__.args == ('raised by the endpoint',)
+        assert not is_from_the_endpoint(error.__context__)
     if source == 'task-cancel':
         assert error.args == (TaskCancel.message,)
     assert status(retry) == 'new'

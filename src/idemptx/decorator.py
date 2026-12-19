@@ -183,9 +183,9 @@ class _BackendLimiter:
     (see _BackendCall). Plain-function key_scope calls have another instance, with threads of their own (see
     _key_scope_limiter). A token that is given back goes straight to the call that has waited longest, so a call that
     comes later cannot take it first, and a call that is cancelled just as it is handed one passes it on to the next.
-    anyio 3's CapacityLimiter does neither: there, a call could take the token just handed to another, so that one
-    call more than the limit ran, or a token was lost along with the cancelled call it was handed to, and the calls
-    behind it went on waiting although threads were free.
+    anyio's CapacityLimiter in 4.10 counts a token as taken only once the call it wakes resumes: a call that asks for
+    one in between, such as the next call of the task that gave it back, takes it first, and one call more than the
+    limit runs.
 
     A call that waited for its token starts only if its request is still not cancelled once it has it: anyio does not
     cancel a task whose wait is over, so a cancel scope cancelled as the token was handed over is checked for then.
@@ -821,8 +821,9 @@ def _outcome(
 def _from(cancellation: BaseException, error: BaseException) -> BaseException:
     """
     Returns `cancellation` with `error` as its cause, to be raised outside the except clause that caught `error`.
-    Raised inside it, it would also get `error` as its context, and anyio 3 takes the innermost CancelledError in that
-    chain for the one that ended a task: a CancelledError that the endpoint raised itself would then stand for it.
+    Raised inside it, it would also get `error` as its context, and anyio follows the CancelledErrors of that chain, not
+    the cause, to tell whether a CancelledError is the cancellation of one of its cancel scopes: a CancelledError that
+    the endpoint raised itself would then decide it.
     """
     cancellation.__cause__ = error
     cancellation.__suppress_context__ = True  # as `raise ... from` does

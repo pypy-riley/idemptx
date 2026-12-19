@@ -291,11 +291,11 @@ because of it.
 
 **What to put in `namespace`.** idemptx tells routes apart by their path as declared (`/{x:int}` and `/{x:str}` are two
 routes), the module and qualified name of the endpoint, and the route's response model (a generic one, such as
-`Page[Item]` with Pydantic 2, by its model and the module and name of each argument) and settings. It cannot see the
-rest of what makes two responses differ: the logical app, its data source, the region and environment of the deployment,
-the version of the response format. Put those in `namespace` (a string that is not blank, of at most 1,024 bytes in
-UTF-8; it goes into the Redis keys hashed), and change it when old and new processes of a rolling deploy must not share
-responses. Two apps that one factory builds with the same routes need a namespace each if they read different data:
+`Page[Item]`, by its model and the module and name of each argument) and settings. It cannot see the rest of what makes
+two responses differ: the logical app, its data source, the region and environment of the deployment, the version of the
+response format. Put those in `namespace` (a string that is not blank, of at most 1,024 bytes in UTF-8; it goes into the
+Redis keys hashed), and change it when old and new processes of a rolling deploy must not share responses. Two apps that
+one factory builds with the same routes need a namespace each if they read different data:
 
 ```python
 def create_app(region: str) -> FastAPI:
@@ -311,11 +311,11 @@ def create_app(region: str) -> FastAPI:
 
 idemptx encodes a response model only from what it knows to be the same in every process: a class, by its module and
 qualified name, as long as that module holds that same class under that name (see below); `None`, `Any`, `Union` and
-`Literal`; generic aliases such as `list[Item]` or `Item | None`, and generic models of Pydantic 2, by their parts; and
-`Annotated` whose metadata it can encode: `None`, bools, ints and strings, and lists, tuples, sets and dicts of them;
-the constraints `Gt`, `Ge`, `Lt`, `Le`, `Interval`, `MultipleOf`, `MinLen`, `MaxLen` and `Len` of `annotated_types`
-with such values; and pydantic's `Field` whose arguments are such values, and whose constraints are among `gt`, `ge`,
-`lt`, `le`, `multiple_of`, `min_length` and `max_length` (with Pydantic 2, other constraints, such as `pattern` or
+`Literal`; generic aliases such as `list[Item]` or `Item | None`, and generic models such as `Page[Item]`, by their
+parts; and `Annotated` whose metadata it can encode: `None`, bools, ints and strings, and lists, tuples, sets and dicts
+of them; the constraints `Gt`, `Ge`, `Lt`, `Le`, `Interval`, `MultipleOf`, `MinLen`, `MaxLen` and `Len` of
+`annotated_types` with such values; and pydantic's `Field` whose arguments are such values, and whose constraints are
+among `gt`, `ge`, `lt`, `le`, `multiple_of`, `min_length` and `max_length` (other constraints, such as `pattern` or
 `strict`, are not encoded, nor is a float, a function or an `AliasPath`). A route whose response model or settings
 idemptx cannot encode that way is coalesced within each event loop only, and a warning is logged once. Examples include
 a class defined in a function, a type alias (`TypeAliasType` or `type Items = ...`), a type variable, a reference by

@@ -12,7 +12,6 @@ import array
 import asyncio
 import functools
 import gc
-import importlib.metadata
 import inspect
 import logging
 import os
@@ -51,8 +50,6 @@ from tests.coalescing_helpers import (
 )
 from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for, wait_for_abandoned_tasks, wait_until
 from tests.locking_helpers import RecordLeaving
-
-ANYIO_MAJOR = int(importlib.metadata.version('anyio').split('.')[0])
 
 pytestmark = [
     pytest.mark.usefixtures('coalescing_state'),
@@ -231,6 +228,27 @@ async def test_same_endpoint_in_two_apps_with_different_response_models_does_not
     async with client_for(first) as client_a, client_for(second) as client_b:
         a, b = await apart(handler, lambda: client_a.get('/r'), lambda: client_b.get('/r'))
     assert (a.json(), b.json()) == ({'ran': 'a'}, {'ran': 'b', 'extra': 'long'})
+
+
+@pytest.mark.asyncio
+async def test_each_endpoint_has_a_registry_of_its_own_in_an_event_loop(handler, coalescing_state):
+    # Two endpoints at the same path, in one event loop: the flight of x, on the first, takes no place among the
+    # max_in_flight=1 of the second, whose requests a and b are still coalesced.
+    other = Handler(handler.kind)
+    first, _ = build(handler.endpoint())
+    second, wrapper = build(other.endpoint(), max_in_flight=1)
+    watch = Watch(wrapper)
+    gate = handler.hold('x')
+    async with client_for(first) as client_x, client_for(second) as client:
+        x = named('x', lambda: client_x.get('/r'))
+        await wait_for(gate.entered)
+        a, b = await together(other, watch, lambda: client.get('/r'), lambda: client.get('/r'))
+        assert not x.done()
+        gate.open()
+        x = await x
+    assert (x.json(), a.json(), b.json()) == ({'ran': 'x'}, {'ran': 'a'}, {'ran': 'a'})
+    assert (handler.calls, other.calls) == (['x'], ['a'])
+    assert len(coalescing_state.registries) == 2
 
 
 @pytest.mark.asyncio
@@ -1358,7 +1376,7 @@ def flight_of(state: Any) -> Any:
 
 
 # A cancellation that comes the moment a request is handed what it waited for, before it wakes up to act on it, as when
-# its time runs out right then. The server's Task.cancel() reaches it as it wakes up. anyio 4 does not cancel a task whose
+# its time runs out right then. The server's Task.cancel() reaches it as it wakes up. anyio does not cancel a task whose
 # wait is over: the cancellation of its scope waits for the next await that checks for it, and nothing awaits on the way
 # from the wait to the endpoint. Starlette's BaseHTTPMiddleware cancels through an anyio cancel scope too, but only once
 # its dispatch has run, which the test cannot place at that moment: the cancel-scope source stands for it.
@@ -1417,9 +1435,9 @@ async def test_request_cancelled_as_it_is_handed_the_response_never_runs_the_end
         gate.open()
         assert (await a).json() == {'ran': 'a'}
         await ended(b)
-        # b ends cancelled, or, with anyio 4, sends the response it was handed before anything checks for the
-        # cancellation of its scope: either way, it never runs the endpoint.
-        if source == 'cancel-scope' and ANYIO_MAJOR >= 4 and b.result().status_code == 200:
+        # b ends cancelled, or sends the response it was handed before anything checks for the cancellation of its
+        # scope: either way, it never runs the endpoint.
+        if source == 'cancel-scope' and b.result().status_code == 200:
             assert b.result().json() == {'ran': 'a'}
         else:
             await cancel.ended_cancelled(b)
@@ -1745,10 +1763,9 @@ async def test_cancellation_and_end_of_the_endpoint_at_once(handler, source, ord
     elif source == 'task-cancel':
         assert handler.calls == ['a', 'b']  # a native cancellation interrupts the endpoint, which has not resumed yet
     elif source == 'cancel-scope':
-        # anyio 4 does not cancel a task whose wait is already over: the request takes the cancellation once the endpoint
-        # returned. anyio 3 cancels it all the same, as Task.cancel() does, and the endpoint is interrupted.
-        finishes = order == 'finish-first' and ANYIO_MAJOR >= 4
-        assert handler.calls == (['a'] if finishes else ['a', 'b'])
+        # anyio does not cancel a task whose wait is already over: the request takes the cancellation once the endpoint
+        # returned.
+        assert handler.calls == (['a'] if order == 'finish-first' else ['a', 'b'])
 
 
 def waiting_for_its_thread(monkeypatch: pytest.MonkeyPatch, name: str) -> asyncio.Event:

@@ -263,8 +263,7 @@ class ScopeCancel:
             with anyio.CancelScope() as cancel_scope:
                 scopes[REQUEST_NAME.get()] = cancel_scope
                 await app(scope, receive, send)
-            # anyio 3 has no cancelled_caught: there, the scope swallows any CancelledError once cancel() was called.
-            if getattr(cancel_scope, 'cancelled_caught', cancel_scope.cancel_called):
+            if cancel_scope.cancelled_caught:
                 await send({'type': 'http.response.start', 'status': 504, 'headers': []})
                 await send({'type': 'http.response.body', 'body': b''})
 

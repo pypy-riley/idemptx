@@ -194,10 +194,7 @@ async def test_reply_that_redis_cannot_have_given_raises(request, kind, name, re
 
         assert raised.value.args == (message_of(command, EXPECTED[command]),)
         assert raised.value.__cause__ is None
-        # A CancelledError can be there when the task of the test still handles a read that was cancelled: redis-py 4.5.5
-        # cancels one before it sends a command, and on Python 3.10 the tasks of pytest-asyncio then go on inside the
-        # `except` that caught it, until they wait again. It holds nothing of the reply, nor a key or a token.
-        assert type(raised.value.__context__) in (type(None), asyncio.CancelledError)
+        assert raised.value.__context__ is None
         assert len(replaced) == 1
         assert connections_in_use(storage) == 0
         assert await resolve(storage.redis.ping()) is True

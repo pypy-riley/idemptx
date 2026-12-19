@@ -12,7 +12,6 @@ never with sleeps.
 import asyncio
 import enum
 import gc
-import importlib
 import json
 import logging
 import sys
@@ -36,6 +35,8 @@ from idemptx.backend import InMemoryBackend
 from idemptx.backend._coalescing import _SCRIPTS, _encode_payload
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from pydantic import BaseModel, Field, create_model
+from pydantic.v1 import BaseModel as BaseModelV1
+from pydantic.v1.generics import GenericModel as GenericModelV1
 
 from tests import first_models, second_models
 from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named, stop_requests
@@ -57,13 +58,6 @@ from tests.coalescing_redis_helpers import (
 )
 from tests.helpers import STEP_TIMEOUT, ended, wait_for, wait_for_abandoned_tasks, wait_until
 from tests.redis_fault_proxy import RedisFaultProxy
-
-# These tests also run with Pydantic 1, which FastAPI supports: its generic models are subclasses of GenericModel.
-PYDANTIC_V2 = int(pydantic.VERSION.split('.')[0]) >= 2
-GenericModel: Any = BaseModel if PYDANTIC_V2 else importlib.import_module('pydantic.generics').GenericModel
-NEEDS_PYDANTIC_V2 = pytest.mark.skipif(
-    not PYDANTIC_V2, reason='PlainSerializer, AfterValidator and a TypeAliasType as a response model need Pydantic 2'
-)
 
 
 @pytest.fixture(params=['async', 'sync'])
@@ -752,7 +746,7 @@ def response_models(case: str) -> tuple[Any, Any]:
     if case == 'dataclass-made-in-a-function':
         return rows_of(FirstItem), rows_of(SecondItem)
     if case == 'create-model':
-        # In this module with Pydantic 2, which holds another Page; in pydantic.main with Pydantic 1.
+        # In this module, which holds another Page.
         return tuple(create_model('Page', items=(list[item], ...)) for item in (FirstItem, SecondItem))  # type: ignore[return-value,valid-type]
     if case == 'concrete-name':
         return FirstNamedPage, SecondNamedPage
@@ -776,9 +770,9 @@ def response_models(case: str) -> tuple[Any, Any]:
         'dataclass-made-in-a-function',
         'create-model',
         'concrete-name',
-        pytest.param('type-alias', marks=NEEDS_PYDANTIC_V2),
-        pytest.param('annotated-type-alias', marks=NEEDS_PYDANTIC_V2),
-        pytest.param('serializer', marks=NEEDS_PYDANTIC_V2),
+        'type-alias',
+        'annotated-type-alias',
+        'serializer',
     ],
 )
 async def test_routes_that_differ_in_what_their_names_or_templates_hide_do_not_share(
@@ -789,8 +783,7 @@ async def test_routes_that_differ_in_what_their_names_or_templates_hide_do_not_s
     # a dataclass defined in a function, or made by create_model under a name that this module holds another class
     # under, for Item of either module, a type alias of list[Item] of either module, bare or in Annotated, and a
     # serializer whose return type names Item of either module: one name, or one repr, and no form that is the same in
-    # every process, so their requests are coalesced within each process only; and so is Page[Item] with Pydantic 1,
-    # whose generic models hold no more than their names.
+    # every process, so their requests are coalesced within each process only.
     if case == 'convertor':
         handler.respond = lambda request, name: {'ran': name, 'x': request.path_params['x']}
         left, right = {'path': '/{x:int}'}, {'path': '/{x:str}'}
@@ -805,7 +798,7 @@ async def test_routes_that_differ_in_what_their_names_or_templates_hide_do_not_s
         handler.respond = lambda request, name: both
         left, right = ({'route': {'response_model': model}} for model in response_models(case))
         path, expected = '/r', outputs
-    in_redis = case == 'convertor' or (case in ('generic-model', 'concrete-name') and PYDANTIC_V2)
+    in_redis = case in ('convertor', 'generic-model', 'concrete-name')
     a, b = Process(shared, handler.endpoint(), **left), Process(shared, handler.endpoint(), **right)
     gate = handler.hold('a1')
     a1 = named('a1', a.send(path))
@@ -821,7 +814,6 @@ async def test_routes_that_differ_in_what_their_names_or_templates_hide_do_not_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['generic-model', 'concrete-name'])
-@NEEDS_PYDANTIC_V2
 async def test_routes_with_the_same_generic_model_share(
     shared: Shared, handler: Handler, case: str, coalescing_state: Any
 ) -> None:
@@ -1761,22 +1753,34 @@ class BothItem(BaseModel):
     b: int
 
 
-class Page(GenericModel, Generic[T]):
+class Page(BaseModel, Generic[T]):
     items: list[T]
 
 
-class NamedPage(GenericModel, Generic[T]):
+class NamedPage(BaseModel, Generic[T]):
     """A generic model whose models for an argument are named after the argument's class only: NamedPageItem."""
 
     items: list[T]
 
     @classmethod
-    def __concrete_name__(cls, params: tuple[Any, ...]) -> str:  # Pydantic 1
+    def model_parametrized_name(cls, params: tuple[Any, ...]) -> str:
         return f'NamedPage{params[0].__name__}'
 
+
+class ItemV1(BaseModelV1):
+    a: int
+
+
+class PageV1(GenericModelV1, Generic[T]):
+    items: list[T]
+
     @classmethod
-    def model_parametrized_name(cls, params: tuple[Any, ...]) -> str:  # Pydantic 2
-        return f'NamedPage{params[0].__name__}'
+    def __concrete_name__(cls, params: tuple[Any, ...]) -> str:
+        return f'PageV1{params[0].__name__}'
+
+
+# Asked for in this module, which pydantic.v1 then holds it in under its name, PageV1ItemV1.
+PageV1ItemV1 = PageV1[ItemV1]
 
 
 # Asked for in this module, which Pydantic then holds the first one in under its name, NamedPageItem, and the second
@@ -1803,7 +1807,7 @@ def test_type_is_named_by_its_module_and_qualified_name_and_a_form_of_typing_by_
     item = ['class', __name__, 'Item']
     assert type_ident(Item) == item
     assert type_ident(Outer.Inner) == ['class', __name__, 'Outer.Inner']
-    # On Python 3.10, list[Item] is an instance of type too: it is still taken apart into its origin and argument.
+    # A generic alias is taken apart into its origin and arguments.
     assert type_ident(list[Item]) == ['generic', ['class', 'builtins', 'list'], [item]]
     assert type_ident(dict[str, list[Item]]) == [
         'generic',
@@ -1825,13 +1829,6 @@ def test_generic_model_is_named_by_its_origin_and_arguments_and_not_by_its_name(
     # Named after the argument's class only, NamedPageItem: this module holds the first one under that name.
     assert FirstNamedPage.__qualname__ == SecondNamedPage.__qualname__ == 'NamedPageItem'
     assert globals()['NamedPageItem'] is FirstNamedPage
-    if not PYDANTIC_V2:
-        # Pydantic 1 keeps no more than the names of the arguments: any of its generic models is unstable, even one
-        # that this module holds under its name.
-        for model in (first, second, list[first], FirstNamedPage, SecondNamedPage, Page):  # type: ignore[valid-type]
-            with pytest.raises(coalescing._Unstable):
-                type_ident(model)
-        return
     page = ['class', __name__, 'Page']
     assert type_ident(Page) == page
     assert type_ident(first) == ['generic', page, [['class', 'tests.first_models', 'Item']]]
@@ -1846,8 +1843,27 @@ def test_generic_model_is_named_by_its_origin_and_arguments_and_not_by_its_name(
     ]
 
 
+@pytest.mark.parametrize(
+    'model',
+    [
+        pytest.param(lambda: dict[str, PageV1ItemV1], id='value-of-a-dict'),
+        pytest.param(lambda: Annotated[PageV1ItemV1, 'rows'], id='annotated'),
+        pytest.param(lambda: Page[PageV1ItemV1], id='argument-of-a-generic-model'),
+    ],
+)
+@pytest.mark.filterwarnings('ignore:Mixing V1 models and V2 models:UserWarning')
+@pytest.mark.filterwarnings('ignore::pydantic.warnings.PydanticDeprecatedSince20')
+def test_generic_model_of_pydantic_v1_that_fastapi_takes_in_a_response_model_is_unstable(model: Any) -> None:
+    # FastAPI refuses a model of pydantic.v1 as a response model, but not in these, of which Pydantic only warns: the
+    # route is coalesced within each event loop only, although this module holds the model under its name.
+    assert coalescing._found_by_name(PageV1ItemV1)
+    app = FastAPI()
+    app.add_api_route('/a', lambda: {}, response_model=model())
+    assert coalescing._route_identity(app.routes[-1], 'm', 'q') is None
+
+
 def test_generic_model_of_pydantic_1_is_unstable_whatever_its_name() -> None:
-    # Told by the module and name of GenericModel, of Pydantic 1 or of pydantic.v1, which this module does not import:
+    # Told by the module and name of GenericModel, of Pydantic 1 or of pydantic.v1, whatever the class that has them:
     # a model it made for an argument, as this module holds it under its name, a subclass of one, and the generic model.
     for module in ('pydantic.generics', 'pydantic.v1.generics'):
         generic_model = type('GenericModel', (), {'__module__': module})
@@ -1886,8 +1902,6 @@ def test_metadata_of_annotated_that_holds_values_only_is_named_by_them() -> None
     assert field[0] == 'field' and ['description', ['str', 'rows']] in field[1]
     assert ['default', ['undefined']] in field[1]
     assert metadata(Annotated[Item, Field(description='other')]) != [field]
-    if not PYDANTIC_V2:
-        return
     # A constraint of annotated_types, alone or in a Field, as its class and values.
     (constraint,) = Field(gt=1).metadata
     assert metadata(Annotated[Item, constraint]) == [['constraint', 'Gt', [['gt', ['int', 1]]]]]
@@ -1897,6 +1911,18 @@ def test_metadata_of_annotated_that_holds_values_only_is_named_by_them() -> None
         ['seq', [metadata(Annotated[Item, meta])[0] for meta in Field(gt=1, max_length=3).metadata]],
     ] in field[1]
     assert metadata(Annotated[Item, Field(gt=2)]) != metadata(Annotated[Item, Field(gt=1)])
+
+
+def test_default_whose_type_takes_the_name_of_the_undefined_type_of_pydantic_1_is_unstable() -> None:
+    # The module and qualified name of Pydantic 1's undefined type no longer mark a missing default.
+    # This model instance cannot be encoded in the route identity, so requests coalesce only within each event loop.
+    undefined_type = create_model('UndefinedType', __module__='pydantic.fields')
+    model = Annotated[int, Field(default=undefined_type())]
+    with pytest.raises(coalescing._Unstable):
+        type_ident(model)
+    app = FastAPI()
+    app.add_api_route('/a', lambda: 42, response_model=model)
+    assert coalescing._route_identity(app.routes[-1], 'm', 'q') is None
 
 
 def made_in_a_function() -> Any:
@@ -1952,7 +1978,6 @@ def test_type_that_another_one_may_share_the_name_of_is_unstable(value: Any) -> 
         type_ident(value)
 
 
-@NEEDS_PYDANTIC_V2
 @pytest.mark.parametrize('kind', ['serializer', 'validator', 'pattern'])
 def test_metadata_that_may_change_the_response_is_unstable(kind: str) -> None:
     # What a serializer or a validator does is in its function, not in a value; Pydantic keeps a pattern in metadata of

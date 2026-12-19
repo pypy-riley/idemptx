@@ -652,7 +652,7 @@ async def test_exception_of_a_sync_call_is_freed_without_the_cycle_collector() -
     gc.disable()
     try:
         wait = asyncio.create_task(coalescing._run_in_own_thread(call, coalescing._coalesce_limiter()))
-        await ended(wait)  # not asyncio.wait_for, which makes a cycle of its own on Python 3.10
+        await ended(wait)  # not asyncio.wait_for, which makes a cycle of its own
         assert type(wait.exception()) is ValueError and len(held) == 1
         del wait
         await own_threads_ended()
@@ -2000,7 +2000,7 @@ async def test_claim_cancelled_as_redis_answers_that_it_lost_the_script_starts_n
     # comes, before the cancellation has reached it. 'woken': an async adapter is woken up with the reply, and the
     # request is cancelled in the same callback, with no await in between; the worker thread of a sync one goes on with
     # the reply once the request was cancelled, and the event loop waits for it to return before the request runs
-    # again. 'settled': the request is cancelled once its wait for the reply is over, before it runs again, which anyio 4
+    # again. 'settled': the request is cancelled once its wait for the reply is over, before it runs again, which anyio
     # does not interrupt: the cancellation reaches it only at the await that checks for it before the next step. The
     # adapter sends that one command and returns: the request, which takes the cancellation, starts no other.
     calls: list[Any] = []
@@ -2567,7 +2567,7 @@ async def test_beat_before_a_driver_cancelled_as_finish_replies_resumes_may_rene
     An accepted boundary of the cancellation rule, pinned as harmless, not as one that never happens: the heartbeat
     renews a claim in a task of its own, which stops once the driver sees its cancellation, not the moment the
     cancellation is issued. a1 is cancelled once the reply to its FINISH came, before it resumed, as the beat that was
-    due comes: the heartbeat runs first, and may send a REFRESH before a1 sees the cancellation (as with an anyio 4
+    due comes: the heartbeat runs first, and may send a REFRESH before a1 sees the cancellation (as with an anyio
     cancel scope, which delivers it only at a1's next await that checks for one), which renews the claim. a1 itself
     starts nothing more but what the reply allows. With the script of FINISH in Redis, FINISH closed the generation,
     which b1, in another process, joined: its outcome is published, and b1 gets it. Without it, Redis answered NOSCRIPT:
@@ -2627,7 +2627,7 @@ async def test_refresh_whose_script_is_missing_as_its_driver_is_cancelled_may_lo
     An accepted boundary of the cancellation rule, pinned as harmless, not as one that never happens: the heartbeat's
     REFRESH, whose script Redis does not hold, gets its NOSCRIPT reply as the reply to a1's FINISH comes, and a1 is
     cancelled then, before it resumed. The heartbeat runs first, and may send the SCRIPT LOAD of its next step before a1
-    sees the cancellation (as with an anyio 4 cancel scope), but nothing after it: the EVALSHA that would renew the
+    sees the cancellation (as with an anyio cancel scope), but nothing after it: the EVALSHA that would renew the
     claim is never sent. a1 itself starts nothing more but what its reply allows: with the script of FINISH in Redis,
     FINISH closed the generation, which b1, in another process, joined, and its outcome is published, which b1 gets;
     without it, RELEASE gives the generation up, and b1 claims a new one and runs the endpoint. a2, in the same process,
@@ -2690,7 +2690,7 @@ async def test_beat_before_a_driver_cancelled_as_its_def_endpoint_returns_resume
     """
     An accepted boundary of the cancellation rule, pinned as harmless, not as one that never happens: a1 is cancelled
     once its plain-function endpoint returned, before it resumed, as the beat that was due comes. The heartbeat runs
-    first, and may send a REFRESH before a1 sees the cancellation (as with an anyio 4 cancel scope), which renews the
+    first, and may send a REFRESH before a1 sees the cancellation (as with an anyio cancel scope), which renews the
     claim. a1 sends nothing then but the RELEASE of its generation, neither FINISH nor PUBLISH: a2, in the same process,
     gets its response, and b1, in another process, finds the generation lost, claims a new one, and runs the endpoint.
     Redis holds no outcome of a1's generation.
@@ -2735,7 +2735,7 @@ async def test_beat_before_a_driver_cancelled_as_its_def_endpoint_returns_resume
 async def test_follower_cancelled_as_its_wait_for_the_next_poll_ends_sends_no_poll(
     shared: Shared, source: str, coalescing_state: Any
 ) -> None:
-    # The wait of b1 before its next poll ends, and b1 is cancelled in the same callback, before it runs again: anyio 4
+    # The wait of b1 before its next poll ends, and b1 is cancelled in the same callback, before it runs again: anyio
     # does not interrupt a wait that is over, and the cancellation reaches b1 only at the await that checks for it
     # before the poll starts. b2, which waits in the same process, drives on and polls itself.
     every_script_loaded(shared)  # each poll is one command
@@ -2754,8 +2754,9 @@ async def test_follower_cancelled_as_its_wait_for_the_next_poll_ends_sends_no_po
     await ended(b1)
     await cancel.ended_cancelled(b1)
     await b.polls.holding()  # b2 waits for its own poll
-    # b1 sent no poll: with anyio 3, which cancels a task whose wait is over, it never started one.
-    assert sent == [] and b.sent('poll') in ([], ['stopped'])
+    # b1 sent no poll. Task.cancel() reaches it in the wait, so it starts none; the cancellation of a scope reaches it
+    # before the poll starts, which it stops before the command goes out.
+    assert sent == [] and b.sent('poll') == ([] if source == 'task-cancel' else ['stopped'])
     assert await poll_once(b) == 'pending'  # b2's own poll confirms it
     await b.polls.holding()
     handler.gates['a1'].open()
@@ -2769,9 +2770,9 @@ async def test_follower_cancelled_as_its_wait_for_the_next_poll_ends_sends_no_po
 async def test_follower_whose_own_task_cancels_its_scope_as_its_wait_ends_sends_no_poll(
     shared: Shared, coalescing_state: Any
 ) -> None:
-    # Code in b1's own task cancels the cancel scope that b1 runs in, as its wait for the next poll ends: anyio, 3 and 4
-    # alike, does not cancel the task that cancels the scope there and then, but at the next await that checks for it,
-    # the one before the poll starts. b2, which waits in the same process, drives on and polls itself.
+    # Code in b1's own task cancels the cancel scope that b1 runs in, as its wait for the next poll ends: anyio does not
+    # cancel the task that cancels the scope there and then, but at the next await that checks for it, the one before
+    # the poll starts. b2, which waits in the same process, drives on and polls itself.
     every_script_loaded(shared)  # each poll is one command
     handler = Handler('async')
     cancel = CANCEL_SOURCES['cancel-scope']()

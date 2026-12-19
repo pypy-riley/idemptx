@@ -2,7 +2,6 @@ import base64
 import inspect
 import json
 import logging
-import math
 import threading
 from collections import Counter
 from functools import wraps
@@ -16,7 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from idemptx.decorator import _storage_key, idempotent
 from idemptx.exceptions import IdempotencyException, RequestInProgressException, install_exception_handlers
 from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from tests import future_annotations
 from tests.helpers import resolve
@@ -33,6 +32,26 @@ class PublicUser(BaseModel):
     name: str
     calls: int
     nickname: str | None = None
+
+
+class Profile(BaseModel):
+    display_name: str = Field(alias='displayName')
+    role: str = 'member'
+    team: str | None = None
+    secret: str = 'hidden'
+
+
+# Each option of a route's response model that FastAPI applies to the result, with a value that changes the output of
+# Profile(displayName='ann', team=None), and none.
+RESPONSE_MODEL_OPTIONS = {
+    'none': {},
+    'include': {'response_model_include': {'display_name'}},
+    'exclude': {'response_model_exclude': {'secret'}},
+    'by-alias-off': {'response_model_by_alias': False},
+    'exclude-unset': {'response_model_exclude_unset': True},
+    'exclude-defaults': {'response_model_exclude_defaults': True},
+    'exclude-none': {'response_model_exclude_none': True},
+}
 
 
 class Metrics(BaseModel):
@@ -178,6 +197,22 @@ def responses_app(backend, calls, threads, tmp_path):  # noqa: C901
         async def decorated(request: Request, case: str):
             calls[name] += 1
             return model(value=FLOATS[case])
+
+    def add_option_routes(option, route_options):
+        """The same endpoint with and without the decorator, with one option of the response model."""
+
+        @app.post(f'/native/options/{option}', response_model=Profile, **route_options)
+        async def native():
+            return Profile(displayName='ann', team=None)
+
+        @app.post(f'/options/{option}', response_model=Profile, **route_options)
+        @idempotent(storage_backend=backend)
+        async def decorated(request: Request):
+            calls[f'options/{option}'] += 1
+            return Profile(displayName='ann', team=None)
+
+    for option, route_options in RESPONSE_MODEL_OPTIONS.items():
+        add_option_routes(option, route_options)
 
     add_float_routes('metrics', Metrics)
     add_float_routes('constants', ConstantMetrics)
@@ -489,21 +524,26 @@ def assert_same_as_native(response, native):
 @pytest.mark.parametrize('case', FLOATS)
 @pytest.mark.parametrize('name', ['metrics', 'constants'])
 async def test_response_model_serialization_matches_fastapi(client, calls, name, case):
-    try:
-        native = await client.post(f'/native/{name}/{case}')
-    except ValueError:
-        # FastAPI versions without the Pydantic JSON fast path reject non-finite floats; so must the decorator.
-        assert not math.isfinite(FLOATS[case])
-        with pytest.raises(ValueError, match='Out of range float values'):
-            await client.post(f'/{name}/{case}', headers={'Idempotency-Key': 'key-1'})
-        return
-
+    native = await client.post(f'/native/{name}/{case}')
     first, second = await post_twice(client, f'/{name}/{case}')
 
     assert native.status_code == 200
     assert_same_as_native(first, native)
     assert_replayed(first, second)
     assert calls[name] == 1
+
+
+@pytest.mark.parametrize('option', RESPONSE_MODEL_OPTIONS)
+async def test_response_model_options_match_fastapi(client, calls, option):
+    native = await client.post(f'/native/options/{option}')
+    first, second = await post_twice(client, f'/options/{option}')
+
+    assert native.status_code == 200
+    if option != 'none':  # the option changes the output
+        assert native.content != (await client.post('/native/options/none')).content
+    assert_same_as_native(first, native)
+    assert_replayed(first, second)
+    assert calls[f'options/{option}'] == 1
 
 
 @pytest.mark.parametrize('case', ['large', 'sum'])
