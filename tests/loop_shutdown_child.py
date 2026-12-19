@@ -66,7 +66,9 @@ async def settle_with_a_cancelled_heartbeat(first: str) -> None:
     """
     backend = InMemoryBackend()
     lease = decorator._Lease(backend, 'key', LONG)
-    assert backend.acquire_lock('key', LONG, lease.token)
+    held = backend.acquire_lock('key', LONG, lease.token)
+    if held is not True:  # not an assert, which python -O would remove, with the call that takes the lock
+        sys.exit(f'the lock was not taken: acquire_lock returned {held!r}')
     heartbeat = Heartbeat(lease)
     cancelled, replaced = heartbeat.task, asyncio.Event()
     cancelled.add_done_callback(lambda task: replaced.set())  # after the callback of the heartbeat itself

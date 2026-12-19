@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NoReturn, cast
 
+import anyio
 import fakeredis
 import pytest
 import redis
@@ -310,7 +311,12 @@ class Endpoint:
         return pay
 
     def cleaning_up(self) -> Callable[..., Any]:
-        """An `async def` endpoint whose first run waits to be cancelled, then cleans up until the test lets it go."""
+        """
+        An `async def` endpoint whose first run waits to be cancelled, then cleans up until the test lets it go, in a
+        shielded anyio scope, as cleanup code does: an anyio scope that cancelled it would otherwise cancel it again at
+        every turn of its event loop, and keep that loop busy, until it ends. `Task.cancel()`, that of `asyncio.run`
+        included, reaches it there all the same, and it ignores that.
+        """
         self.gate.ignores_cancellation = True
 
         async def pay(request: Request) -> Any:
@@ -321,7 +327,8 @@ class Endpoint:
             try:
                 await asyncio.Event().wait()
             finally:
-                await self.gate.hold_task()
+                with anyio.CancelScope(shield=True):
+                    await self.gate.hold_task()
                 self.journal.add('endpoint returns')
 
         return pay
