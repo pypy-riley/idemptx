@@ -1,8 +1,8 @@
 """
 The Redis side of @coalesce (see idemptx.coalescing): its keys, the six operations on them, and the payload in which a
 response goes from one process to another. Each operation is a Lua script, for redis.Redis (_SyncRedisCoalescing) and
-redis.asyncio.Redis (_AsyncRedisCoalescing) alike: the two classes do the same, step for step. A server that does not
-run scripts gets none of them: its requests are coalesced within each event loop only (see _RedisCoalescing).
+redis.asyncio.Redis (_AsyncRedisCoalescing) alike: the two classes do the same, step for step. On a server that does
+not run scripts, each operation fails as it would when Redis fails (see _classified).
 
 Per request digest D (64 hex digits), under the prefix of the backend:
 
@@ -40,15 +40,13 @@ What these scripts keep to:
   for a reply that did not come.
 
 The adapters use the client and prefix of the backend object only: they call none of its methods, so a subclass that
-overrides get, set, acquire_lock or the others does not change what they do.
+overrides get, acquire_lock or the others does not change what they do.
 """
 
 import base64
 import binascii
 import hashlib
 import json
-import logging
-import re
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple, Protocol
@@ -56,8 +54,6 @@ from typing import Any, NamedTuple, Protocol
 import redis
 
 from .redis import _ttl_ms
-
-logger: logging.Logger = logging.getLogger('idemptx.coalescing')
 
 # How long, in seconds, the claim of a generation lasts unless its owner refreshes it. A process that died leaves
 # `active` behind for at most this long after its last refresh. The validation of `active` compares its time to live
@@ -72,12 +68,6 @@ _GEN_TTL = _REDIS_LEASE + _RESULT_RETENTION
 _MAX_GEN = 16
 _HEX = frozenset('0123456789abcdef')
 _DIGITS = frozenset('0123456789')
-# How an error of Redis starts when it does not know a command: a server that runs no scripts if that command is the
-# one sent to run a script or to load one (one where they are renamed or disabled, or fakeredis without lupa), not a
-# user that may not run them (NOPERM), nor a script that it does not hold (NOSCRIPT), nor a script that ran a command it
-# does not know. redis-py drops the code ERR in front, which is allowed for; Redis 7 quotes the name as it was sent,
-# older ones in backquotes, a pair of either. The name is compared whole with the command sent (see _failed).
-_NO_SCRIPTING = re.compile(r"(?:ERR )?unknown command (['`])([^'`]*)\1(?:,|$)", re.IGNORECASE)
 # The fields of a payload, by kind.
 _SNAPSHOT_FIELDS = frozenset({'v', 'g', 'kind', 'status', 'headers', 'body', 'vary'})
 _BYPASS_FIELDS = frozenset({'v', 'g', 'kind'})
@@ -239,8 +229,7 @@ class _CoalesceUnavailable(Exception):
     """
     An operation that did not run, or whose outcome is unknown, as `kind`: 'stopped' (the work it belongs to was
     stopped, or its caller gave up on it), 'deadline' (the request's deadline came first), 'timeout' (the operation's
-    own time limit came first), 'error' (Redis failed, or answered with an error) or 'unsupported' (the server runs no
-    scripts: see _RedisCoalescing).
+    own time limit came first) or 'error' (Redis failed, or answered with an error).
     """
 
     def __init__(self, kind: str) -> None:
@@ -385,6 +374,7 @@ def _b64(value: bytes) -> str:
 
 
 def _json(value: object) -> str:
+    """`value` as JSON, compact and ASCII only: payloads, and what @coalesce hashes or sorts by (see idemptx.coalescing)."""
     return json.dumps(value, ensure_ascii=True, separators=(',', ':'))
 
 
@@ -505,22 +495,17 @@ class _Call(NamedTuple):
 
 class _RedisCoalescing:
     """
-    What the sync and async adapters share: the client and the prefix of one backend object, the names of the keys, the
-    call of each operation's script, and whether the server is known not to run scripts (`lua`).
+    What the sync and async adapters share: the client and the prefix of one backend object, the names of the keys, and
+    the call of each operation's script.
 
-    A server that answers that it does not know EVALSHA or SCRIPT (see _NO_SCRIPTING) runs no scripts: the operation
-    comes to 'unsupported', one WARNING says so, and `lua` turns false, for as long as this adapter, that of one backend
-    object, is used. idemptx.coalescing then claims nothing more in Redis through it: the requests of that backend
-    object are coalesced within each event loop only, until a new backend object, which a restart of the process makes,
-    finds out again. Any other error, a user that may not run the scripts included, is a failure of that operation only
-    ('error'), which the circuit breaker sees.
+    Unknown-command errors for EVALSHA or SCRIPT and permission errors count as ordinary operation failures (see
+    _classified). Only claims and polls go through the circuit breaker. An error or timeout on an admitted claim or poll
+    can open it. Refresh, finish, publish and release bypass it even while it is open.
     """
 
-    def __init__(self, client: Any, prefix: str, name: str) -> None:
+    def __init__(self, client: Any, prefix: str) -> None:
         self.client = client
         self.prefix = prefix
-        self.name = name
-        self.lua = True
 
     def _keys(self, digest: str) -> tuple[str, str, str]:
         base = f'{self.prefix}coalesce:{{{digest}}}:'
@@ -528,28 +513,6 @@ class _RedisCoalescing:
 
     def _result(self, digest: str, gen: str) -> str:
         return f'{self.prefix}coalesce:{{{digest}}}:result:{gen}'
-
-    def _failed(self, exc: Exception, command: str) -> Exception:
-        """
-        What an exception that an operation raised while it sent `command` (EVALSHA or SCRIPT) means, as
-        _CoalesceUnavailable or _CoalesceMalformed: 'unsupported' only if Redis answered that it does not know that
-        very command (see _NO_SCRIPTING).
-        """
-        if isinstance(exc, _CoalesceUnavailable | _CoalesceMalformed):
-            return exc
-        found = _NO_SCRIPTING.match(str(exc)) if isinstance(exc, redis.ResponseError) else None
-        if found is None or found.group(2).upper() != command:
-            return _classified(exc)
-        if self.lua:
-            self.lua = False
-            logger.warning(
-                '@coalesce: the Redis server of a %s does not run Lua scripts (it answered that %s is an unknown '
-                'command), so requests are coalesced within each event loop only, for as long as this backend object '
-                'is used: a new one, such as the one of a process that starts, tries again.',
-                self.name,
-                command,
-            )
-        return _CoalesceUnavailable('unsupported')
 
     def _claim(self, digest: str, token: str) -> _Call:
         active, joined, gen_key = self._keys(digest)
@@ -591,7 +554,6 @@ class _SyncRedisCoalescing(_RedisCoalescing):
         script, or _NOSCRIPT (a first EVALSHA of a script that Redis does not hold), or _LOADED. Raises
         _CoalesceUnavailable or _CoalesceMalformed.
         """
-        command = 'SCRIPT' if step == _LOAD else 'EVALSHA'
         try:
             budget.check()
             if step == _LOAD:
@@ -604,11 +566,10 @@ class _SyncRedisCoalescing(_RedisCoalescing):
                     raise  # lost again right after it was loaded: a failure
                 return _NOSCRIPT
             return call.parse(raw)
+        except (_CoalesceUnavailable, _CoalesceMalformed):
+            raise
         except Exception as exc:
-            failed = self._failed(exc, command)
-            if failed is exc:
-                raise
-            raise failed from exc
+            raise _classified(exc) from exc
 
     def claim(self, digest: str, token: str, *, step: str, budget: _OpBudget) -> _Reply:
         return self._run(self._claim(digest, token), step, budget)
@@ -633,7 +594,6 @@ class _AsyncRedisCoalescing(_RedisCoalescing):
     """The six operations on a redis.asyncio.Redis client: _SyncRedisCoalescing, step for step, awaited."""
 
     async def _run(self, call: _Call, step: str, budget: _OpBudget) -> _Reply:
-        command = 'SCRIPT' if step == _LOAD else 'EVALSHA'
         try:
             budget.check()
             if step == _LOAD:
@@ -646,11 +606,10 @@ class _AsyncRedisCoalescing(_RedisCoalescing):
                     raise  # lost again right after it was loaded: a failure
                 return _NOSCRIPT
             return call.parse(raw)
+        except (_CoalesceUnavailable, _CoalesceMalformed):
+            raise
         except Exception as exc:
-            failed = self._failed(exc, command)
-            if failed is exc:
-                raise
-            raise failed from exc
+            raise _classified(exc) from exc
 
     async def claim(self, digest: str, token: str, *, step: str, budget: _OpBudget) -> _Reply:
         return await self._run(self._claim(digest, token), step, budget)

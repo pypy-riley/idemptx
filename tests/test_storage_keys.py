@@ -92,7 +92,7 @@ LEGACY_V2_BODY = b'{"order_id":"o-1","charged":1999}'
 
 # @idempotent options that must leave the keys as they were in 0.3.0.
 UNSCOPED_OPTIONS = pytest.mark.parametrize('options', [{}, {'key_scope': None}], ids=['no-key-scope', 'key-scope-none'])
-BACKEND_METHODS = ('get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
+BACKEND_METHODS = ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
 
 
 def spy_on(storage) -> list[tuple[str, str]]:
@@ -217,7 +217,9 @@ async def test_response_stored_by_0_3_0_is_replayed(backend, options):
 
     client = raw_redis_client(backend)
     if client is None:
-        await resolve(backend.set(LEGACY_V2_DIGEST, json.loads(LEGACY_V2_RECORD), ttl=60))
+        assert await resolve(
+            backend.commit_result(LEGACY_V2_DIGEST, json.loads(LEGACY_V2_RECORD), ttl=60, token='0.3.0')
+        )
     else:
         # The raw value 0.3.0 wrote, under the Redis key 0.3.0 used (with this test's prefix, for a real Redis).
         await resolve(client.set(LEGACY_V2_REDIS_KEY.replace('idempotency:', backend.prefix, 1), LEGACY_V2_RECORD))

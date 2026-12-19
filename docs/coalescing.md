@@ -281,12 +281,13 @@ them, as when the run could not be closed in Redis, their requests go on to a ne
 *Freshness and scope*). `namespace` is required with `storage_backend`, and allowed only with it. An `InMemoryBackend`
 coalesces within each event loop only, as without `storage_backend`.
 
-**Lua scripts.** Each step in Redis is a Lua script, which Redis runs with no other command in between. A server that
-answers that it does not know `EVALSHA` or `SCRIPT` (one where they are renamed or disabled) runs none: a warning is
-logged once for the backend object, which from then on coalesces its requests within each worker only, as without Redis,
-for as long as it is used; a new backend object, such as the one of a process that starts, tries again. A permission
-that the ACL refuses (`NOPERM`), or any other error, is a failure like any other (see below), never taken for a server
-without scripts.
+**Lua scripts.** Each step in Redis is a Lua script, which Redis runs with no other command in between. If `EVALSHA` is
+unavailable, every claim or poll sent to Redis fails. If only `SCRIPT LOAD` is unavailable, Redis can still run scripts
+it already holds. An operation fails as soon as it needs to load a missing script. Such a failure, as one of a command
+that the ACL refuses (`NOPERM`), is a failure like any other (see below): a failed claim or poll opens the circuit
+breaker, with a warning, and requests are coalesced within each worker only, as without Redis. After 5 seconds, the next
+eligible claim or poll probes Redis. A failed probe opens the breaker again and logs another warning. No request fails
+because of it.
 
 **What to put in `namespace`.** idemptx tells routes apart by their path as declared (`/{x:int}` and `/{x:str}` are two
 routes), the module and qualified name of the endpoint, and the route's response model (a generic one, such as

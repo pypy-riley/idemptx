@@ -59,7 +59,10 @@ async def test_payload_mismatch_returns_422(backend):
 
 
 @pytest.mark.asyncio
-async def test_request_in_progress_returns_409_with_retry_after(backend):
+@pytest.mark.parametrize('detail', [None, 'Order is still running.'])
+async def test_request_in_progress_returns_409_with_retry_after(backend, monkeypatch, detail):
+    if detail is not None:
+        monkeypatch.setattr(RequestInProgressException, 'default_detail', detail)
     headers = {'Idempotency-Key': 'in-progress'}
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -76,8 +79,23 @@ async def test_request_in_progress_returns_409_with_retry_after(backend):
 
     assert second.status_code == 409
     assert second.headers['Retry-After'] == '1'
-    assert second.json() == {'detail': 'Request is being processed. Try again later.'}
+    assert second.json() == {'detail': detail or 'Request is being processed. Try again later.'}
     assert first_resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_default_detail_of_each_class_is_what_the_decorator_answers_with(backend, monkeypatch):
+    monkeypatch.setattr(MissingKeyException, 'default_detail', 'Send an Idempotency-Key header.')
+    monkeypatch.setattr(ConflictRequestException, 'default_detail', 'This key was used for another request.')
+    headers = {'Idempotency-Key': 'changed-detail'}
+
+    async with make_client(make_app(backend)) as client:
+        missing = await client.post('/orders', json={'item': 1})
+        await client.post('/orders', json={'item': 1}, headers=headers)
+        mismatch = await client.post('/orders', json={'item': 2}, headers=headers)
+
+    assert (missing.status_code, missing.json()) == (400, {'detail': 'Send an Idempotency-Key header.'})
+    assert (mismatch.status_code, mismatch.json()) == (422, {'detail': 'This key was used for another request.'})
 
 
 @pytest.mark.asyncio

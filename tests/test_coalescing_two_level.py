@@ -1110,18 +1110,16 @@ async def test_model_made_with_create_model_is_coalesced_across_processes_if_its
 async def change_of(change: str, patch: pytest.MonkeyPatch, process: Process) -> None:
     """
     What may change while a flight of `process` follows another process's generation: this module holds the model of
-    its route, Bound, under its name no more ('unbound'), or holds another model there ('rebound'), or the backend
-    object of the process finds that its Redis runs no scripts ('no-scripts'); or nothing ('none').
+    its route, Bound, under its name no more ('unbound'), or holds another model there ('rebound'); or nothing
+    ('none').
     """
     if change == 'unbound':
         patch.delitem(globals(), 'Bound')
     elif change == 'rebound':
         patch.setitem(globals(), 'Bound', Rebound)
-    elif change == 'no-scripts':
-        patch.setattr(process.ops.adapter, 'lua', False)
 
 
-CHANGES = ['none', 'unbound', 'rebound', 'no-scripts']
+CHANGES = ['none', 'unbound', 'rebound']
 
 
 @pytest.mark.asyncio
@@ -1596,15 +1594,13 @@ async def scriptless(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyP
             await made.close()
 
 
-def scripts_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if 'does not run Lua scripts' in r.getMessage()]
-
-
 @pytest.mark.asyncio
-async def test_processes_on_a_redis_that_runs_no_scripts_coalesce_their_requests_within_each_event_loop_only(
+async def test_processes_on_a_redis_that_runs_no_scripts_coalesce_within_each_event_loop_and_try_redis_again_later(
     scriptless: Shared, handler: Handler, caplog: pytest.LogCaptureFixture, coalescing_state: Any
 ) -> None:
     a, b = processes(scriptless, handler)
+    clock = Clock()
+    a.ops.breaker.clock = b.ops.breaker.clock = clock
     watch = Watch(a.wrapper)
     with caplog.at_level(logging.WARNING, logger='idemptx.coalescing'):
         gate = handler.hold('a1')
@@ -1615,13 +1611,28 @@ async def test_processes_on_a_redis_that_runs_no_scripts_coalesce_their_requests
         b1 = await asyncio.wait_for(named('b1', b.send()), STEP_TIMEOUT)  # in b's, b1 runs the endpoint itself
         gate.open()
         await ended_in_redis(a1, a2)
-        a3 = await asyncio.wait_for(named('a3', a.send()), STEP_TIMEOUT)
-    assert bodies(a1.result(), a2.result(), b1, a3) == [{'ran': 'a1'}, {'ran': 'a1'}, {'ran': 'b1'}, {'ran': 'a3'}]
-    assert handler.calls == ['a1', 'b1', 'a3']
-    # Each backend object found out with its first claim, and warned once: from then on, it claims nothing.
-    assert a.replies == b.replies == [('claim', 'unsupported')]
-    assert not a.ops.adapter.lua and not b.ops.adapter.lua and a.ops.breaker.state == b.ops.breaker.state == 'closed'
-    assert len(scripts_warnings(caplog)) == 2 and scriptless.keys() == {}
+        a3 = await asyncio.wait_for(named('a3', a.send()), STEP_TIMEOUT)  # the breaker of a keeps its claim from Redis
+        clock.advance(coalescing._BREAKER_OPEN, wake=False)
+        a4 = await asyncio.wait_for(named('a4', a.send()), STEP_TIMEOUT)  # the probe that it lets through fails too
+    assert bodies(a1.result(), a2.result(), b1, a3, a4) == [
+        {'ran': 'a1'},
+        {'ran': 'a1'},
+        {'ran': 'b1'},
+        {'ran': 'a3'},
+        {'ran': 'a4'},
+    ]
+    assert handler.calls == ['a1', 'b1', 'a3', 'a4']
+    # As any failure of Redis: the claim that fails opens the breaker of its backend object, with a warning, again
+    # each time a claim fails once the breaker lets one through.
+    assert a.replies == [('claim', 'error'), ('claim', 'open'), ('claim', 'error')]
+    assert b.replies == [('claim', 'error')]
+    assert a.ops.breaker.state == b.ops.breaker.state == 'open'
+    failed = (
+        f'@coalesce: Redis of a {type(a.backend).__name__} failed (error); for the next 5s, requests are coalesced '
+        'within each event loop only.'
+    )
+    assert [r.getMessage() for r in caplog.records if r.name == 'idemptx.coalescing'] == [failed] * 3
+    assert scriptless.keys() == {}
 
 
 # ------------------------------------------------------------------------------------------------ rounds
@@ -1838,24 +1849,29 @@ class Outer:
         pass
 
 
+def type_ident(value: object) -> list[Any]:
+    """How _type_ident encodes `value`, whatever classes it adds to the list that it is given."""
+    return coalescing._type_ident(value, [])
+
+
 def test_type_is_named_by_its_module_and_qualified_name_and_a_form_of_typing_by_its_parts() -> None:
     item = ['class', __name__, 'Item']
-    assert coalescing._type_ident(Item) == item
-    assert coalescing._type_ident(Outer.Inner) == ['class', __name__, 'Outer.Inner']
+    assert type_ident(Item) == item
+    assert type_ident(Outer.Inner) == ['class', __name__, 'Outer.Inner']
     # On Python 3.10, list[Item] is an instance of type too: it is still taken apart into its origin and argument.
-    assert coalescing._type_ident(list[Item]) == ['generic', ['class', 'builtins', 'list'], [item]]
-    assert coalescing._type_ident(dict[str, list[Item]]) == [
+    assert type_ident(list[Item]) == ['generic', ['class', 'builtins', 'list'], [item]]
+    assert type_ident(dict[str, list[Item]]) == [
         'generic',
         ['class', 'builtins', 'dict'],
         [['class', 'builtins', 'str'], ['generic', ['class', 'builtins', 'list'], [item]]],
     ]
-    assert coalescing._type_ident(tuple[Item, ...]) == ['generic', ['class', 'builtins', 'tuple'], [item, ['ellipsis']]]
+    assert type_ident(tuple[Item, ...]) == ['generic', ['class', 'builtins', 'tuple'], [item, ['ellipsis']]]
     # Forms of typing that a response model may be written in, the same whatever the version of Python.
     union = ['generic', ['form', 'Union'], [item, ['class', 'builtins', 'NoneType']]]
-    assert coalescing._type_ident(Optional[Item]) == coalescing._type_ident(Union[Item, None]) == union  # noqa: UP007
-    assert coalescing._type_ident(Item | None) == union
-    assert coalescing._type_ident(Any) == ['form', 'Any']
-    assert coalescing._type_ident(None) == ['none']
+    assert type_ident(Optional[Item]) == type_ident(Union[Item, None]) == union  # noqa: UP007
+    assert type_ident(Item | None) == union
+    assert type_ident(Any) == ['form', 'Any']
+    assert type_ident(None) == ['none']
 
 
 def test_generic_model_is_named_by_its_origin_and_arguments_and_not_by_its_name() -> None:
@@ -1869,16 +1885,16 @@ def test_generic_model_is_named_by_its_origin_and_arguments_and_not_by_its_name(
         # that this module holds under its name.
         for model in (first, second, list[first], FirstNamedPage, SecondNamedPage, Page):  # type: ignore[valid-type]
             with pytest.raises(coalescing._Unstable):
-                coalescing._type_ident(model)
+                type_ident(model)
         return
     page = ['class', __name__, 'Page']
-    assert coalescing._type_ident(Page) == page
-    assert coalescing._type_ident(first) == ['generic', page, [['class', 'tests.first_models', 'Item']]]
-    assert coalescing._type_ident(second) == ['generic', page, [['class', 'tests.second_models', 'Item']]]
-    assert coalescing._type_ident(list[first]) != coalescing._type_ident(list[second])  # type: ignore[valid-type]
+    assert type_ident(Page) == page
+    assert type_ident(first) == ['generic', page, [['class', 'tests.first_models', 'Item']]]
+    assert type_ident(second) == ['generic', page, [['class', 'tests.second_models', 'Item']]]
+    assert type_ident(list[first]) != type_ident(list[second])  # type: ignore[valid-type]
     named_page = ['class', __name__, 'NamedPage']
-    assert coalescing._type_ident(FirstNamedPage) == ['generic', named_page, [['class', 'tests.first_models', 'Item']]]
-    assert coalescing._type_ident(SecondNamedPage) == [
+    assert type_ident(FirstNamedPage) == ['generic', named_page, [['class', 'tests.first_models', 'Item']]]
+    assert type_ident(SecondNamedPage) == [
         'generic',
         named_page,
         [['class', 'tests.second_models', 'Item']],
@@ -1898,20 +1914,20 @@ def test_generic_model_of_pydantic_1_is_unstable_whatever_its_name() -> None:
             assert coalescing._found_by_name(made) and coalescing._found_by_name(subclass)
             for model in (made, subclass, generic_model):
                 with pytest.raises(coalescing._Unstable):
-                    coalescing._type_ident(model)
+                    type_ident(model)
 
 
 def test_literal_is_named_by_its_values() -> None:
-    assert coalescing._type_ident(Literal['a', 1, None, b'x', Color.RED]) == [
+    assert type_ident(Literal['a', 1, None, b'x', Color.RED]) == [
         'literal',
         [['str', 'a'], ['int', 1], ['NoneType', None], ['bytes', '78'], ['enum', ['class', __name__, 'Color'], 'RED']],
     ]
-    assert coalescing._type_ident(Literal[1]) != coalescing._type_ident(Literal['1'])
+    assert type_ident(Literal[1]) != type_ident(Literal['1'])
 
 
 def metadata(model: Any) -> list[Any]:
     """The identity of the metadata of the Annotated `model`."""
-    ident = coalescing._type_ident(model)
+    ident = type_ident(model)
     assert ident[:2] == ['annotated', ['class', __name__, 'Item']]
     return ident[2]  # type: ignore[no-any-return]
 
@@ -1988,7 +2004,7 @@ def unset_description() -> Any:
 )
 def test_type_that_another_one_may_share_the_name_of_is_unstable(value: Any) -> None:
     with pytest.raises(coalescing._Unstable):
-        coalescing._type_ident(value)
+        type_ident(value)
 
 
 @NEEDS_PYDANTIC_V2
@@ -2002,7 +2018,7 @@ def test_metadata_that_may_change_the_response_is_unstable(kind: str) -> None:
         'pattern': lambda: Field(pattern='x'),
     }[kind]()
     with pytest.raises(coalescing._Unstable):
-        coalescing._type_ident(Annotated[Item, meta])
+        type_ident(Annotated[Item, meta])
 
 
 def test_class_is_found_by_its_name_in_its_module_and_the_classes_on_the_way() -> None:

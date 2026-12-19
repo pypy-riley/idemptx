@@ -694,7 +694,7 @@ async def test_plain_key_scope_keeps_its_thread_until_it_returns_when_the_server
             assert not scope.returned.is_set()
         limiter = decorator_module._key_scope_limiter()
         assert limiter.borrowed_tokens == 1  # key_scope still has its thread
-        assert limiter.statistics().tasks_waiting == 0
+        assert limiter.waiting() == 0
     finally:
         scope.release.set()
     await wait_until(lambda: limiter.borrowed_tokens == 0)  # given back once key_scope returned
@@ -720,7 +720,7 @@ async def test_plain_key_scope_still_waiting_for_a_thread_never_starts_once_its_
             assert await asyncio.to_thread(scope.started.wait, STEP_TIMEOUT)
             limiter = decorator_module._key_scope_limiter()
             task = asyncio.create_task(send_as(client, 'bob'))
-            await wait_until(lambda: limiter.statistics().tasks_waiting == 1)  # its key_scope waits for that thread
+            await wait_until(lambda: limiter.waiting() == 1)  # its key_scope waits for that thread
             cancel.cancel(task)
             await ended(task)
             await cancel.ended_cancelled(task)

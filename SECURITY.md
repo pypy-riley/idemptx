@@ -115,8 +115,9 @@ Not vulnerabilities, so please open a normal issue if you think something should
   what goes into `namespace` is up to the application, as the documentation says (see
   [Across workers and pods](docs/coalescing.md#across-workers-and-pods)).
 - **`@coalesce` while Redis fails, runs no scripts or goes back in time**: when Redis fails, or does not run the Lua
-  scripts that coalescing across processes needs (a warning is logged once for each backend object), requests are
-  coalesced within each worker, which still share responses there, as intended. When the state of Redis goes back in
+  scripts that coalescing across processes needs, which is a failure of Redis like any other (a warning is logged each
+  time the circuit breaker opens), requests are coalesced within each worker, which still share responses there, as
+  intended. When the state of Redis goes back in
   time (its clock set back while it lost a counter, a restore from an older snapshot, a failover that lost acknowledged
   writes), a request may get a response that was handed out before it arrived: the documentation lists this as an
   exception, as it lists for `@idempotent` that Redis must keep its data. A Redis that evicts a key of coalescing makes

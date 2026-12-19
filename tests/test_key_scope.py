@@ -73,7 +73,7 @@ ENDPOINT_KINDS = ['async', 'def']
 # Written with chr(): a lone surrogate, and two surrogates that JSON encodes like the single character U+1F511.
 LONE_SURROGATE = chr(0xD800)
 SURROGATE_PAIR = chr(0xD83D) + chr(0xDD11)
-BACKEND_METHODS = ('get', 'set', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
+BACKEND_METHODS = ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
 
 # (method, path, Idempotency-Key, scope, the bytes hashed, the digest): the four-item form of a scoped key, pinned so
 # that it cannot change by accident either.

@@ -26,6 +26,41 @@ connections. What follows is what the client's settings mean for idemptx.
   [*Storage failures*](advanced-usage.md#storage-failures)). fakeredis does not know them either unless its Lua support
   is installed: in the tests of your application, use `fakeredis[lua]`. If the ACL refuses `EVALSHA` or `SCRIPT LOAD`
   itself, redis-py's `NoPermissionError` comes out instead: *ACL permissions* below lists what a Redis user needs.
+
+  Without a check of your own, idemptx finds this out only when the first request that needs the lock fails. To find it
+  out as your application starts, run a script as idemptx does, with the client that you give it, in your FastAPI
+  lifespan, say:
+
+  ```python
+  from contextlib import asynccontextmanager
+
+  import redis.asyncio as aioredis
+  from fastapi import FastAPI
+  from idemptx.backend import AsyncRedisBackend
+
+  async_client = aioredis.Redis(host='localhost', port=6379, db=0)
+  backend = AsyncRedisBackend(async_client)
+
+
+  @asynccontextmanager
+  async def lifespan(app: FastAPI):
+      # EVALSHA, then SCRIPT LOAD and EVALSHA again if Redis answers NOSCRIPT, as idemptx runs its scripts.
+      if await async_client.register_script('return 1')() != 1:
+          raise RuntimeError('Redis did not run a Lua script')
+      yield
+
+
+  app = FastAPI(lifespan=lifespan)
+  ```
+
+  With a sync client, omit `await`. If Redis does not recognize `EVALSHA`, the call raises `redis.ResponseError`. If the
+  probe script is missing, redis-py also tries `SCRIPT LOAD`, which can fail with an unknown-command error for `SCRIPT`.
+  An ACL denial of either command raises `NoPermissionError` when that command is sent.
+
+  A cached probe does not test `SCRIPT LOAD`. Each idemptx script has its own SHA, so the first operation that needs an
+  uncached script can fail immediately even if this check passed. To test loading explicitly, call
+  `await async_client.script_load('return 1')` before the check (or `client.script_load('return 1')` with a sync
+  client). This probe does not check permissions for commands inside idemptx scripts.
 - **ACL permissions**: idemptx only uses keys that start with its `prefix` (`idempotency:` by default). It runs
   `GET`, `SET`, `DEL`, `PEXPIRE` and `EXISTS`, some of them inside its Lua scripts (Redis checks the commands a script
   runs against the user's permissions too), and `EVALSHA` and `SCRIPT LOAD` to run the scripts. A Redis user for
@@ -102,7 +137,6 @@ connections. What follows is what the client's settings mean for idemptx.
   | Command   | Used by                                                         | Accepted values                 |
   |-----------|-----------------------------------------------------------------|---------------------------------|
   | `GET`     | `get`                                                           | `None`, or any `bytes` or `str` |
-  | `SET`     | `set`, which `@idempotent` does not call                        | `True`, `b'OK'` or `'OK'`       |
   | `EVALSHA` | `acquire_lock`, `release_lock`, `refresh_lock`, `commit_result` | the integers `1` and `0`        |
 
 - **Connection limit of redis-py 8**: a redis-py 8 client opens at most 100 connections by default (`max_connections`;
@@ -216,14 +250,14 @@ connections. What follows is what the client's settings mean for idemptx.
   server set up as a cache may not, and the default parameter group of Amazon ElastiCache uses `volatile-lru`
   ([Engine specific parameters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html)):
   check `CONFIG GET maxmemory-policy`, or your service's settings.
-- **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well. On a server that runs none, it coalesces
-  within each worker only (a warning is logged once; see
-  [*Across workers and pods*](coalescing.md#across-workers-and-pods)). It uses only keys under the backend's `prefix`,
-  and runs `EVALSHA`, `SCRIPT LOAD` (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`, `DEL`,
-  `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`, `PTTL` and `TIME`: a Redis user for it also needs `+type +strlen +pttl +time`,
-  besides those above. It needs no `INCR`. A refused command makes the operation fail, which coalescing handles as any
-  Redis failure, never as a server without scripts: without `SCRIPT LOAD`, say, coalescing works until the server loses
-  its scripts (a restart, a `SCRIPT FLUSH`), then fails at each operation whose script it has to load again.
+- **`@coalesce` with a Redis `storage_backend`** runs Lua scripts as well. It uses only keys under the backend's
+  `prefix`, and runs `EVALSHA`, `SCRIPT LOAD` (when the server answers `NOSCRIPT`), and in its scripts `GET`, `SET`,
+  `DEL`, `PEXPIRE`, `EXISTS`, `TYPE`, `STRLEN`, `PTTL` and `TIME`: a Redis user for it also needs
+  `+type +strlen +pttl +time`, besides those above. It needs no `INCR`. A refused command makes the operation fail, which
+  coalescing handles as any Redis failure. If `EVALSHA` is unavailable, every claim or poll sent to Redis fails. If only
+  `SCRIPT LOAD` is unavailable, Redis can still run scripts it already holds. An operation fails as soon as it needs to
+  load a missing script. A failed claim or poll opens the circuit breaker of the backend object, with a warning, and
+  requests are coalesced within each worker only (see [*Across workers and pods*](coalescing.md#across-workers-and-pods)).
 - **Not tested and not supported**: Redis Cluster, Redis Sentinel, TLS (`rediss://`), the hiredis parser and client-side
   caching, for `@coalesce` as for `@idempotent`. On Redis Cluster in particular, the lock scripts need a request's cache
   entry and lock in the same slot: keys put the idempotency key in a `{...}` hash tag for that, which a `prefix`
