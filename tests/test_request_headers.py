@@ -22,8 +22,8 @@ from idemptx import decorator as decorator_module
 from idemptx import idempotent, install_exception_handlers
 
 from tests.coalescing_helpers import Handler, named
-from tests.test_locking import STEP_TIMEOUT, HookedBackend, client_for, wait_for
-from tests.test_storage_keys import spy_on
+from tests.helpers import STEP_TIMEOUT, client_for, wait_for
+from tests.locking_helpers import HookedBackend, spy_on
 
 KINDS = pytest.mark.parametrize('kind', ['async', 'sync'])
 RAW_LINES = 'x-raw-lines'

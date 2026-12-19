@@ -28,8 +28,8 @@ from typing import Any
 import pytest
 import redis
 
+from tests.helpers import STEP_TIMEOUT
 from tests.redis_compat import close_client
-from tests.test_locking import STEP_TIMEOUT, redis_server_url  # noqa: F401 (a fixture of the tests)
 
 # How long a process may take in all, from its start to its exit, on a machine that may be busy.
 EXIT_TIMEOUT = 30.0
@@ -253,7 +253,7 @@ def test_process_with_an_async_backend_exits(child: Callable[..., Child]) -> Non
 
 
 def test_process_that_cannot_be_read_from_is_ended_and_leaves_no_key(
-    redis_server_url: str,  # noqa: F811 (the fixture)
+    redis_server_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

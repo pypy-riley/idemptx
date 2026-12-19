@@ -143,14 +143,14 @@ when `key_scope` is set, the same scope. Any change to the lock, cache reads or 
   cancel scope (a timeout middleware, or Starlette's `BaseHTTPMiddleware` giving up on `call_next`), which cancels again
   at every await until the request leaves the scope; and by `asyncio.run`, which, as it ends, cancels every task that is
   left, once, the tasks that idemptx made for the request included, also after one of the other two. `CANCEL_SOURCES` in
-  `tests/test_locking.py` provides the first two, `tests/loop_shutdown_helpers.py` the third, with a real `asyncio.run`
-  (see "Shutdown of the event loop" below). Code that keeps going after catching a cancellation must wait inside
-  `anyio.CancelScope(shield=True)` and re-raise the exception it caught, not a new `CancelledError`, which anyio 4 does
-  not let its scope catch. After the shield, it takes the cancellation that an anyio scope has pending
+  `tests/locking_helpers.py` provides the first two, `tests/loop_shutdown_helpers.py` the third, with a real
+  `asyncio.run` (see "Shutdown of the event loop" below). Code that keeps going after catching a cancellation must wait
+  inside `anyio.CancelScope(shield=True)` and re-raise the exception it caught, not a new `CancelledError`, which
+  anyio 4 does not let its scope catch. After the shield, it takes the cancellation that an anyio scope has pending
   (`_take_pending_cancellation` in `src/idemptx/decorator.py`): anyio delivers it only at an await that checks for it,
   and the request may never reach one. A wait with a time limit waits for a task of its own with
   `asyncio.wait(..., timeout=...)`, not `asyncio.wait_for`, which waits for the cancelled work to finish:
-  `ignoring_cancellation` in `tests/test_locking.py` makes a backend call that does not give in to being cancelled. A
+  `ignoring_cancellation` in `tests/locking_helpers.py` makes a backend call that does not give in to being cancelled. A
   task that nothing waits for any more stays referenced until it ends (`_keep_until_done`). Call backends through
   `_call_backend`: a sync call keeps its worker thread and its token of the backend limiter until it returns
   (`_run_in_backend_thread`), whereas cancelling a task that waits in `anyio.to_thread.run_sync` gives the token back
@@ -317,7 +317,7 @@ that prove them under concurrency:
   whereas a separate test of the cleanup kills it on purpose. They order every step with events, gates and the hooks of
   `_Hooks`, never with `sleep`; run each case with an `async def` and a plain `def` endpoint, and with both cancellation
   sources (and `BaseHTTPMiddleware`); with Redis, run each case on the sync and the async adapter of a real Redis (the
-  `redis_server_url` fixture of `tests/test_locking.py` skips them, saying why, without one), and what a server without
+  `redis_server_url` fixture of `tests/conftest.py` skips them, saying why, without one), and what a server without
   scripts does on fakeredis (`run_no_scripts` in `tests/redis_compat.py`); and use the `coalescing_state` fixture, which checks at the end of each test that no group
   of requests, slot or abandoned task is left over: what a flight sends once it closed runs in the background, so wait
   for it (`wait_for_abandoned_tasks`) before asserting what it did. A test that fails must still end: a fixture that
@@ -338,6 +338,10 @@ that prove them under concurrency:
 - Code and tests must work with every redis-py in the supported range, down to 4.5.5: close Redis clients in tests
   with `close_client` / `aclose_client` from `tests/redis_compat.py` (redis-py 4.5.5 has no `aclose()`), and check
   that a client option exists in the installed redis-py before passing it (e.g. `protocol` needs redis-py 5).
+- Add a helper module to the list in `tests/__init__.py` when it first uses an `assert` that runs in the pytest
+  process. Calling `pytest.register_assert_rewrite` before the helper is imported lets pytest show the values in
+  failed assertions and keeps the checks active under `python -O`. The standalone child processes, such as
+  `python -m tests.loop_shutdown_child`, run without pytest's assertion rewriting hook.
 - Keep the `lua` extra of fakeredis in the dev dependencies: fakeredis runs the lock's Lua scripts with the `lupa` that it
   installs.
 - The package ships `py.typed`, so annotations of the public API are part of it: annotate every public name fully

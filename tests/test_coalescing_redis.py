@@ -1,6 +1,6 @@
 """
 Tests of the Redis side of @coalesce (idemptx.backend._coalescing): its keys, its six operations and its payloads, on a
-real server (see tests.test_locking.redis_server_url; skipped without one), sync and async, with replies as bytes and as
+real server (see tests.conftest.redis_server_url; skipped without one), sync and async, with replies as bytes and as
 str, over every protocol that the installed redis-py speaks; and what a server that runs no scripts comes to, on
 fakeredis. Each step asserts what Redis answers and holds.
 """
@@ -51,16 +51,10 @@ from tests.coalescing_redis_helpers import (
     token,
     with_select,
 )
+from tests.helpers import STEP_TIMEOUT
+from tests.locking_helpers import DOCUMENTED_ACL_RULES, redis_acl_user
 from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
-from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
-    DOCUMENTED_ACL_RULES,
-    STEP_TIMEOUT,
-    redis_acl_user,
-    redis_server_url,
-    resolve,
-    wait_until,
-)
 
 LEASE_MS = 3000
 
@@ -889,7 +883,7 @@ EXPECTED_SCENARIO = [
 
 
 def server_url(request: Any) -> str:
-    """The URL of the real Redis of the tests (see tests.test_locking.redis_server_url); skips the test without one."""
+    """The URL of the real Redis of the tests (see tests.conftest.redis_server_url); skips the test without one."""
     return str(request.getfixturevalue('redis_server_url'))
 
 

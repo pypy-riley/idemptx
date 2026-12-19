@@ -18,7 +18,6 @@ import re
 import subprocess
 import sys
 import threading
-import time
 import traceback
 import types
 import weakref
@@ -49,7 +48,6 @@ from fastapi import (
     Security,
     params,
 )
-from httpx import ASGITransport, AsyncClient
 from idemptx import KeyScope, idempotent, install_exception_handlers
 from idemptx import _key_scope_check as key_scope_check
 from idemptx import decorator as decorator_module
@@ -60,12 +58,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.authentication import AuthenticationMiddleware
 
 from tests import key_scope_markers
+from tests.helpers import STEP_TIMEOUT, client_for, wait_until
+from tests.locking_helpers import status, watch_backend_calls
 
 if sys.version_info >= (3, 14):
     # Lazily evaluated annotations: on earlier versions, importing it raises NameError.
     from tests import key_scope_deferred
 
-STEP_TIMEOUT = 5
 IDEMPOTENCY_KEY = 'key-scope-1'
 # A made-up identity that must never show up in idemptx's log, an exception, a backend key or a task name.
 SECRET_ID = 'fake-identity-5e1d0c37'
@@ -73,7 +72,6 @@ ENDPOINT_KINDS = ['async', 'def']
 # Written with chr(): a lone surrogate, and two surrogates that JSON encodes like the single character U+1F511.
 LONE_SURROGATE = chr(0xD800)
 SURROGATE_PAIR = chr(0xD83D) + chr(0xDD11)
-BACKEND_METHODS = ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
 
 # (method, path, Idempotency-Key, scope, the bytes hashed, the digest): the four-item form of a scoped key, pinned so
 # that it cannot change by accident either.
@@ -135,14 +133,8 @@ def user_scope(request: Request) -> str:
     return f'user-v1:{user.id}'
 
 
-def scope_digest(user_id: str, *, path: str = '/pay', key: str = IDEMPOTENCY_KEY) -> str:
-    return decorator_module._storage_key('POST', path, key, scope=f'user-v1:{user_id}')
-
-
-def client_for(app: FastAPI, *, raise_app_exceptions: bool = True) -> AsyncClient:
-    return AsyncClient(
-        transport=ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions), base_url='http://test'
-    )
+def scope_digest(user_id: str) -> str:
+    return decorator_module._storage_key('POST', '/pay', IDEMPOTENCY_KEY, scope=f'user-v1:{user_id}')
 
 
 def headers(user: str | None = None, key: str | None = IDEMPOTENCY_KEY, **extra: str) -> dict[str, str]:
@@ -154,20 +146,8 @@ def headers(user: str | None = None, key: str | None = IDEMPOTENCY_KEY, **extra:
     return result
 
 
-def status(response) -> str | None:
-    return response.headers.get('X-Idempotency-Status')
-
-
 async def wait_for_thread_event(event: threading.Event) -> None:
     assert await asyncio.to_thread(event.wait, STEP_TIMEOUT), 'event not set'
-
-
-async def wait_until(condition) -> None:
-    """Waits until `condition()` holds (a state change, not a duration), failing after STEP_TIMEOUT."""
-    deadline = time.monotonic() + STEP_TIMEOUT
-    while not condition():
-        assert time.monotonic() < deadline, 'condition not reached'
-        await asyncio.sleep(0.001)
 
 
 class Spy:
@@ -185,24 +165,8 @@ class Spy:
         monkeypatch.setattr(decorator_module, 'hash_request', counted_hash_request)
 
     def watch(self, storage):
-        """Wraps the methods of `storage` in place, keeping each one sync or async, and returns it."""
-        calls = self.backend_calls
-        for name in BACKEND_METHODS:
-            method = getattr(storage, name)
-            if inspect.iscoroutinefunction(method):
-
-                async def recorded(key, *args, _name=name, _method=method, **kwargs):
-                    calls.append((_name, key))
-                    return await _method(key, *args, **kwargs)
-
-            else:
-
-                def recorded(key, *args, _name=name, _method=method, **kwargs):
-                    calls.append((_name, key))
-                    return _method(key, *args, **kwargs)
-
-            setattr(storage, name, recorded)
-        return storage
+        """Records the calls to the methods of `storage` (see watch_backend_calls), and returns it."""
+        return watch_backend_calls(storage, lambda name, key: self.backend_calls.append((name, key)))
 
     def keys(self) -> set[str]:
         return {key for _, key in self.backend_calls}
@@ -259,13 +223,11 @@ class Running:
             await asyncio.gather(*self.tasks, return_exceptions=True)
 
 
-def user_app(
-    storage, kind: str, *, gates: Gates | None = None, runs: Counter | None = None, **options
-) -> tuple[FastAPI, Counter]:
+def user_app(storage, kind: str, *, gates: Gates | None = None, **options) -> tuple[FastAPI, Counter]:
     """POST /pay, authenticated with `authenticate`, whose endpoint returns the user it ran for."""
     app = FastAPI()
     install_exception_handlers(app)
-    runs = Counter() if runs is None else runs
+    runs = Counter()
     options.setdefault('key_scope', user_scope)
 
     def run(user: User) -> dict[str, str]:

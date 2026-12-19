@@ -1285,8 +1285,8 @@ TRANSLATED = (
 )
 
 
-def translation_problems(root: Path, translated: str, readme: str = DOCS_LINKS) -> list[str]:
-    return problems(root, {**TREE, 'LICENSE': 'MIT\n', 'README.md': readme, 'README.de.md': translated})
+def translation_problems(root: Path, translated: str) -> list[str]:
+    return problems(root, {**TREE, 'LICENSE': 'MIT\n', 'README.md': DOCS_LINKS, 'README.de.md': translated})
 
 
 GUIDE = f'[die Anleitung]({MAIN}/docs/guide.md#guide)'

@@ -1,7 +1,7 @@
 """
 Tests of @coalesce across processes: two "processes" on one event loop, each an app with the endpoint under
 @coalesce, made by one factory, with a Redis backend object of its own on one Redis, so with registries of their own
-and generations in common. Each runs on a real server, sync and async (see tests.test_locking.redis_server_url: skipped
+and generations in common. Each runs on a real server, sync and async (see tests.conftest.redis_server_url: skipped
 without one), with an `async def` and a plain `def` endpoint; and on a server that runs no scripts, fakeredis made to
 run none, where each process coalesces its requests within itself only.
 
@@ -39,16 +39,24 @@ from pydantic import BaseModel, Field, create_model
 
 from tests import first_models, second_models
 from tests.coalescing_helpers import CANCEL_SOURCES, Clock, Handler, Watch, named, stop_requests
-from tests.coalescing_redis_helpers import FAKE_KINDS, REDIS_KINDS, Process, Shared, coalescer_of, text
-from tests.redis_fault_proxy import RedisFaultProxy
-from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
-    STEP_TIMEOUT,
-    redis_server_url,
-    resolve,
-    wait_for,
-    wait_for_abandoned_tasks,
-    wait_until,
+from tests.coalescing_redis_helpers import (
+    FAKE_KINDS,
+    REDIS_KINDS,
+    TWO_SOURCES,
+    Process,
+    Shared,
+    bodies,
+    cancelled,
+    coalescer_of,
+    ended_in_redis,
+    following,
+    leading,
+    poll_once,
+    processes,
+    text,
 )
+from tests.helpers import STEP_TIMEOUT, ended, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.redis_fault_proxy import RedisFaultProxy
 
 # These tests also run with Pydantic 1, which FastAPI supports: its generic models are subclasses of GenericModel.
 PYDANTIC_V2 = int(pydantic.VERSION.split('.')[0]) >= 2
@@ -77,51 +85,6 @@ async def shared(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
             await stop_requests(coalescing_state)
         finally:
             await made.close()
-
-
-def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
-    return [Process(shared, handler.endpoint(), **options) for _ in range(count)]
-
-
-def bodies(*responses: Any) -> list[Any]:
-    return [response.json() for response in responses]
-
-
-async def ended(*tasks: asyncio.Task[Any]) -> None:
-    await asyncio.wait_for(asyncio.wait(tasks), STEP_TIMEOUT)
-
-
-async def ended_in_redis(*tasks: asyncio.Task[Any]) -> None:
-    """Waits until `tasks` have ended, then until what their flights send to Redis in the background has too."""
-    await ended(*tasks)
-    await wait_for_abandoned_tasks()
-
-
-async def leading(handler: Handler, process: Process, name: str, path: str | None = None) -> asyncio.Task[Any]:
-    """Sends `name` to `process` (at `path`), where it claims a new generation and runs the endpoint, held."""
-    gate = handler.hold(name)
-    task = named(name, process.send(path))
-    await wait_for(gate.entered)
-    assert process.sent('claim')[-1] == 'owner'
-    return task
-
-
-async def following(process: Process, name: str) -> asyncio.Task[Any]:
-    """Sends `name` to `process`, whose polls the test holds, where it follows the generation of another process."""
-    process.polls.auto = False
-    held = len(process.polls.held)
-    task = named(name, process.send())
-    await process.polls.holding(held + 1)
-    assert process.sent('claim')[-1] == 'follower'
-    return task
-
-
-async def poll_once(process: Process) -> str:
-    """Lets the held poll of `process` go, and returns its reply, once it has one."""
-    count = len(process.sent('poll'))
-    process.polls.release()
-    await wait_until(lambda: len(process.sent('poll')) > count)
-    return process.sent('poll')[count]
 
 
 # ----------------------------------------------------------------------------------------------- one run, two processes
@@ -243,17 +206,6 @@ async def test_flight_log_says_how_often_redis_was_claimed(
         await named('a1', a.send())
     lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith('@coalesce GET')]
     assert len(lines) == 1 and '(redis)' in lines[0] and ', 1 attempts to claim the run in Redis, in ' in lines[0]
-
-
-TWO_SOURCES = {name: CANCEL_SOURCES[name] for name in ('task-cancel', 'cancel-scope')}
-
-
-async def cancelled(source: Any, name: str, task: asyncio.Task[Any]) -> None:
-    """Cancels request `name` and waits until it has ended cancelled."""
-    source.cancel(name, task)
-    await source.issued(name)
-    await ended(task)
-    await source.ended_cancelled(task)
 
 
 @pytest.mark.asyncio
@@ -1025,12 +977,6 @@ async def test_route_whose_model_its_module_holds_no_more_under_its_name_is_coal
     assert len(warnings) == 1
 
 
-class Followed(BaseModel):
-    """The model of the routes of the tests below, which this module holds under its name for a while only."""
-
-    ran: str
-
-
 # A model made with create_model and bound in this module under the name it was made with, as a class written here is.
 Bound = create_model('Bound', __module__=__name__, ran=(str, ...))
 # A model made with create_model under a name that this module does not hold it under.
@@ -1107,11 +1053,10 @@ async def test_model_made_with_create_model_is_coalesced_across_processes_if_its
     assert len(warnings) == (0 if found else 2)
 
 
-async def change_of(change: str, patch: pytest.MonkeyPatch, process: Process) -> None:
+def change_of(change: str, patch: pytest.MonkeyPatch) -> None:
     """
-    What may change while a flight of `process` follows another process's generation: this module holds the model of
-    its route, Bound, under its name no more ('unbound'), or holds another model there ('rebound'); or nothing
-    ('none').
+    What may change while a flight follows another process's generation: this module holds the model of its route,
+    Bound, under its name no more ('unbound'), or holds another model there ('rebound'); or nothing ('none').
     """
     if change == 'unbound':
         patch.delitem(globals(), 'Bound')
@@ -1137,7 +1082,7 @@ async def test_request_that_may_no_longer_follow_another_process_does_not_join_a
     a1 = await leading(handler, a, 'a1')
     b1 = await following(b, 'b1')
     with caplog.at_level(logging.WARNING, logger='idemptx.coalescing'), pytest.MonkeyPatch.context() as patch:
-        await change_of(change, patch, b)
+        change_of(change, patch)
         if change == 'none':
             b2 = named('b2', b.send())
             await watch_b.joined_by('b2')
@@ -1184,7 +1129,7 @@ async def test_next_round_of_a_flight_claims_only_if_its_requests_may_still_foll
     await ended_in_redis(a1)
     a2 = await leading(handler, a, 'a2')
     with caplog.at_level(logging.WARNING, logger='idemptx.coalescing'), pytest.MonkeyPatch.context() as patch:
-        await change_of(change, patch, b)
+        change_of(change, patch)
         assert await poll_once(b) == 'ready'
         await ended(b1)
         if change == 'none':

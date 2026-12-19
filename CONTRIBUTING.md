@@ -26,9 +26,9 @@ IDEMPTX_TEST_REDIS_URL=redis://127.0.0.1:6379/0 make test
 ```
 
 Use a Redis server meant for testing: besides their own keys, a few tests briefly change state of the whole server
-(some run `SCRIPT FLUSH`, others create and then delete ACL users). Without `IDEMPTX_TEST_REDIS_URL`, the lock
-tests in `tests/test_locking.py` start a throwaway `redis-server` if one is installed, and skip their real-Redis
-cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, at the start, when
+(some run `SCRIPT FLUSH`, others create and then delete ACL users). Without `IDEMPTX_TEST_REDIS_URL`, the tests that
+use the `redis_server_url` fixture of `tests/conftest.py` start a throwaway `redis-server` if one is installed, and
+skip their real-Redis cases if not. Set `IDEMPTX_REQUIRE_REAL_REDIS=1` to make the run fail instead, at the start, when
 `IDEMPTX_TEST_REDIS_URL` is not set or no Redis server answers there. CI sets it, so that a Redis service that did
 not come up cannot let a job pass without testing against Redis.
 

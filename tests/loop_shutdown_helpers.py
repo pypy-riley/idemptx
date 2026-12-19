@@ -34,8 +34,9 @@ from idemptx import decorator as decorator_module
 from idemptx.backend import AsyncRedisBackend, InMemoryBackend, RedisBackend
 from idemptx.backend.base import AsyncStorageBackend, StorageBackend
 
+from tests.helpers import STEP_TIMEOUT, client_for
+from tests.locking_helpers import BACKEND_METHODS, build_sync_app, send, status
 from tests.redis_compat import aclose_client, close_client
-from tests.test_locking import STEP_TIMEOUT, build_sync_app, client_for, send, status
 
 KINDS = ['memory', 'fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async']
 # Seconds by the clock of the test (see Clock). Redis, which has a clock of its own, never expires a lock during a test.
@@ -281,9 +282,8 @@ def observed(inner: Any, journal: Journal, gates: dict[tuple[str, int, str], Gat
 
         return call if is_async else call_in_thread
 
-    names = ['get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result']
     base = AsyncStorageBackend if is_async else StorageBackend
-    return type('Observed', (base,), {name: method(name) for name in names})()
+    return type('Observed', (base,), {name: method(name) for name in BACKEND_METHODS})()
 
 
 class Endpoint:

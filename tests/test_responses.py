@@ -19,6 +19,7 @@ from idemptx.responses import SUB_RESPONSE_PARAMETER, expose_sub_response, load_
 from pydantic import BaseModel, ConfigDict
 
 from tests import future_annotations
+from tests.helpers import resolve
 
 pytestmark = pytest.mark.asyncio
 
@@ -85,15 +86,9 @@ def passthrough(func):
     return wrapper
 
 
-def storage_key(path: str, idempotency_key: str = 'key-1') -> str:
-    """The backend key the decorator uses for a POST to `path` with `idempotency_key`."""
-    return _storage_key('POST', path, idempotency_key)
-
-
-async def maybe_await(value):
-    if inspect.isawaitable(value):
-        return await value
-    return value
+def storage_key(path: str) -> str:
+    """The backend key the decorator uses for a POST to `path` with the Idempotency-Key 'key-1'."""
+    return _storage_key('POST', path, 'key-1')
 
 
 @pytest.fixture
@@ -404,8 +399,8 @@ async def client(responses_app):
         yield client
 
 
-async def post_twice(client, url, key='key-1', **kwargs):
-    headers = {'Idempotency-Key': key, **kwargs.pop('headers', {})}
+async def post_twice(client, url, **kwargs):
+    headers = {'Idempotency-Key': 'key-1', **kwargs.pop('headers', {})}
     first = await client.post(url, headers=headers, **kwargs)
     # Send the retry exactly like the first request, without cookies picked up from the first response.
     client.cookies.clear()
@@ -852,7 +847,7 @@ async def test_missing_key_and_request_in_progress_status_codes(client, backend,
     assert missing.status_code == 400
     assert missing.json() == {'detail': 'Missing Idempotency-Key'}
 
-    assert await maybe_await(backend.acquire_lock(storage_key('/dict'), ttl=60, token='another-request'))
+    assert await resolve(backend.acquire_lock(storage_key('/dict'), ttl=60, token='another-request'))
     in_progress = await client.post('/dict', headers={'Idempotency-Key': 'key-1'})
     assert in_progress.status_code == 409
     assert in_progress.headers['Retry-After'] == str(RequestInProgressException.default_retry_after)
@@ -974,7 +969,7 @@ async def test_missing_request_parameter_raises(client):
 async def test_cache_record_is_versioned_and_json_serializable(client, backend):
     await client.post('/cookies', headers={'Idempotency-Key': 'key-1'})
 
-    record = await maybe_await(backend.get(storage_key('/cookies')))
+    record = await resolve(backend.get(storage_key('/cookies')))
 
     assert record['version'] == 2
     assert record['status_code'] == 200
@@ -1005,7 +1000,7 @@ OTHER_FORMATS = pytest.mark.parametrize(
 async def test_record_of_another_format_fails_the_request_without_running_the_endpoint(client, backend, calls, record):
     """A stored record that this version cannot read is an error, never a miss that would run the endpoint again."""
     key = storage_key('/binary-body-no-validation')
-    assert await maybe_await(backend.commit_result(key, record, ttl=60, token='another-request')) is True
+    assert await resolve(backend.commit_result(key, record, ttl=60, token='another-request')) is True
 
     response = await client.post('/binary-body-no-validation', headers={'Idempotency-Key': 'key-1'}, content=b'x')
 
@@ -1020,7 +1015,7 @@ async def test_record_of_another_format_with_another_signature_conflicts_without
 ):
     """With validation enabled, a missing or mismatched signature gives a 422 before the format is checked."""
     key = storage_key('/binary-body')
-    assert await maybe_await(backend.commit_result(key, record, ttl=60, token='another-request')) is True
+    assert await resolve(backend.commit_result(key, record, ttl=60, token='another-request')) is True
 
     response = await client.post('/binary-body', headers={'Idempotency-Key': 'key-1'}, content=b'x')
 

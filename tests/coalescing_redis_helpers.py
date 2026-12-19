@@ -30,9 +30,10 @@ from idemptx.backend._coalescing import (
 )
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 
-from tests.coalescing_helpers import build, hooks_of
+from tests.coalescing_helpers import CANCEL_SOURCES, Handler, build, hooks_of, named
+from tests.helpers import STEP_TIMEOUT, ended, resolve, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.locking_helpers import REAL_REDIS_PROTOCOLS, backend_of_kind
 from tests.redis_compat import aclose_client, close_client, run_no_scripts
-from tests.test_locking import REAL_REDIS_PROTOCOLS, STEP_TIMEOUT, backend_of_kind, resolve, wait_until
 
 # A payload limit larger than anything the tests write.
 LIMIT = 1 << 20
@@ -102,7 +103,7 @@ async def operation(adapter: Any, name: str, *args: Any, budget: _OpBudget) -> _
 
 def adapter_params(*, every_protocol: bool = True) -> list[Any]:
     """
-    (kind, client options) for each adapter on a real server (see tests.test_locking.redis_server_url), sync and async,
+    (kind, client options) for each adapter on a real server (see tests.conftest.redis_server_url), sync and async,
     with replies as bytes and as str, over every protocol (the first only, unless `every_protocol`).
     """
     params = []
@@ -168,7 +169,7 @@ async def side_of(
     request: Any, kind: str, *, url: str | None = None, prefix: str | None = None, **client_options: Any
 ) -> AsyncIterator[Side]:
     """
-    A Side on a fresh backend of `kind` (see tests.test_locking.backend_of_kind): fakeredis on its own server, which
+    A Side on a fresh backend of `kind` (see tests.locking_helpers.backend_of_kind): fakeredis on its own server, which
     runs no scripts.
     """
     if kind.startswith('fakeredis'):
@@ -189,7 +190,7 @@ async def side_of(
 
 
 # A real server, which runs the scripts: the one of IDEMPTX_TEST_REDIS_URL, or one that the tests start (see
-# tests.test_locking.redis_server_url); the tests that need it are skipped without either. The kinds of fakeredis are for
+# tests.conftest.redis_server_url); the tests that need it are skipped without either. The kinds of fakeredis are for
 # what a server that runs no scripts comes to: see run_no_scripts.
 REDIS_KINDS = ['real-redis', 'real-redis-async']
 FAKE_KINDS = ['fakeredis', 'fakeredis-async']
@@ -447,3 +448,59 @@ class Process:
 def coalescer_of(wrapper: Any) -> Any:
     """The _Coalescer behind a decorated endpoint."""
     return wrapper.__idemptx_coalesce__.call_raw.__self__
+
+
+TWO_SOURCES = {name: CANCEL_SOURCES[name] for name in ('task-cancel', 'cancel-scope')}
+
+
+def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
+    return [Process(shared, handler.endpoint(), **options) for _ in range(count)]
+
+
+def bodies(*responses: Any) -> list[Any]:
+    return [response.json() for response in responses]
+
+
+async def ended_in_redis(*tasks: 'asyncio.Task[Any]') -> None:
+    """Waits until `tasks` have ended, then until what their flights send to Redis in the background has too."""
+    await ended(*tasks)
+    await wait_for_abandoned_tasks()
+
+
+async def leading(handler: Handler, process: Process, name: str, *, check_owner: bool = True) -> 'asyncio.Task[Any]':
+    """
+    Sends `name` to `process`, where it runs the endpoint, held. Checks that it claimed a new generation as its owner,
+    unless `check_owner` is false: for a request whose claim may not make it the owner, as when Redis fails.
+    """
+    gate = handler.hold(name)
+    task = named(name, process.send())
+    await wait_for(gate.entered)
+    if check_owner:
+        assert process.sent('claim')[-1] == 'owner'
+    return task
+
+
+async def following(process: Process, name: str) -> 'asyncio.Task[Any]':
+    """Sends `name` to `process`, whose polls the test holds, where it follows the generation of another process."""
+    process.polls.auto = False
+    held = len(process.polls.held)
+    task = named(name, process.send())
+    await process.polls.holding(held + 1)
+    assert process.sent('claim')[-1] == 'follower'
+    return task
+
+
+async def poll_once(process: Process) -> str:
+    """Lets the held polls of `process` go, and returns the reply of the next one, once it has one."""
+    count = len(process.sent('poll'))
+    process.polls.release()
+    await wait_until(lambda: len(process.sent('poll')) > count)
+    return process.sent('poll')[count]
+
+
+async def cancelled(source: Any, name: str, task: 'asyncio.Task[Any]') -> None:
+    """Cancels request `name` and waits until it has ended cancelled."""
+    source.cancel(name, task)
+    await source.issued(name)
+    await ended(task)
+    await source.ended_cancelled(task)

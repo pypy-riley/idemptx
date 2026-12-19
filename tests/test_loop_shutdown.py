@@ -29,6 +29,8 @@ import pytest
 from fastapi import HTTPException
 from idemptx import decorator as decorator_module
 
+from tests.helpers import STEP_TIMEOUT
+from tests.locking_helpers import CANCEL_SOURCES, FakeClock, logged, time_limits_run_out_on_demand
 from tests.loop_shutdown_helpers import (
     BEAT,
     CHILD_TIMEOUT,
@@ -43,19 +45,10 @@ from tests.loop_shutdown_helpers import (
     Storage,
     children,
 )
-from tests.test_locking import (  # noqa: F401 (redis_server_url is a fixture of the tests)
-    CANCEL_SOURCES,
-    STEP_TIMEOUT,
-    FakeClock,
-    logged,
-    redis_server_url,
-    time_limits_run_out_on_demand,
-)
 
 IN_PROGRESS = (409, None, {'error': 'in_progress'})
 # A backend whose calls run in worker threads, and one whose calls run on the event loop.
 SYNC_AND_ASYNC = ['memory', 'fakeredis-async']
-ASYNC_KINDS = ['fakeredis-async', 'real-redis-async']
 
 
 @pytest.fixture

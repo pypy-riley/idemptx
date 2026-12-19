@@ -33,7 +33,8 @@ from tests.coalescing_helpers import (
     named,
     together,
 )
-from tests.test_locking import STEP_TIMEOUT, HookedBackend, client_for, ended, wait_for, wait_until
+from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for, wait_until
+from tests.locking_helpers import HookedBackend
 
 pytestmark = [
     pytest.mark.usefixtures('coalescing_state'),

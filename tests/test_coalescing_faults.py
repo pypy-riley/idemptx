@@ -43,17 +43,25 @@ from idemptx.decorator import _Detached
 from redis.backoff import NoBackoff
 
 from tests.coalescing_helpers import CANCEL_SOURCES, REQUEST_NAME, Clock, Handler, Watch, named, stop_requests
-from tests.coalescing_redis_helpers import COALESCE_ACL_RULES, REDIS_KINDS, Process, Shared, with_select
+from tests.coalescing_redis_helpers import (
+    COALESCE_ACL_RULES,
+    REDIS_KINDS,
+    TWO_SOURCES,
+    Process,
+    Shared,
+    bodies,
+    cancelled,
+    ended_in_redis,
+    following,
+    leading,
+    poll_once,
+    processes,
+    with_select,
+)
+from tests.helpers import STEP_TIMEOUT, ended, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.locking_helpers import redis_acl_user
 from tests.redis_compat import aclose_client, close_client
 from tests.redis_fault_proxy import RedisFaultProxy
-from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
-    STEP_TIMEOUT,
-    redis_acl_user,
-    redis_server_url,
-    wait_for,
-    wait_for_abandoned_tasks,
-    wait_until,
-)
 
 KINDS = ['sync', 'async']
 
@@ -772,9 +780,6 @@ def test_sync_call_that_returns_once_its_event_loop_has_closed_ends_its_thread_a
 # ------------------------------------------------------------------------------------------------ two processes
 
 
-TWO_SOURCES = {name: CANCEL_SOURCES[name] for name in ('task-cancel', 'cancel-scope')}
-
-
 @pytest_asyncio.fixture(params=REDIS_KINDS)
 async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
     # What a flight sends once it closed, in the background, has ended before coalescing_state checks that no task is
@@ -787,43 +792,6 @@ async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
             await stop_requests(coalescing_state)
         finally:
             await made.close()
-
-
-def processes(shared: Shared, handler: Handler, count: int = 2, **options: Any) -> list[Process]:
-    return [Process(shared, handler.endpoint(), **options) for _ in range(count)]
-
-
-async def ended(*tasks: Any) -> None:
-    await asyncio.wait_for(asyncio.wait(tasks), STEP_TIMEOUT)
-
-
-async def ended_in_redis(*tasks: Any) -> None:
-    """Waits until `tasks` have ended, then until what their flights send to Redis in the background has too."""
-    await ended(*tasks)
-    await wait_for_abandoned_tasks()
-
-
-async def leading(handler: Handler, process: Process, name: str) -> Any:
-    gate = handler.hold(name)
-    task = named(name, process.send())
-    await wait_for(gate.entered)
-    return task
-
-
-async def following(process: Process, name: str) -> Any:
-    process.polls.auto = False
-    held = len(process.polls.held)
-    task = named(name, process.send())
-    await process.polls.holding(held + 1)
-    assert process.sent('claim')[-1] == 'follower'
-    return task
-
-
-async def cancelled(source: Any, name: str, task: Any) -> None:
-    source.cancel(name, task)
-    await source.issued(name)
-    await ended(task)
-    await source.ended_cancelled(task)
 
 
 def flight_of(process: Process) -> Any:
@@ -945,7 +913,7 @@ async def test_heartbeat_sends_a_refresh_only_once_the_last_one_returned(
         return run()
 
     calls = wrap(a, 'refresh', around)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     heartbeat = flight_of(a).heartbeat
     beating.append(heartbeat.task)
     await beats.holding()
@@ -975,14 +943,6 @@ async def test_heartbeat_sends_a_refresh_only_once_the_last_one_returned(
     await ended(a1)
 
 
-async def poll_once(process: Process) -> str:
-    """Lets the held polls of `process` go, and returns the reply of the next one, once it has one."""
-    count = len(process.sent('poll'))
-    process.polls.release()
-    await wait_until(lambda: len(process.sent('poll')) > count)
-    return process.sent('poll')[count]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('deadline_passed', [False, True])
 async def test_response_goes_out_once_finish_replied_and_publish_then_has_a_time_limit_of_its_own(
@@ -999,7 +959,7 @@ async def test_response_goes_out_once_finish_replied_and_publish_then_has_a_time
         return await wait(call, limit, *args)
 
     monkeypatch.setattr(coalescing._RedisCall, 'wait', recording)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
 
     def finish(original: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1044,7 +1004,7 @@ async def test_publish_that_fails_releases_the_generation_and_its_followers_run_
 ) -> None:
     handler = Handler('async')
     a, b = processes(shared, handler)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     publish = a.hold('publish')
     if fails == 'timeout':
@@ -1087,7 +1047,7 @@ async def test_open_breaker_holds_back_claims_and_polls_but_not_what_an_owner_se
     handler = Handler('async')
     a, b = processes(shared, handler)
     beats = Beats(a)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     for process in (a, b):
         process.ops.breaker.done(process.ops.breaker.admit(), 'failed', 'error')
@@ -1148,7 +1108,7 @@ async def test_poll_reply_that_comes_with_a_cancellation_is_applied_before_the_d
     a, b = processes(shared, handler)
     b.install(cancel)
     watch_b = Watch(b.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     b2 = named('b2', b.send())
     await watch_b.joined_by('b2')
@@ -1182,7 +1142,7 @@ async def test_request_that_joined_while_a_poll_was_on_its_way_is_confirmed_by_t
     handler = Handler('async')
     a, b = processes(shared, handler)
     watch_b = Watch(b.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     poll = b.hold('poll')
     b.polls.release()
@@ -1219,7 +1179,7 @@ async def test_driver_cancelled_while_its_generation_ends_hands_the_response_out
     watch = Watch(a.wrapper)
     if raises:
         handler.raises['a1'] = HTTPException(418)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -1250,7 +1210,7 @@ async def test_claim_beside_an_active_claim_that_idemptx_did_not_write_runs_with
 ) -> None:
     handler = Handler('async')
     a, b = processes(shared, handler)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     (active,) = (name for name in shared.admin.keys(f'{shared.prefix}coalesce:*:active'))
     value = shared.admin.get(active)
     shared.admin.set(active, 'not what idemptx writes', keepttl=True)
@@ -1275,7 +1235,7 @@ async def test_follower_whose_poll_fails_runs_the_endpoint_within_its_process(
     handler = Handler('async')
     a, b = processes(shared, handler)
     watch_b = Watch(b.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     b2 = named('b2', b.send())
     await watch_b.joined_by('b2')
@@ -1293,7 +1253,7 @@ async def test_follower_polls_on_its_own_while_the_generation_runs(shared: Share
     handler = Handler('async')
     a, b = processes(shared, handler)
     b.hooks.poll_wait = coalescing._sleep  # the waits of production: a few milliseconds each
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = named('b1', b.send())
     await wait_until(lambda: 'pending' in b.sent('poll'))
     handler.gates['a1'].open()
@@ -1371,7 +1331,7 @@ async def test_redis_that_cannot_be_reached_is_left_out_and_requests_are_coalesc
     assert first.json() == {'ran': 'a1'}
     assert a.replies == [('claim', 'error' if fault == 'refuse' else 'timeout')]
     assert a.ops.breaker.state == 'open'
-    a2 = await leading(handler, a, 'a2')
+    a2 = await leading(handler, a, 'a2', check_owner=False)
     a3 = named('a3', a.send())
     await watch.joined_by('a3')
     handler.gates['a2'].open()
@@ -1394,7 +1354,7 @@ async def test_owner_whose_redis_fails_before_its_generation_ends_still_answers_
     b = Process(real, handler.endpoint())
     b.hooks.poll_wait = coalescing._sleep
     watch = Watch(a.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', 0.1)
@@ -1463,7 +1423,7 @@ async def test_heartbeat_ends_once_its_claim_is_lost(
     handler = Handler('async')
     (a,) = processes(shared, handler, count=1)
     beats = Beats(a)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     heartbeat = flight_of(a).heartbeat
     (active,) = shared.admin.keys(f'{shared.prefix}coalesce:*:active')
     shared.admin.delete(active)
@@ -1494,7 +1454,7 @@ async def test_heartbeat_that_goes_on_once_its_flight_closed_sends_nothing(
 
     a.hooks.beat_wait = swallowing
     refreshes = wrap(a, 'refresh', lambda original, *args, **kwargs: original(*args, **kwargs))
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     heartbeat = flight_of(a).heartbeat
     handler.gates['a1'].open()
     await ended(a1)
@@ -1510,7 +1470,7 @@ async def test_heartbeat_stopped_while_a_refresh_runs_ends_with_that_stop(
     (a,) = processes(shared, handler, count=1)
     beats = Beats(a)
     refresh = a.hold('refresh')
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     heartbeat = flight_of(a).heartbeat
     await beats.holding()
     beats.release()
@@ -1592,7 +1552,7 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
         op: wrap(a, op, lambda original, *args, **kwargs: original(*args, **kwargs)) for op in ('finish', 'publish')
     }
     try:
-        a1 = await leading(handler, a, 'a1')
+        a1 = await leading(handler, a, 'a1', check_owner=False)
         a2 = named('a2', a.send())
         await watch.joined_by('a2')
         cancel.cancel('a1', a1)
@@ -1604,7 +1564,7 @@ async def test_abandoned_hand_out_sends_nothing_to_redis_once_it_resumes(
         await ended(a2)
         assert a2.result().json() == {'ran': 'a2'}
         await wait_until(lambda: a.sent('release') == ['value'])  # the generation of a1 is given up
-        a3 = await leading(handler, a, 'a3')  # the next generation
+        a3 = await leading(handler, a, 'a3', check_owner=False)  # the next generation
         (active,) = real.admin.keys(f'{real.prefix}coalesce:*:active')
         claim, before = real.admin.get(active), len(real.proxy.commands)
     finally:
@@ -1633,16 +1593,16 @@ async def test_refresh_or_publish_that_reaches_redis_late_leaves_the_next_genera
     late = real.proxy.delay_command(is_script(op))  # on its way to Redis until the test lets it go
     if op == 'refresh':
         monkeypatch.setattr(_coalescing, '_REDIS_LEASE', 0.3)  # the claim runs out while its refresh is on its way
-        a1 = await leading(handler, a, 'a1')
+        a1 = await leading(handler, a, 'a1', check_owner=False)
         await beats.holding()
         monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', 0.05)
         beats.release()
         await wait_until(lambda: a.sent('refresh') == ['timeout'])
         monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
         await wait_until(lambda: 'active' not in real.keys())
-        b1 = await leading(handler, b, 'b1')  # the owner of the next generation
+        b1 = await leading(handler, b, 'b1', check_owner=False)  # the owner of the next generation
     else:
-        a1 = await leading(handler, a, 'a1')
+        a1 = await leading(handler, a, 'a1', check_owner=False)
         gate = handler.hold('b1')
         b1 = await following(b, 'b1')
         # PUBLISH, sent once the response went out, is given up on after 50ms; RELEASE has a time limit of its own.
@@ -1700,7 +1660,7 @@ async def test_request_that_arrives_while_the_outcome_is_on_its_way_to_redis_nev
     b = Process(real, handler.endpoint())
     late = late_process(real, a, handler, where)
     published = real.proxy.delay_command(is_script('publish'))
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     handler.gates['a1'].open()
     await ended(a1)
@@ -1731,7 +1691,7 @@ async def test_request_that_joins_a_generation_whose_finish_was_given_up_on_neve
     late = late_process(real, a, handler, where)
     finished = real.proxy.delay_command(is_script('finish'))
     released = real.proxy.delay_command(is_script('release'))
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', 0.05)  # FINISH is given up on after 50ms
     a.on_reply('finish', 'timeout', partial(monkeypatch.setattr, coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT))
@@ -1769,7 +1729,7 @@ async def test_request_that_joins_a_generation_that_the_acl_kept_from_closing_ne
         a = Process(real, handler.endpoint(), backend=real.backend(url=user_url))
         b = Process(real, handler.endpoint())
         late = late_process(real, a, handler, where)
-        a1 = await leading(handler, a, 'a1')
+        a1 = await leading(handler, a, 'a1', check_owner=False)
         b1 = await following(b, 'b1')
         handler.gates['a1'].open()
         await ended(a1)
@@ -1811,7 +1771,7 @@ async def test_claim_that_reaches_redis_once_its_pool_was_reset_never_opens_agai
     held = real.proxy.delay_command(is_script('claim'))
     b1 = named('b1', b.send())
     await wait_until(lambda: held.command is not None)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     c1 = await following(c, 'c1')
     handler.gates['a1'].open()
     await ended(a1)
@@ -1932,7 +1892,7 @@ async def test_refresh_of_a_heartbeat_stopped_while_redis_answers_that_it_lost_t
     handler = Handler('async')
     a = Process(real, handler.endpoint(), backend=through_proxy(real, socket_timeout=STEP_TIMEOUT))
     beats = Beats(a)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     heartbeat = flight_of(a).heartbeat
     await beats.holding()
     real.admin.script_flush()
@@ -2144,7 +2104,7 @@ async def test_driver_cancelled_while_a_plain_function_endpoint_runs_only_releas
     if raises:
         handler.raises['a1'] = HTTPException(418)
     scripts_of_claims_polls_and_releases_only(shared)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -2193,7 +2153,7 @@ async def test_driver_cancelled_while_a_plain_function_endpoint_runs_stops_renew
     Clock().install(a.wrapper)  # it stands still: a refresh has two beats' time, however long the test takes
     beats = Beats(a)
     watch = Watch(a.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -2261,7 +2221,7 @@ async def test_driver_whose_every_task_is_cancelled_while_a_plain_function_endpo
     beats = Beats(a)
     watch = Watch(a.wrapper)
     others = asyncio.all_tasks()
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     await beats.holding()
     tasks = asyncio.all_tasks() - others
     a2 = named('a2', a.send())
@@ -2369,7 +2329,7 @@ async def test_driver_cancelled_while_its_finish_is_on_its_way_stops_renewing_it
     wrap(
         a, 'finish', lambda original, *args, **kwargs: (budgets.append(kwargs['budget']), original(*args, **kwargs))[1]
     )
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     await beats.holding()
     heartbeat = flight_of(a).heartbeat
@@ -2610,7 +2570,7 @@ async def test_beat_before_a_driver_cancelled_as_finish_replies_resumes_may_rene
     Clock().install(a.wrapper)  # it stands still: a refresh has two beats' time, however long the test takes
     beats = Beats(a)
     watch = Watch(a.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -2671,7 +2631,7 @@ async def test_refresh_whose_script_is_missing_as_its_driver_is_cancelled_may_lo
     watch = Watch(a.wrapper)
     # The heartbeat takes the operation of the adapter as it starts: the replies are held from before then.
     refreshed, finished = a.hold_reply('refresh'), a.hold_reply('finish')
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -2737,7 +2697,7 @@ async def test_beat_before_a_driver_cancelled_as_its_def_endpoint_returns_resume
         cancel.cancel('a1', a1)
 
     cancelled_as_its_endpoint_returns(monkeypatch, 'a1', cancel_a1, beats.release)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     a2 = named('a2', a.send())
     await watch.joined_by('a2')
     b1 = await following(b, 'b1')
@@ -2759,10 +2719,6 @@ async def test_beat_before_a_driver_cancelled_as_its_def_endpoint_returns_resume
     assert b1.result().json() == {'ran': 'b1'} and handler.calls == ['a1', 'b1']
 
 
-def bodies(*responses: Any) -> list[Any]:
-    return [response.json() for response in responses]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', TWO_SOURCES)
 async def test_follower_cancelled_as_its_wait_for_the_next_poll_ends_sends_no_poll(
@@ -2777,7 +2733,7 @@ async def test_follower_cancelled_as_its_wait_for_the_next_poll_ends_sends_no_po
     a, b = processes(shared, handler)
     b.install(cancel)
     watch_b = Watch(b.wrapper)
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     b2 = named('b2', b.send())
     await watch_b.joined_by('b2')
@@ -2820,7 +2776,7 @@ async def test_follower_whose_own_task_cancels_its_scope_as_its_wait_ends_sends_
             cancel.cancel('b1', b1)
 
     b.hooks.poll_wait = wait_then_cancel_its_own_scope
-    a1 = await leading(handler, a, 'a1')
+    a1 = await leading(handler, a, 'a1', check_owner=False)
     b1 = await following(b, 'b1')
     b2 = named('b2', b.send())
     await watch_b.joined_by('b2')
