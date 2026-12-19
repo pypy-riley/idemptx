@@ -92,6 +92,7 @@ class BlockingScope:
         self.returned = threading.Event()
         self.coroutines: list = []
         self.coroutine_ran = threading.Event()
+        self.first_coroutine_ran = threading.Event()  # that of the first call
 
     def _enter(self) -> bool:
         self.calls += 1
@@ -123,6 +124,8 @@ class BlockingScope:
 
     async def _later(self, request: Request, first: bool) -> object:
         self.coroutine_ran.set()
+        if first:
+            self.first_coroutine_ran.set()
         return self._finish(request, first)
 
     async def _waiting(self, request: Request) -> object:
@@ -314,7 +317,8 @@ async def test_cancellation_while_key_scope_runs_goes_through_whatever_it_then_d
     assert 'alice@example.com' not in caplog.text
     if kind == 'def-coroutine':
         await wait_until(lambda: inspect.getcoroutinestate(scope.coroutines[0]) == inspect.CORO_CLOSED)
-        assert not scope.coroutine_ran.is_set() or scope.calls == 2
+        assert not scope.first_coroutine_ran.is_set()  # closed without running
+        assert scope.coroutine_ran.is_set()  # that of the retry ran
     await wait_for_abandoned_tasks()
 
 

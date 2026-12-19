@@ -41,6 +41,18 @@ async def ended(*tasks: 'asyncio.Future[Any]') -> None:
     assert all(task.done() for task in tasks), 'a request never ended'
 
 
+async def stopped(*tasks: 'asyncio.Future[Any]') -> None:
+    """
+    Cancels those of `tasks` that have not ended, as after a step that failed, and waits for a step at most for them to
+    end, without failing: a task may swallow its cancellation.
+    """
+    left = [task for task in tasks if not task.done()]
+    for task in left:
+        task.cancel()
+    if left:
+        await asyncio.wait(left, timeout=STEP_TIMEOUT)
+
+
 async def wait_for_abandoned_tasks() -> None:
     """Waits until the tasks that requests stopped waiting for have finished, and checks that none is left."""
     if decorator_module._abandoned_tasks:

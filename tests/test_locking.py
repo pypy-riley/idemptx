@@ -46,7 +46,16 @@ from idemptx.responses import dump_response, load_response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from tests.helpers import STEP_TIMEOUT, client_for, ended, resolve, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.helpers import (
+    STEP_TIMEOUT,
+    client_for,
+    ended,
+    resolve,
+    stopped,
+    wait_for,
+    wait_for_abandoned_tasks,
+    wait_until,
+)
 from tests.locking_helpers import (
     ANYIO_CANCEL_SOURCES,
     CANCEL_SOURCES,
@@ -695,31 +704,47 @@ async def test_each_refresh_of_the_owner_gives_the_lock_its_whole_ttl_and_no_oth
 
 
 @pytest.mark.asyncio
-async def test_expired_holder_cannot_release_lock_of_next_holder():
+async def test_expired_holder_cannot_release_lock_of_next_holder(caplog):
+    caplog.set_level(logging.WARNING, logger='idemptx')
     clock = FakeClock()
     handler = Handler()
     gate_a = handler.block(1)
     handler.errors[1] = HTTPException(status_code=503)  # A fails, so nothing is cached for C to replay
     gate_b = handler.block(2)
+    storage = ClockedMemoryBackend(clock)
 
-    async with client_for(build_app(ClockedMemoryBackend(clock), handler, lock_ttl=10)) as client:
+    async with client_for(build_app(storage, handler, lock_ttl=10)) as client:
         task_a = asyncio.create_task(send(client, 'stale'))
-        await wait_for(handler.started[1])
-        clock.advance(11)  # A's lock expires while A is still running (heartbeat is ~3.3s of real time away)
+        tasks = [task_a]
+        try:
+            await wait_for(handler.started[1])
+            clock.advance(11)  # A's lock expires while A is still running (heartbeat is ~3.3s of real time away)
 
-        task_b = asyncio.create_task(send(client, 'stale'))
-        await wait_for(handler.started[2])
-        gate_a.set()
-        resp_a = await task_a  # A releases with its own token: B's lock must survive
+            task_b = asyncio.create_task(send(client, 'stale'))
+            tasks.append(task_b)
+            await wait_for(handler.started[2])
+            gate_a.set()
+            await ended(task_a)  # A releases with its own token: B's lock must survive
 
-        resp_c = await send(client, 'stale')
-        gate_b.set()
-        resp_b = await task_b
+            resp_c = await send(client, 'stale')
+            gate_b.set()
+            await ended(task_b)
+        finally:
+            # Should a step fail, A and B end here, or are cancelled: what they log as they release goes with the test,
+            # not with its teardown.
+            gate_a.set()
+            gate_b.set()
+            await asyncio.wait(tasks, timeout=STEP_TIMEOUT)
+            await stopped(*tasks)
 
-    assert resp_a.status_code == 503
+    assert task_a.result().status_code == 503
     assert is_in_progress(resp_c)
-    assert status(resp_b) == 'new'
+    assert status(task_b.result()) == 'new'
     assert handler.calls == 2
+    # A's release, with its token, found B's lock: it left it alone, and said so.
+    (key,) = storage._store  # where B stored its response, under the key of the lock
+    records = [(r.levelname, r.getMessage().partition(':')[0]) for r in caplog.records if r.name.startswith('idemptx')]
+    assert records == [('WARNING', f'Could not confirm the release of idempotency lock {key}')]
 
 
 @pytest.mark.asyncio
@@ -1458,9 +1483,22 @@ async def test_cancel_while_storing_non_json_response_follows_on_cache_error(on_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['returns', 'raises'])
-async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outcome):
-    inner = InMemoryBackend()
+async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(monkeypatch, outcome):
+    # The lock expires in the backend, and the lease in the decorator, on the clock of the test, which moves to the time
+    # of the next beat as each refresh returns: each beat comes when it is due, however long the machine stalls.
+    lock_ttl = 0.3  # a beat every 100ms of real time
+    clock = FakeClock()
+    leases = run_decorator_on_clock(monkeypatch, clock)
+    inner = ClockedMemoryBackend(clock)
     hooked = HookedBackend(inner)
+    refreshed = []
+
+    async def next_beat_comes(info):
+        (lease,) = (each for each in leases if each.token == info.kwargs['token'])
+        refreshed.append(info.result)
+        clock.advance(max(0.0, lease._next_beat - clock()))
+
+    hooked.after['refresh_lock'] = next_beat_comes
     started = threading.Event()
     release = threading.Event()
     calls = []
@@ -1474,16 +1512,17 @@ async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outco
                 raise HTTPException(status_code=503)
         return {'call': len(calls)}
 
-    async with client_for(build_sync_app(hooked, pay, lock_ttl=0.3)) as client:
+    async with client_for(build_sync_app(hooked, pay, lock_ttl=lock_ttl)) as client:
         task = asyncio.create_task(send(client, 'sync-cancel'))
         try:
             assert await asyncio.to_thread(started.wait, STEP_TIMEOUT)
             task.cancel()  # the worker thread cannot be interrupted: the endpoint keeps running
-            beats = hooked.counts['refresh_lock']
+            beats = len(refreshed)
             # Four more beats (lock_ttl / 3 apart) outlast a whole lock_ttl: only the heartbeat keeps the lock.
-            await wait_until(lambda: hooked.counts['refresh_lock'] >= beats + 4)
+            await wait_until(lambda: len(refreshed) >= beats + 4)
             retry_while_running = await send(client, 'sync-cancel')
-            assert not task.done()
+            assert not task.done() and len(calls) == 1
+            assert all(refreshed)  # each beat renewed the lock
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):

@@ -18,7 +18,6 @@ import pytest
 from fastapi import FastAPI, Request, Response
 from idemptx import coalesce, coalescing, idempotent, install_exception_handlers
 from idemptx import decorator as decorator_module
-from idemptx.backend import AsyncRedisBackend, RedisBackend
 from idemptx.backend.memory import InMemoryBackend
 from starlette.concurrency import run_in_threadpool
 
@@ -33,6 +32,7 @@ from tests.coalescing_helpers import (
     named,
     together,
 )
+from tests.conftest import BACKENDS
 from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for, wait_until
 from tests.locking_helpers import HookedBackend
 
@@ -101,11 +101,10 @@ async def test_requests_without_a_key_are_coalesced_without_any_lock_or_cache_op
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backend', [kind for kind in BACKENDS if kind != 'memory'], indirect=True)  # Redis only
 async def test_coalesce_on_redis_below_idempotent_claims_for_requests_without_a_key_only(
     backend, coalesced, monkeypatch
 ):
-    if not isinstance(backend, RedisBackend | AsyncRedisBackend):
-        pytest.skip('coalescing across processes needs Redis')
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
     storage = HookedBackend(backend)
     spy = type(backend)(backend.redis, prefix=f'{backend.prefix}coalesce-spy:')  # keys apart from those of storage

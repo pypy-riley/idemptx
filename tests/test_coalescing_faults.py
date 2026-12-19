@@ -83,12 +83,6 @@ def generous_op_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(coalescing, '_REDIS_OP_TIMEOUT', STEP_TIMEOUT)
 
 
-@pytest_asyncio.fixture
-async def abandoned_tasks_checked() -> Any:
-    yield
-    await wait_for_abandoned_tasks()
-
-
 # ------------------------------------------------------------------------------------------------ the breaker
 
 
@@ -794,10 +788,13 @@ def test_sync_call_that_returns_once_its_event_loop_has_closed_ends_its_thread_a
 
 @pytest_asyncio.fixture(params=REDIS_KINDS)
 async def shared(request: pytest.FixtureRequest, coalescing_state: Any) -> Any:
+    # Redis holds the script of every operation as the test starts, whatever a test before flushed: an operation that
+    # the test holds or follows is one command, EVALSHA. A test of what a missing script comes to flushes them itself.
     # What a flight sends once it closed, in the background, has ended before coalescing_state checks that no task is
     # left.
     made = Shared.of(request, request.param)
     try:
+        every_script_loaded(made)
         yield made
     finally:
         try:
