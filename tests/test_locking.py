@@ -13,17 +13,13 @@ import inspect
 import json
 import logging
 import math
-import os
 import re
-import shutil
-import socket
-import subprocess
 import threading
 import time
 import urllib.parse
 import uuid
 import weakref
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -36,60 +32,58 @@ import fakeredis
 import pytest
 import pytest_asyncio
 import redis
-import redis.asyncio as aioredis
 import redis.asyncio.retry
 import redis.backoff
 import redis.retry
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from httpx import ASGITransport, AsyncClient
 from idemptx import decorator as decorator_module
-from idemptx.backend.base import AsyncStorageBackend
 from idemptx.backend.memory import InMemoryBackend
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
-from idemptx.exceptions import ConflictRequestException, MissingKeyException, RequestInProgressException
+from idemptx.exceptions import RequestInProgressException
 from idemptx.responses import dump_response, load_response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.base import BaseHTTPMiddleware
 
-from tests.redis_compat import aclose_client, close_client, run_no_scripts
-
-# Upper bound for any single wait in a test. Only reached when a test is broken; never part of normal timing.
-STEP_TIMEOUT = 5
-
+from tests.helpers import STEP_TIMEOUT, client_for, ended, resolve, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.locking_helpers import (
+    ANYIO_CANCEL_SOURCES,
+    CANCEL_SOURCES,
+    DOCUMENTED_ACL_RULES,
+    FAKE_REDIS_KINDS,
+    REAL_REDIS_KINDS,
+    REAL_REDIS_PROTOCOLS,
+    REDIS_KINDS,
+    BlockingWork,
+    FakeClock,
+    Handler,
+    HookedBackend,
+    RecordLeaving,
+    ScopeCancel,
+    TaskCancel,
+    backend_of_kind,
+    build_app,
+    build_sync_app,
+    capture_leases,
+    force_expire_lock,
+    ignoring_cancellation,
+    install_test_handlers,
+    is_in_progress,
+    lock_seconds_left,
+    logged,
+    redis_acl_user,
+    run_decorator_on_clock,
+    running_heartbeats,
+    send,
+    status,
+    time_limits_run_out_on_demand,
+    watch_backend_calls,
+    write_waits_first,
+)
+from tests.redis_compat import close_client, run_no_scripts
 
 # --------------------------------------------------------------------------- helpers
-
-
-async def resolve(result):
-    if inspect.isawaitable(result):
-        return await result
-    return result
-
-
-async def wait_for(event: asyncio.Event) -> None:
-    await asyncio.wait_for(event.wait(), STEP_TIMEOUT)
-
-
-async def wait_until(condition) -> None:
-    """Waits until `condition()` holds (a state change, not a duration), failing after STEP_TIMEOUT."""
-    deadline = time.monotonic() + STEP_TIMEOUT
-    while not condition():
-        assert time.monotonic() < deadline, 'condition not reached'
-        await asyncio.sleep(0.001)
-
-
-class FakeClock:
-    def __init__(self, start: float = 1000.0):
-        self.now = start
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
 
 
 class ClockedMemoryBackend(InMemoryBackend):
@@ -103,233 +97,12 @@ class ClockedMemoryBackend(InMemoryBackend):
         return self.clock()
 
 
-class HookedBackend(AsyncStorageBackend):
-    """
-    Async wrapper around any backend that lets a test pause, observe or fail individual calls.
-
-    `before[name]` runs before delegating and may raise to fail the call; `after[name]` runs with the
-    result. Both receive a namespace with the method name, its 1-based call index, args, kwargs and result.
-    """
-
-    def __init__(self, inner):
-        self.inner = inner
-        self.before = {}
-        self.after = {}
-        self.counts = Counter()
-
-    async def _call(self, name, *args, **kwargs):
-        self.counts[name] += 1
-        info = SimpleNamespace(name=name, index=self.counts[name], args=args, kwargs=kwargs, result=None)
-        if name in self.before:
-            await self.before[name](info)
-        info.result = await resolve(getattr(self.inner, name)(*args, **kwargs))
-        if name in self.after:
-            await self.after[name](info)
-        return info.result
-
-    async def get(self, key):
-        return await self._call('get', key)
-
-    async def acquire_lock(self, key, ttl, token):
-        return await self._call('acquire_lock', key, ttl=ttl, token=token)
-
-    async def release_lock(self, key, token):
-        return await self._call('release_lock', key, token=token)
-
-    async def refresh_lock(self, key, ttl, token):
-        return await self._call('refresh_lock', key, ttl=ttl, token=token)
-
-    async def commit_result(self, key, value, ttl, token):
-        return await self._call('commit_result', key, value, ttl=ttl, token=token)
-
-
-class Handler:
-    """Endpoint body that counts executions and can block or fail a given (1-based) call."""
-
-    def __init__(self):
-        self.calls = 0
-        self.started = defaultdict(asyncio.Event)
-        self.gates = {}
-        self.errors = {}
-        self.responses = {}  # call number -> response to return instead of the default JSONResponse
-
-    def block(self, call_number: int) -> asyncio.Event:
-        self.gates[call_number] = asyncio.Event()
-        return self.gates[call_number]
-
-    async def __call__(self, request: Request):
-        self.calls += 1
-        number = self.calls
-        self.started[number].set()
-        if number in self.gates:
-            await wait_for(self.gates[number])
-        if number in self.errors:
-            raise self.errors[number]
-        return self.responses.get(number) or JSONResponse({'call': number})
-
-
-def install_test_handlers(app: FastAPI) -> None:
-    @app.exception_handler(MissingKeyException)
-    async def missing_key(request: Request, exc: MissingKeyException):
-        return JSONResponse(status_code=400, content={'error': 'missing_key'})
-
-    @app.exception_handler(ConflictRequestException)
-    async def conflict(request: Request, exc: ConflictRequestException):
-        return JSONResponse(status_code=409, content={'error': 'conflict'})
-
-    @app.exception_handler(RequestInProgressException)
-    async def in_progress(request: Request, exc: RequestInProgressException):
-        return JSONResponse(status_code=409, content={'error': 'in_progress'})
-
-
-def build_app(storage_backend, handler, *, paths=('/pay',), methods=('POST',), **options):
-    app = FastAPI()
-    install_test_handlers(app)
-
-    @idempotent(storage_backend=storage_backend, **options)
-    async def endpoint(request: Request):
-        return await handler(request)
-
-    for path in paths:
-        app.add_api_route(path, endpoint, methods=list(methods))
-    return app
-
-
-def client_for(app) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
-
-
-async def send(client: AsyncClient, key: str, *, path: str = '/pay', method: str = 'POST'):
-    return await client.request(method, path, json={'amount': 1}, headers={'Idempotency-Key': key})
-
-
-def status(response) -> str | None:
-    return response.headers.get('X-Idempotency-Status')
-
-
-def is_in_progress(response) -> bool:
-    return response.status_code == 409 and response.json() == {'error': 'in_progress'}
-
-
-def logged(caplog, text: str, *, with_traceback: bool = False) -> bool:
-    return any(text in r.getMessage() and (r.exc_info is not None or not with_traceback) for r in caplog.records)
-
-
 def logged_error_with_traceback(caplog, message: str) -> bool:
     """Whether `message`, the whole format string of the call, was logged as an error with the traceback."""
     return any(r.levelno == logging.ERROR and r.exc_info is not None and r.msg == message for r in caplog.records)
 
 
 # --------------------------------------------------------------------------- backends
-
-
-def connections_in_use(storage) -> int:
-    return len(storage.redis.connection_pool._in_use_connections)
-
-
-def _free_port() -> int:
-    try:
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            return sock.getsockname()[1]
-    except OSError as exc:  # e.g. EPERM in a sandbox that forbids binding sockets
-        pytest.skip(f'cannot bind a local port for redis-server: {exc}')
-
-
-@pytest.fixture(scope='module')
-def redis_server_url():
-    """
-    A real Redis, for what the tests do not leave to fakeredis: the scripts of @coalesce, the ACL, the script cache and
-    each protocol.
-
-    Uses IDEMPTX_TEST_REDIS_URL if set, else starts a throwaway redis-server; skips when neither is available.
-    """
-    url = os.environ.get('IDEMPTX_TEST_REDIS_URL')
-    if url:
-        yield url
-        return
-
-    binary = shutil.which('redis-server')
-    if binary is None:
-        pytest.skip('redis-server not installed, and IDEMPTX_TEST_REDIS_URL not set')
-
-    port = _free_port()
-    process = subprocess.Popen(
-        [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    client = redis.Redis(host='127.0.0.1', port=port)
-    deadline = time.monotonic() + STEP_TIMEOUT
-    try:
-        while True:
-            try:
-                client.ping()
-                break
-            except redis.ConnectionError:
-                if process.poll() is not None or time.monotonic() > deadline:
-                    pytest.skip('could not start redis-server')
-                time.sleep(0.05)
-        yield f'redis://127.0.0.1:{port}/0'
-    finally:
-        close_client(client)
-        process.terminate()
-        process.wait(STEP_TIMEOUT)
-
-
-@contextlib.asynccontextmanager
-async def backend_of_kind(request, kind: str, *, url: str | None = None, prefix: str | None = None, **client_options):
-    """
-    A fresh backend: 'memory', 'fakeredis', 'fakeredis-async', 'real-redis' or 'real-redis-async'.
-
-    `client_options` are passed to the Redis client, e.g. decode_responses=True for replies as str instead of bytes.
-    The real-Redis kinds connect to `url` if given, else to the redis_server_url fixture's server, and use `prefix`
-    if given, else a new one; their keys are deleted afterwards.
-    """
-    if kind == 'memory':
-        yield InMemoryBackend()
-    elif kind == 'fakeredis':
-        yield RedisBackend(fakeredis.FakeRedis(**client_options))
-    elif kind == 'fakeredis-async':
-        yield AsyncRedisBackend(fakeredis.aioredis.FakeRedis(**client_options))
-    else:
-        server_url = request.getfixturevalue('redis_server_url')
-        prefix = prefix or f'idemptx-test:{uuid.uuid4().hex}:'
-        try:
-            if kind == 'real-redis':
-                client = redis.Redis.from_url(url or server_url, **client_options)
-                try:
-                    yield RedisBackend(client, prefix=prefix)
-                finally:
-                    close_client(client)
-            else:
-                client = aioredis.Redis.from_url(url or server_url, **client_options)
-                try:
-                    yield AsyncRedisBackend(client, prefix=prefix)
-                finally:
-                    await aclose_client(client)
-        finally:
-            # Delete this test's keys, like conftest.py does. That keeps the keys of other tests out of the way,
-            # but does not make a shared server safe to use: some tests change the whole server (SCRIPT FLUSH,
-            # ACL users), so IDEMPTX_TEST_REDIS_URL must point at a Redis meant for testing only.
-            cleanup_client = redis.Redis.from_url(server_url)
-            try:
-                for key in cleanup_client.scan_iter(match=f'{prefix}*'):
-                    cleanup_client.delete(key)
-            finally:
-                close_client(cleanup_client)
-
-
-# The protocols the backend contract tests speak to a real Redis, as far as the installed redis-py supports them:
-# redis-py 4 only speaks RESP2; redis-py 5 adds `protocol` (RESP2 stays the default until redis-py 8 switches to
-# RESP3), and redis-py 8 adds the unified reply shapes of `legacy_responses=False`.
-_CLIENT_PARAMETERS = inspect.signature(redis.Redis.__init__).parameters
-if 'protocol' in _CLIENT_PARAMETERS:
-    REAL_REDIS_PROTOCOLS = {'resp2': {'protocol': 2}, 'resp3': {'protocol': 3}}
-    if 'legacy_responses' in _CLIENT_PARAMETERS:
-        REAL_REDIS_PROTOCOLS['resp3-unified'] = {'protocol': 3, 'legacy_responses': False}
-else:
-    REAL_REDIS_PROTOCOLS = {'resp2': {}}
 
 
 def redis_backend_params() -> list:
@@ -358,21 +131,6 @@ async def redis_lock_backend(request):
     kind, client_options = request.param
     async with backend_of_kind(request, kind, **client_options) as storage:
         yield storage
-
-
-async def force_expire_lock(storage, key: str) -> None:
-    """Make the lock on `key` disappear exactly as if its TTL had run out."""
-    if isinstance(storage, InMemoryBackend):
-        del storage._locks[key]
-    else:
-        await resolve(storage.redis.delete(storage._lock_key(key)))
-
-
-async def lock_seconds_left(storage, key: str) -> float:
-    """How long the lock on `key` has left before it expires, as the backend sees it."""
-    if isinstance(storage, InMemoryBackend):
-        return storage._locks[key][0] - storage._now()
-    return await resolve(storage.redis.pttl(storage._lock_key(key))) / 1000
 
 
 def lose_acquire_reply_and_retry(storage) -> list:
@@ -1088,10 +846,6 @@ async def test_cache_write_failure_still_returns_response_when_holding_lock_fail
 # --------------------------------------------------------------------------- cancellation
 
 
-def running_heartbeats() -> list:
-    return [t for t in asyncio.all_tasks() if t.get_name().startswith('idemptx-heartbeat') and not t.done()]
-
-
 async def cancel_and_wait(task: asyncio.Task) -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1102,131 +856,10 @@ async def _block_forever(info):
     await asyncio.Event().wait()
 
 
-# How a request gets cancelled while its endpoint runs. The server cancels the request's task once (e.g. when it shuts
-# down), while an anyio cancel scope cancels it again at every await for as long as it is inside that scope. Each
-# source wraps the app, cancels the first request it sees, waits until the cancellation is on its way (`issued()`),
-# then checks how that request ended for its client.
-
-
-class CancelScopeTimeout:
-    """
-    A pure ASGI request-timeout middleware built on an anyio cancel scope, like one that runs the app in
-    `anyio.move_on_after(timeout)`, answering 504 when the scope caught its own cancellation. `expire()` stands for
-    the timeout of the first request expiring. A cancellation that escapes the scope reaches the client.
-    """
-
-    def __init__(self, app):
-        self.app = app
-        self.scopes = []
-
-    def expire(self) -> None:
-        self.scopes[0].cancel()
-
-    async def __call__(self, scope, receive, send):
-        with anyio.CancelScope() as cancel_scope:
-            self.scopes.append(cancel_scope)
-            await self.app(scope, receive, send)
-        # anyio 3 has no cancelled_caught: there, the scope swallows any CancelledError once cancel() was called.
-        if getattr(cancel_scope, 'cancelled_caught', cancel_scope.cancel_called):
-            await send({'type': 'http.response.start', 'status': 504, 'headers': []})
-            await send({'type': 'http.response.body', 'body': b''})
-
-
-class TaskCancel:
-    """The server cancels the request's task, once."""
-
-    message = 'cancelled by the server'
-
-    def install(self, app):
-        return app
-
-    def cancel(self, task: asyncio.Task) -> None:
-        task.cancel(self.message)
-
-    async def issued(self) -> None:
-        pass
-
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-
-class ScopeCancel:
-    """A timeout middleware's anyio cancel scope (CancelScopeTimeout) cancels the request."""
-
-    def install(self, app):
-        self.middleware = CancelScopeTimeout(app)
-        return self.middleware
-
-    def cancel(self, task: asyncio.Task) -> None:
-        self.middleware.expire()
-
-    async def issued(self) -> None:
-        pass
-
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        assert (await task).status_code == 504
-
-
-class CallNextGiveUp:
-    """
-    A BaseHTTPMiddleware whose dispatch gives up on call_next and raises TimeoutError, as
-    `await asyncio.wait_for(call_next(request), timeout)` does when its timeout expires: Starlette then cancels the task
-    that runs the app through an anyio task group. Only the first request times out, when `cancel()` is called.
-    """
-
-    def install(self, app):
-        timed_out = self.timed_out = asyncio.Event()
-        gave_up = self.gave_up = asyncio.Event()
-        requests = []
-
-        class GiveUpOnCallNext(BaseHTTPMiddleware):
-            async def dispatch(self, request, call_next):
-                requests.append(request)
-                if len(requests) > 1:
-                    return await call_next(request)
-                response = asyncio.ensure_future(call_next(request))
-                await timed_out.wait()
-                response.cancel()
-                # Starlette's task group cancels the app's task as this exception reaches it, before it next waits.
-                gave_up.set()
-                raise TimeoutError
-
-        app.add_middleware(GiveUpOnCallNext)
-        return app
-
-    def cancel(self, task: asyncio.Task) -> None:
-        self.timed_out.set()
-
-    async def issued(self) -> None:
-        await wait_for(self.gave_up)
-
-    async def ended_cancelled(self, task: asyncio.Task) -> None:
-        with pytest.raises(TimeoutError):  # re-raised by Starlette's ServerErrorMiddleware after its 500
-            await task
-
-
-CANCEL_SOURCES = {'task-cancel': TaskCancel, 'cancel-scope': ScopeCancel, 'base-http-middleware': CallNextGiveUp}
-ANYIO_CANCEL_SOURCES = ['cancel-scope', 'base-http-middleware']
 # The response that the client of a request cancelled while its lock is settled gets, besides its cancellation (see
 # ended_cancelled): the timeout middleware's 504, or the 500 that ServerErrorMiddleware sends for the TimeoutError of
 # BaseHTTPMiddleware.
 RESPONSES_OF_A_CANCELLED_REQUEST = {'task-cancel': [], 'cancel-scope': [504], 'base-http-middleware': [500]}
-
-
-class RecordLeaving:
-    """A pure ASGI middleware that records the exception that leaves the app inside it, the same object."""
-
-    def __init__(self, app, leaving: list):
-        self.app = app
-        self.leaving = leaving
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await self.app(scope, receive, send)
-        except BaseException as exc:
-            self.leaving.append(exc)
-            raise
 
 
 def recording_statuses(app, statuses: list):
@@ -1241,58 +874,6 @@ def recording_statuses(app, statuses: list):
         await app(scope, receive, record)
 
     return recorded
-
-
-def ignoring_cancellation(
-    cancelled: asyncio.Event,
-    finish: asyncio.Event,
-    *,
-    then_complete: bool = False,
-    entered: Callable[[], object] | None = None,
-):
-    """
-    A HookedBackend hook that holds the first call it sees until `finish` is set, even once it is cancelled, as a
-    backend client that cleans up after a cancellation can: it calls `entered()`, if given, once the call is in
-    progress, and sets `cancelled` when it is cancelled. Then the call raises the cancellation, or, with
-    `then_complete`, goes through as if it had not been cancelled.
-    """
-
-    async def hook(info):
-        if info.index != 1:
-            return
-        if entered is not None:
-            entered()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.set()
-            await finish.wait()
-            if not then_complete:
-                raise
-
-    return hook
-
-
-def time_limits_run_out_on_demand(monkeypatch) -> Callable[[], None]:
-    """
-    Makes the time limits of the steps that end a request (_CLEANUP_TIMEOUT, see _wait_shielded) run out when the
-    returned function is called, never on their own, however slowly the machine runs: the decorator measures time with
-    a FakeClock that stands still until then (its only other use of time.monotonic is the deadline of wait_timeout,
-    which the tests that use this leave at 0). Meanwhile, a request that waits for such a step checks the clock again
-    every _CLEANUP_TIMEOUT seconds, made short here. Call the function in a `finally` as well: a request still waiting
-    when the test fails then stops waiting.
-    """
-    monkeypatch.setattr(decorator_module, '_CLEANUP_TIMEOUT', 0.05)
-    clock = FakeClock()
-    monkeypatch.setattr(decorator_module, 'time', SimpleNamespace(monotonic=clock))
-    return partial(clock.advance, decorator_module._CLEANUP_TIMEOUT)
-
-
-async def wait_for_abandoned_tasks() -> None:
-    """Waits until the tasks that requests stopped waiting for have finished, and checks that none is left."""
-    if decorator_module._abandoned_tasks:
-        await asyncio.wait(set(decorator_module._abandoned_tasks), timeout=STEP_TIMEOUT)
-    assert decorator_module._abandoned_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -1655,13 +1236,6 @@ async def test_cancel_while_storing_non_json_response_follows_on_cache_error(on_
 # --------------------------------------------------------------------------- plain-function endpoints
 
 
-def build_sync_app(storage_backend, endpoint, **options) -> FastAPI:
-    app = FastAPI()
-    install_test_handlers(app)
-    app.add_api_route('/pay', idempotent(storage_backend=storage_backend, **options)(endpoint), methods=['POST'])
-    return app
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['returns', 'raises'])
 async def test_cancelled_sync_endpoint_keeps_lock_until_its_thread_returns(outcome):
@@ -1748,31 +1322,6 @@ async def test_sync_endpoint_cancelled_before_its_thread_starts_never_runs(sourc
     assert len(calls) == 1  # the cancelled request never ran the endpoint
 
 
-async def ended(task: asyncio.Task) -> None:
-    """Waits until `task` is done, without cancelling it if that takes too long (unlike asyncio.wait_for)."""
-    await asyncio.wait({task}, timeout=STEP_TIMEOUT)
-    assert task.done(), 'the request never ended'
-
-
-class BlockingWork:
-    """Blocking work that counts its runs and holds the first one until `release` is set, then returns or fails."""
-
-    def __init__(self, *, fails: bool = False):
-        self.calls = 0
-        self.started = threading.Event()
-        self.release = threading.Event()
-        self.fails = fails
-
-    def __call__(self) -> int:
-        self.calls += 1
-        if self.calls == 1:
-            self.started.set()
-            self.release.wait(STEP_TIMEOUT)
-            if self.fails:
-                raise HTTPException(status_code=503)
-        return self.calls
-
-
 def build_work_app(storage_backend, work: BlockingWork, *, endpoint: str, **options) -> FastAPI:
     """
     An app whose endpoint does `work`: a plain `def` endpoint in its worker thread, or an `async def` one that hands
@@ -1789,26 +1338,6 @@ def build_work_app(storage_backend, work: BlockingWork, *, endpoint: str, **opti
             return {'call': await run_in_threadpool(work)}
 
     return build_sync_app(storage_backend, pay, **options)
-
-
-def write_waits_first(storage):
-    """
-    `storage`, with its writes made to wait for the event loop once before they go out, if it is an async backend.
-
-    On an open connection, an async Redis client sends a write before it first waits, for the reply: a cancellation
-    that arrives then cannot keep the write from being stored, although the request never learns that it was. When the
-    client first has to open a connection, it waits before sending, and a cancellation then keeps the write from going
-    out. Sync backends wait for a worker thread before every call anyway.
-    """
-    if not isinstance(storage, AsyncStorageBackend):
-        return storage
-    hooked = HookedBackend(storage)
-
-    async def wait_once(info):
-        await asyncio.sleep(0)
-
-    hooked.before['commit_result'] = wait_once
-    return hooked
 
 
 async def cancel_while_work_runs(app, cancel, work: BlockingWork, key: str) -> SimpleNamespace:
@@ -3165,27 +2694,6 @@ async def test_response_rendered_after_the_request_stopped_waiting_is_not_stored
     assert work.calls == 1
 
 
-def capture_leases(monkeypatch, **lease_options) -> list:
-    """Records every lease the decorator creates, constructed with `lease_options` added (e.g. a fake clock)."""
-    leases = []
-
-    class RecordedLease(decorator_module._Lease):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs, **lease_options)
-            leases.append(self)
-
-    monkeypatch.setattr(decorator_module, '_Lease', RecordedLease)
-    return leases
-
-
-def run_decorator_on_clock(monkeypatch, clock: FakeClock) -> list:
-    """Makes the decorator measure all time (leases, wait deadlines) with `clock`; returns the leases it creates."""
-    monkeypatch.setattr(decorator_module, 'time', SimpleNamespace(monotonic=clock))
-    replay_or_acquire = partial(decorator_module._replay_or_acquire_lock, clock=clock)
-    monkeypatch.setattr(decorator_module, '_replay_or_acquire_lock', replay_or_acquire)
-    return capture_leases(monkeypatch, clock=clock)
-
-
 @contextlib.asynccontextmanager
 async def one_busy_endpoint_thread():
     """
@@ -3631,8 +3139,6 @@ async def test_failed_lock_cleanup_is_logged_as_an_error_with_its_traceback_and_
 # --------------------------------------------------------------------------- 7. Redis-specific behaviour
 
 
-REDIS_KINDS = ['fakeredis', 'fakeredis-async', 'real-redis', 'real-redis-async']
-FAKE_REDIS_KINDS, REAL_REDIS_KINDS = REDIS_KINDS[:2], REDIS_KINDS[2:]
 LOCK_OPERATIONS = {
     'acquire': lambda storage: storage.acquire_lock('k', ttl=10, token='a'),
     'release': lambda storage: storage.release_lock('k', token='a'),
@@ -3716,21 +3222,6 @@ async def test_error_inside_a_lock_script_raises(request, kind, operation):
         assert await resolve(storage.redis.hgetall(lock_key)) == {b'owner': b'a'}
 
 
-@contextlib.contextmanager
-def redis_acl_user(server_url: str, *rules: str):
-    """The URL of a new ACL user of the test server with only the given ACL rules. The user is deleted afterwards."""
-    username, password = f'idemptx-test-{uuid.uuid4().hex}', uuid.uuid4().hex
-    admin = redis.Redis.from_url(server_url)
-    try:
-        admin.execute_command('ACL', 'SETUSER', username, 'on', f'>{password}', *rules)
-        url = urllib.parse.urlsplit(server_url)
-        host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
-        yield url._replace(netloc=f'{username}:{password}@{host}:{url.port or 6379}').geturl()
-    finally:
-        admin.execute_command('ACL', 'DELUSER', username)
-        close_client(admin)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', REAL_REDIS_KINDS)
 async def test_lock_scripts_denied_by_acl_raise(request, redis_server_url, kind):
@@ -3747,9 +3238,6 @@ async def test_lock_scripts_denied_by_acl_raise(request, redis_server_url, kind)
             assert await resolve(storage.get('k')) is None
 
 
-# The permissions docs/redis-compatibility.md lists under "ACL permissions", besides the key pattern: the commands the
-# backends run, directly or inside their Lua scripts (Redis checks those against the user's ACL too).
-DOCUMENTED_ACL_RULES = ('+get', '+set', '+del', '+pexpire', '+exists', '+evalsha', '+script|load')
 # Where it lists them: the rules of its `ACL SETUSER` example.
 DOCS_ACL_SETUSER = re.compile(r'^ *ACL SETUSER \S+ (.*)$', re.MULTILINE)
 
@@ -3864,16 +3352,7 @@ async def test_stalled_sync_backend_call_does_not_stop_other_heartbeats():
 
 def record_calling_threads(storage) -> list:
     threads = []
-    for name in ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result'):
-        method = getattr(storage, name, None)
-        if method is None:
-            continue
-
-        def recording(*args, _method=method, **kwargs):
-            threads.append(threading.get_ident())
-            return _method(*args, **kwargs)
-
-        setattr(storage, name, recording)
+    watch_backend_calls(storage, lambda name, key: threads.append(threading.get_ident()))
     return threads
 
 

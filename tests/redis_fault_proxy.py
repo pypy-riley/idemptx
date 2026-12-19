@@ -23,7 +23,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from typing import Any, cast
 
-from tests.test_locking import STEP_TIMEOUT
+from tests.helpers import STEP_TIMEOUT
 
 Command = list[bytes]
 

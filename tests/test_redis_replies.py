@@ -21,29 +21,25 @@ import redis.asyncio as aioredis
 from idemptx import decorator as decorator_module
 from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 
-from tests.redis_compat import aclose_client, close_client
-from tests.test_locking import (  # noqa: F401 (redis_server_url: a fixture of the tests)
+from tests.helpers import STEP_TIMEOUT, client_for, resolve, wait_for
+from tests.locking_helpers import (
     REAL_REDIS_PROTOCOLS,
     REDIS_KINDS,
-    STEP_TIMEOUT,
     FakeClock,
     Handler,
     HookedBackend,
     backend_of_kind,
     build_app,
-    client_for,
     connections_in_use,
     force_expire_lock,
     is_in_progress,
     lock_seconds_left,
     logged,
-    redis_server_url,
-    resolve,
     run_decorator_on_clock,
     send,
     status,
-    wait_for,
 )
+from tests.redis_compat import aclose_client, close_client
 
 TOKEN = 'secret-token'
 ECHOED = [b'SET', b'secret-key', b'secret-token']

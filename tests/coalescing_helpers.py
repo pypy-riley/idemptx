@@ -20,7 +20,7 @@ from httpx import Response
 from idemptx import coalesce
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from tests.test_locking import STEP_TIMEOUT, wait_for, wait_for_abandoned_tasks, wait_until
+from tests.helpers import STEP_TIMEOUT, wait_for, wait_for_abandoned_tasks, wait_until
 
 # The name of the request that the current task sends, which the endpoint, the cancel sources and the hooks read: a
 # task copies the context it is created in, and so do the tasks and threads that run its request.

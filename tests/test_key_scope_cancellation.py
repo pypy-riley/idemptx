@@ -9,7 +9,7 @@ handed to the event loop's exception handler. A cancellation while the endpoint 
 the request's scope: without key_scope, the response is stored under the key that 0.3.1 uses. A plain-function key_scope
 keeps its worker thread until it returns, with threads of its own, handed out first come, first served.
 
-Races are ordered with events, never with sleeps (see tests/test_locking.py, whose cancel sources these tests use).
+Races are ordered with events, never with sleeps (see tests/locking_helpers.py, whose cancel sources these tests use).
 """
 
 import asyncio
@@ -30,20 +30,16 @@ from idemptx import decorator as decorator_module
 from idemptx.backend.memory import InMemoryBackend
 from starlette.concurrency import run_in_threadpool
 
-from tests.test_locking import (
+from tests.helpers import STEP_TIMEOUT, client_for, ended, wait_for_abandoned_tasks, wait_until
+from tests.locking_helpers import (
     ANYIO_CANCEL_SOURCES,
     CANCEL_SOURCES,
-    STEP_TIMEOUT,
     BlockingWork,
     HookedBackend,
     build_sync_app,
-    client_for,
-    ended,
     is_in_progress,
     running_heartbeats,
     status,
-    wait_for_abandoned_tasks,
-    wait_until,
     write_waits_first,
 )
 
@@ -55,8 +51,8 @@ def scope_of_user(request: Request) -> str:
     return f'user-v1:{request.headers["x-user"]}'
 
 
-async def send_as(client: AsyncClient, user: str, key: str = KEY):
-    return await client.post('/pay', headers={'Idempotency-Key': key, 'X-User': user})
+async def send_as(client: AsyncClient, user: str):
+    return await client.post('/pay', headers={'Idempotency-Key': KEY, 'X-User': user})
 
 
 async def stored(storage, key: str, scope: str | None):

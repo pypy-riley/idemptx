@@ -18,8 +18,8 @@ import redis
 
 from tests.coalescing_process_child import serve
 from tests.conftest import REDIS_URL
+from tests.helpers import STEP_TIMEOUT
 from tests.redis_compat import close_client
-from tests.test_locking import STEP_TIMEOUT, redis_server_url  # noqa: F401 (a fixture of the tests)
 
 pytestmark = pytest.mark.skipif(not REDIS_URL, reason='needs a real Redis server (IDEMPTX_TEST_REDIS_URL)')
 

@@ -9,19 +9,18 @@ None, idemptx must keep using exactly these keys.
 
 import asyncio
 import hashlib
-import inspect
 import json
 from collections import Counter
 
 import fakeredis
 import pytest
 from fastapi import FastAPI, Request, Response
-from httpx import ASGITransport, AsyncClient
 from idemptx import decorator as decorator_module
 from idemptx import idempotent, install_exception_handlers
 from idemptx.backend import AsyncRedisBackend, RedisBackend
 
-STEP_TIMEOUT = 5
+from tests.helpers import STEP_TIMEOUT, client_for, resolve
+from tests.locking_helpers import spy_on
 
 # (method, path, Idempotency-Key, the bytes 0.3.0 hashed, the SHA-256 digest 0.3.0 passed to the backend)
 LEGACY_KEYS = [
@@ -92,42 +91,10 @@ LEGACY_V2_BODY = b'{"order_id":"o-1","charged":1999}'
 
 # @idempotent options that must leave the keys as they were in 0.3.0.
 UNSCOPED_OPTIONS = pytest.mark.parametrize('options', [{}, {'key_scope': None}], ids=['no-key-scope', 'key-scope-none'])
-BACKEND_METHODS = ('get', 'acquire_lock', 'release_lock', 'refresh_lock', 'commit_result')
-
-
-def spy_on(storage) -> list[tuple[str, str]]:
-    """Records (method, key) for every call idemptx makes to `storage`, keeping each method sync or async."""
-    calls: list[tuple[str, str]] = []
-    for name in BACKEND_METHODS:
-        method = getattr(storage, name)
-        if inspect.iscoroutinefunction(method):
-
-            async def recorded(key, *args, _name=name, _method=method, **kwargs):
-                calls.append((_name, key))
-                return await _method(key, *args, **kwargs)
-
-        else:
-
-            def recorded(key, *args, _name=name, _method=method, **kwargs):
-                calls.append((_name, key))
-                return _method(key, *args, **kwargs)
-
-        setattr(storage, name, recorded)
-    return calls
-
-
-def client_for(app: FastAPI) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=app), base_url='http://test')
 
 
 def raw_redis_client(storage):
     return getattr(storage, 'redis', None)
-
-
-async def resolve(result):
-    if inspect.isawaitable(result):
-        return await result
-    return result
 
 
 @pytest.mark.parametrize(('method', 'path', 'key', 'material', 'digest'), LEGACY_KEYS)

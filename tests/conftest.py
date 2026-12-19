@@ -1,6 +1,10 @@
 import asyncio
 import gc
 import os
+import shutil
+import socket
+import subprocess
+import time
 import uuid
 import warnings
 from collections import Counter
@@ -22,6 +26,7 @@ from idemptx.backend.redis import AsyncRedisBackend, RedisBackend
 from idemptx.decorator import idempotent
 from idemptx.exceptions import install_exception_handlers
 
+from tests.helpers import STEP_TIMEOUT
 from tests.redis_compat import aclose_client, close_client
 
 # Set IDEMPTX_TEST_REDIS_URL (e.g. redis://127.0.0.1:6379/0) to also run every backend test against a real
@@ -114,6 +119,55 @@ async def backend(request):
                     cleanup_client.delete(key)
             finally:
                 close_client(cleanup_client)
+
+
+def _free_port() -> int:
+    try:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            return sock.getsockname()[1]
+    except OSError as exc:  # e.g. EPERM in a sandbox that forbids binding sockets
+        pytest.skip(f'cannot bind a local port for redis-server: {exc}')
+
+
+@pytest.fixture(scope='module')
+def redis_server_url():
+    """
+    A real Redis, for what the tests do not leave to fakeredis: the scripts of @coalesce, the ACL, the script cache and
+    each protocol.
+
+    Uses IDEMPTX_TEST_REDIS_URL if set, else starts a throwaway redis-server; skips when neither is available.
+    """
+    if REDIS_URL:
+        yield REDIS_URL
+        return
+
+    binary = shutil.which('redis-server')
+    if binary is None:
+        pytest.skip('redis-server not installed, and IDEMPTX_TEST_REDIS_URL not set')
+
+    port = _free_port()
+    process = subprocess.Popen(
+        [binary, '--port', str(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    client = redis.Redis(host='127.0.0.1', port=port)
+    deadline = time.monotonic() + STEP_TIMEOUT
+    try:
+        while True:
+            try:
+                client.ping()
+                break
+            except redis.ConnectionError:
+                if process.poll() is not None or time.monotonic() > deadline:
+                    pytest.skip('could not start redis-server')
+                time.sleep(0.05)
+        yield f'redis://127.0.0.1:{port}/0'
+    finally:
+        close_client(client)
+        process.terminate()
+        process.wait(STEP_TIMEOUT)
 
 
 @pytest.fixture
