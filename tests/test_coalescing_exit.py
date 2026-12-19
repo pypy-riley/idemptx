@@ -11,15 +11,12 @@ Redis keys.
 """
 
 import contextlib
+import functools
 import json
-import os
-import queue
 import select
 import signal
 import subprocess
-import sys
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -28,104 +25,39 @@ from typing import Any
 import pytest
 import redis
 
+from tests import process_helpers
 from tests.helpers import STEP_TIMEOUT
+from tests.process_helpers import CHILD_TIMEOUT
 from tests.redis_compat import close_client
 
-# How long a process may take in all, from its start to its exit, on a machine that may be busy.
-EXIT_TIMEOUT = 30.0
 SOURCES = ['asyncio-run', 'cancel-scope', 'base-http-middleware']
 
 
-class Child:
+class Child(process_helpers.Child):
     """
-    The process, what it reported so far, and the Redis that it uses, with a key prefix of the test's own. It starts
-    with `start`, so that `close` can be due before it does: whatever fails from then on, the process is ended.
+    tests/coalescing_exit_child.py in a process of its own (see process_helpers.Child), and the Redis that it uses, with
+    a key prefix of the test's own, whose keys `close` deletes once the process has ended.
     """
 
     def __init__(self, url: str, directory: Path, **spec: Any) -> None:
-        self.deadline = time.monotonic() + EXIT_TIMEOUT
         self.prefix = f'idemptx-test:{uuid.uuid4().hex}:'
         self.admin = redis.Redis.from_url(url, socket_timeout=STEP_TIMEOUT)
-        self.events: list[dict[str, Any]] = []
-        self.errors = directory / f'{uuid.uuid4().hex}.stderr'
-        self.lines: queue.Queue[bytes | None] = queue.Queue()
-        self.process: subprocess.Popen[bytes] | None = None
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.spec = {
-            'url': url,
-            'prefix': self.prefix,
+        defaults = {
             'client': 'sync',
             'op': 'release',
             'endpoint': 'async',
             'source': 'asyncio-run',
             'loop': 'main-thread',
             'unknown_script': False,
-            **spec,
         }
-
-    def start(self) -> None:
-        with self.errors.open('wb') as errors:
-            self.process = subprocess.Popen(
-                [sys.executable, '-m', 'tests.coalescing_exit_child', json.dumps(self.spec)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                cwd=Path(__file__).parent.parent,
-                env={**os.environ, 'PYTHONPATH': os.pathsep.join(filter(None, sys.path))},
-            )
-        self.reader.start()
-
-    def _read(self) -> None:
-        assert self.process.stdout is not None
-        for line in self.process.stdout:
-            self.lines.put(line)
-        self.lines.put(None)
-
-    def names(self) -> list[str]:
-        return [found['event'] for found in self.events]
-
-    def until(self, event: str | None) -> dict[str, Any]:
-        """Reads what the process reports up to `event`, and returns it; with None, up to the end of its output."""
-        while True:
-            try:
-                line = self.lines.get(timeout=max(0.0, self.deadline - time.monotonic()))
-            except queue.Empty:
-                self.fail(f'no {event or "end"} in {EXIT_TIMEOUT}s')
-            if line is None:
-                if event is None:
-                    return {}
-                self.fail(f'ended without {event}')
-            self.events.append(json.loads(line))
-            if self.events[-1]['event'] == event:
-                return self.events[-1]
-
-    def let_go(self) -> None:
-        """Lets the operation that the process holds return."""
-        assert self.process.stdin is not None
-        self.process.stdin.write(b'\n')
-        self.process.stdin.flush()
+        super().__init__(
+            'tests.coalescing_exit_child', directory, {'url': url, 'prefix': self.prefix, **defaults, **spec}
+        )
 
     def exits(self) -> None:
         """Checks that the process exits by itself, with 0, after the functions that Python calls at its exit."""
         self.until('atexit')
-        self.until(None)
-        try:
-            code = self.process.wait(max(0.0, self.deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            self.fail(f'no exit in {EXIT_TIMEOUT}s')
-        errors = self.errors.read_text()
-        if code != 0 or 'Exception in thread' in errors or 'never retrieved' in errors:
-            self.fail(f'exit code {code}')
-
-    def fail(self, why: str) -> Any:
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGABRT)  # faulthandler writes the stack of each thread
-            try:
-                self.process.wait(STEP_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        pytest.fail(f'{why}; reported: {self.events}; standard error:\n{self.errors.read_text()}', pytrace=False)
+        super().exits()
 
     def keys(self) -> set[str]:
         """What the process left in Redis, by what follows the digest: 'active' is the claim of a run."""
@@ -133,15 +65,7 @@ class Child:
 
     def close(self) -> None:
         try:
-            if self.process is not None:
-                if self.process.poll() is None:
-                    self.process.kill()
-                self.process.wait()
-                if self.reader.ident is not None:  # it was started
-                    self.reader.join(STEP_TIMEOUT)
-                for pipe in (self.process.stdin, self.process.stdout):
-                    assert pipe is not None
-                    pipe.close()
+            super().close()
         finally:
             try:
                 for name in self.admin.scan_iter(f'{self.prefix}*'):
@@ -150,21 +74,9 @@ class Child:
                 close_client(self.admin)
 
 
-@contextlib.contextmanager
-def children(url: str, directory: Path) -> Iterator[Callable[..., Child]]:
-    """Starts processes, and ends each of them, whatever went wrong."""
-    made: list[Child] = []
-
-    def start(**spec: Any) -> Child:
-        made.append(Child(url, directory, **spec))
-        made[-1].start()
-        return made[-1]
-
-    try:
-        yield start
-    finally:
-        for each in made:
-            each.close()
+def children(url: str, directory: Path) -> contextlib.AbstractContextManager[Callable[..., Child]]:
+    """Starts processes, `start(**spec)`, and ends each of them, whatever went wrong."""
+    return process_helpers.children(functools.partial(Child, url, directory))
 
 
 @pytest.fixture
@@ -276,7 +188,7 @@ def test_process_that_cannot_be_read_from_is_ended_and_leaves_no_key(
                 patched.setattr(threading.Thread, 'start', refused)
                 start(op='claim')
             (process,) = made
-            assert select.select([process.stdout], [], [], EXIT_TIMEOUT)[0]
+            assert select.select([process.stdout], [], [], CHILD_TIMEOUT)[0]
             assert json.loads(process.stdout.readline())['event'] == 'held'  # it has claimed its run
             pattern = json.loads(process.args[-1])['prefix'] + '*'
             assert process.poll() is None and len(list(admin.scan_iter(pattern))) == 2
@@ -286,5 +198,5 @@ def test_process_that_cannot_be_read_from_is_ended_and_leaves_no_key(
         for process in made:
             if process.poll() is None:
                 process.kill()
-                process.wait()
+                process.wait(STEP_TIMEOUT)
         close_client(admin)

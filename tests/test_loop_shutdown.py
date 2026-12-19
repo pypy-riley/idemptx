@@ -33,7 +33,6 @@ from tests.helpers import STEP_TIMEOUT
 from tests.locking_helpers import FIRST_REQUEST_CANCEL_SOURCES, FakeClock, logged, time_limits_run_out_on_demand
 from tests.loop_shutdown_helpers import (
     BEAT,
-    CHILD_TIMEOUT,
     KINDS,
     LOCK_TTL,
     Child,
@@ -45,6 +44,7 @@ from tests.loop_shutdown_helpers import (
     Storage,
     children,
 )
+from tests.process_helpers import CHILD_TIMEOUT
 
 IN_PROGRESS = (409, None, {'error': 'in_progress'})
 # A backend whose calls run in worker threads, and one whose calls run on the event loop.
