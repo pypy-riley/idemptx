@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> 一个轻量、后端可插拔的 FastAPI 幂等性（idempotency）装饰器，专为支付和需要安全重试的 API 设计。
+> FastAPI 的幂等键（idempotency key）与请求合并（request coalescing）：`@idempotent` 把写操作（例如支付）已存储的响应，重放给带有相同 `Idempotency-Key` 的重试；`@coalesce` 则让并发的相同 `GET` 请求共用端点的一次执行。
 
-支持使用 Redis 作为后端，实现去重、分布式锁和响应缓存。
+两者都可以使用 Redis 作为后端，服务器须能执行 Lua 脚本：`@idempotent` 把它的锁和缓存的响应存放在 Redis 中，`@coalesce` 则通过 Redis 跨工作进程和 pod 合并请求。没有 Redis，或 Redis 失败时，`@coalesce` 会在每个工作进程内合并。
 
 ---
 
 ## ✨ 功能特性
 
 - ✅ 开箱即用地支持 `Idempotency-Key` 请求头
+- 🤝 可选的 `@coalesce`，让没有 `Idempotency-Key` 的并发相同 `GET` 请求共用端点的一次执行，可以在每个工作进程内，也可以通过能执行 Lua 脚本的 Redis 跨工作进程和 pod
 - 🔒 基于 Redis 的锁，防止重复执行
 - ⚡️ 同步和异步后端，自动识别
 - 🧠 请求签名校验（HTTP 方法 + 路径 + 排序后的查询参数 + 请求体，默认还包括 `Authorization` 和 `Cookie` 请求头）
 - 👥 可选的 `key_scope`，让不同用户或租户的键彼此分开
-- 🤝 可选的 `@coalesce`，让没有 `Idempotency-Key` 的并发相同 `GET` 请求共用端点的一次执行，可以在每个工作进程内，也可以通过能执行 Lua 脚本的 Redis 跨工作进程和 pod
 - ⏳ 可配置的 `wait_timeout` 行为
 - 🔁 从缓存中原样重放响应（响应体字节、状态码和响应头），适用于 dict、list、Pydantic 模型、`response_model` 路由以及任何非流式的 `Response`
 - 🚫 默认不缓存 5xx 响应，因此出现临时错误后，重试仍有可能成功

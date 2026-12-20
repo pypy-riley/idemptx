@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> バックエンドを差し替えられる、FastAPI 向けの最小限の冪等性（idempotency）デコレーターです。決済や、安全にリトライできる必要がある API のために設計されています。
+> FastAPI のための冪等キー（idempotency key）とリクエストの集約（request coalescing）：`@idempotent` は、決済のような書き込みについて保存したレスポンスを、同じ `Idempotency-Key` を持つリトライにリプレイします。`@coalesce` は、同時に届いた同一の `GET` リクエストに、エンドポイントの 1 回の実行を共有させます。
 
-重複排除、分散ロック、レスポンスのキャッシュのためのバックエンドとして Redis をサポートしています。
+どちらも、Lua スクリプトを実行するサーバーの Redis をバックエンドにできます。`@idempotent` はロックとキャッシュされたレスポンスを Redis に置き、`@coalesce` は Redis を通じてワーカーや Pod をまたいでリクエストを集約します。Redis がないとき、または Redis に障害が起きたときは、`@coalesce` は各ワーカーの中で集約します。
 
 ---
 
 ## ✨ 特徴
 
 - ✅ `Idempotency-Key` ヘッダーを標準でサポート
+- 🤝 `Idempotency-Key` のない同一の `GET` リクエストが同時に届いたとき、それらにエンドポイントの 1 回の実行を共有させる、オプションの `@coalesce`（各ワーカーの中で、または Lua スクリプトを実行する Redis を通じてワーカーや Pod をまたいで）
 - 🔒 Redis によるロックで二重実行を防止
 - ⚡️ 同期・非同期バックエンドに対応し、自動で判別
 - 🧠 リクエストシグネチャの検証（メソッド + パス + ソート済みクエリ + ボディ。デフォルトでは `Authorization` と `Cookie` ヘッダーも対象）
 - 👥 異なるユーザーやテナントのキーを分けておく、オプションの `key_scope`
-- 🤝 `Idempotency-Key` のない同一の `GET` リクエストが同時に届いたとき、それらにエンドポイントの 1 回の実行を共有させる、オプションの `@coalesce`（各ワーカーの中で、または Lua スクリプトを実行する Redis を通じてワーカーや Pod をまたいで）
 - ⏳ `wait_timeout` の動作を設定可能
 - 🔁 キャッシュからのレスポンスの正確なリプレイ（ボディのバイト列、ステータスコード、ヘッダー）。dict、list、Pydantic モデル、`response_model` を使うルート、ストリーミング以外のあらゆる `Response` に対応
 - 🚫 デフォルトでは 5xx レスポンスをキャッシュしないため、一時的なエラーの後のリトライが成功しうる

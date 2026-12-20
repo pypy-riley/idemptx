@@ -1,14 +1,14 @@
 [tool.poetry]
 name = "idemptx"
 version = "0.6.0"
-description = "Idempotency decorator for FastAPI"
+description = "Idempotency keys and request coalescing for FastAPI"
 authors = ["pypy-riley <pypy.riley@gmail.com>"]
 license = "MIT"
 readme = "README.md"
 homepage = "https://github.com/pypy-riley/idemptx"
 repository = "https://github.com/pypy-riley/idemptx"
 documentation = "https://github.com/pypy-riley/idemptx/tree/main/docs"
-keywords = ["fastapi", "idempotency", "decorator", "redis", "cache"]
+keywords = ["fastapi", "idempotency", "idempotency-key", "request-coalescing", "decorator", "redis", "cache"]
 classifiers = [
   "Framework :: FastAPI",
   "Intended Audience :: Developers",

@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **한국어** | [Deutsch](README.de.md)
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> 결제 및 안전하게 재시도할 수 있어야 하는 API를 위해 설계된, 백엔드를 교체할 수 있는 FastAPI용 최소한의 멱등성(idempotency) 데코레이터입니다.
+> FastAPI용 멱등성 키(idempotency key)와 요청 병합(request coalescing): `@idempotent`는 결제 같은 쓰기의 저장된 응답을 같은 `Idempotency-Key`를 가진 재시도에 재생하고, `@coalesce`는 동시에 들어온 동일한 `GET` 요청이 엔드포인트 실행 한 번을 공유하게 합니다.
 
-중복 제거, 분산 락, 응답 캐싱을 위한 백엔드로 Redis를 지원합니다.
+둘 다 Lua 스크립트를 실행하는 서버의 Redis를 백엔드로 쓸 수 있습니다. `@idempotent`는 락과 캐시된 응답을 Redis에 두고, `@coalesce`는 Redis를 통해 워커와 파드 사이에서 요청을 병합합니다. Redis가 없거나 Redis에 장애가 나면 `@coalesce`는 각 워커 안에서 병합합니다.
 
 ---
 
 ## ✨ 특징
 
 - ✅ `Idempotency-Key` 헤더를 기본으로 지원
+- 🤝 `Idempotency-Key`가 없는 동일한 `GET` 요청이 동시에 들어오면 각 워커 안에서, 또는 Lua 스크립트를 실행하는 Redis를 통해 워커와 파드(pod) 사이에서 엔드포인트 실행 한 번을 공유하게 하는 선택적 `@coalesce`
 - 🔒 Redis 기반 락으로 중복 실행 방지
 - ⚡️ 동기 및 비동기 백엔드 지원, 자동 감지
 - 🧠 요청 시그니처 검증(메서드 + 경로 + 정렬된 쿼리 + 본문, 기본적으로 `Authorization` 및 `Cookie` 헤더 포함)
 - 👥 서로 다른 사용자나 테넌트의 키를 분리하는 선택적 `key_scope`
-- 🤝 `Idempotency-Key`가 없는 동일한 `GET` 요청이 동시에 들어오면 각 워커 안에서, 또는 Lua 스크립트를 실행하는 Redis를 통해 워커와 파드(pod) 사이에서 엔드포인트 실행 한 번을 공유하게 하는 선택적 `@coalesce`
 - ⏳ 설정 가능한 `wait_timeout` 동작
 - 🔁 캐시에서 응답을 정확히 재생(본문 바이트, 상태 코드, 헤더). dict, list, Pydantic 모델, `response_model` 라우트, 스트리밍이 아닌 모든 `Response`에 적용
 - 🚫 기본적으로 5xx 응답은 캐시하지 않으므로, 일시적인 오류 후 재시도가 성공할 수 있음

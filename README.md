@@ -10,22 +10,26 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> A minimal, pluggable idempotency decorator for FastAPI, designed for payment and retry-safe APIs.
+> Idempotency keys and request coalescing for FastAPI: `@idempotent` replays the stored response of a write, such as
+> a payment, to retries with the same `Idempotency-Key`, and `@coalesce` lets concurrent identical `GET` requests share
+> one run of the endpoint.
 
-Supports Redis as backend for deduplication, distributed locking, and response caching.
+Both take Redis as backend, on a server that runs Lua scripts: `@idempotent` keeps its locks and cached responses
+there, and `@coalesce` uses it to coalesce across workers and pods. Without Redis, or when Redis fails, `@coalesce`
+coalesces within each worker.
 
 ---
 
 ## ✨ Features
 
 - ✅ Supports `Idempotency-Key` header out of the box
+- 🤝 Optional `@coalesce` that lets concurrent identical `GET` requests without an `Idempotency-Key` share one run
+  of the endpoint, within each worker or, through a Redis that runs Lua scripts, across workers and pods
 - 🔒 Redis-backed lock to prevent double execution
 - ⚡️ Sync & Async backends with auto-detection
 - 🧠 Request signature validation (method + path + sorted query + body, plus the `Authorization` and `Cookie` headers
   by default)
 - 👥 Optional `key_scope` that keeps the keys of different users or tenants apart
-- 🤝 Optional `@coalesce` that lets concurrent identical `GET` requests without an `Idempotency-Key` share one run
-  of the endpoint, within each worker or, through a Redis that runs Lua scripts, across workers and pods
 - ⏳ Configurable `wait_timeout` behavior
 - 🔁 Exact response replay from cache (body bytes, status code and headers) for dicts, lists, Pydantic models,
   `response_model` routes and any non-streaming `Response`

@@ -9,6 +9,13 @@ For 0.2.2 and earlier, see the [tags on GitHub](https://github.com/pypy-riley/id
 
 ## [Unreleased]
 
+### Changed
+
+- The summary of the package, which PyPI shows, is now "Idempotency keys and request coalescing for FastAPI" (was
+  "Idempotency decorator for FastAPI"), and its keywords add `idempotency-key` and `request-coalescing`. The opening
+  lines of the README and its list of features now present `@coalesce` next to `@idempotent`. Nothing changes in how
+  idemptx behaves.
+
 ## [0.6.0] - 2026-12-20
 
 ### Breaking changes

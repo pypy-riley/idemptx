@@ -1,5 +1,5 @@
 """
-idemptx - FastAPI Idempotency Decorator
+idemptx - Idempotency keys and request coalescing for FastAPI
 
 Exposes:
 - `idempotent`: The main decorator to apply to your FastAPI routes.
