@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | **繁體中文** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> 精簡、後端可抽換的 FastAPI 冪等性（idempotency）裝飾器，專為支付及需要安全重試的 API 設計。
+> FastAPI 的冪等鍵（idempotency key）與請求合併（request coalescing）：`@idempotent` 把寫入（例如付款）已儲存的回應，重播給帶有相同 `Idempotency-Key` 的重試；`@coalesce` 則讓並行且相同的 `GET` 請求共用端點的同一次執行。
 
-支援以 Redis 作為後端，提供去重、分散式鎖與回應快取。
+兩者都能以 Redis 作為後端，伺服器須能執行 Lua 腳本：`@idempotent` 把它的鎖與快取的回應存放在 Redis，`@coalesce` 則透過 Redis 跨工作行程與 pod 合併請求。沒有 Redis，或 Redis 失敗時，`@coalesce` 會在每個工作行程之內合併。
 
 ---
 
 ## ✨ 功能特色
 
 - ✅ 內建支援 `Idempotency-Key` 標頭
+- 🤝 可選的 `@coalesce`，讓沒有 `Idempotency-Key`、並行且相同的 `GET` 請求共用端點的同一次執行，在每個工作行程之內，或透過能執行 Lua 腳本的 Redis 跨工作行程與 pod
 - 🔒 以 Redis 實作的鎖，防止重複執行
 - ⚡️ 同步與非同步後端，自動偵測
 - 🧠 請求簽章驗證（HTTP 方法 + 路徑 + 排序後的查詢參數 + 主體，預設再加上 `Authorization` 與 `Cookie` 標頭）
 - 👥 可選的 `key_scope`，讓不同使用者或租戶的鍵彼此分開
-- 🤝 可選的 `@coalesce`，讓沒有 `Idempotency-Key`、並行且相同的 `GET` 請求共用端點的同一次執行，在每個工作行程之內，或透過能執行 Lua 腳本的 Redis 跨工作行程與 pod
 - ⏳ 可設定的 `wait_timeout` 行為
 - 🔁 從快取精確重播回應（主體位元組、狀態碼與標頭），適用於 dict、list、Pydantic 模型、`response_model` 路由，以及任何非串流的 `Response`
 - 🚫 預設不快取 5xx 回應，因此發生暫時性錯誤後，重試仍可能成功

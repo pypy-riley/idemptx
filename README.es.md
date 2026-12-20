@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [한국어](README.ko.md) | [Deutsch](README.de.md)
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> Un decorador de idempotencia para FastAPI, mínimo y con backends intercambiables, diseñado para pagos y para APIs que deben poder reintentarse de forma segura.
+> Claves de idempotencia y agrupación de solicitudes (request coalescing) para FastAPI: `@idempotent` reproduce la respuesta almacenada de una escritura, como un pago, a los reintentos con la misma `Idempotency-Key`, y `@coalesce` permite que solicitudes `GET` idénticas y concurrentes compartan una sola ejecución del endpoint.
 
-Admite Redis como backend para la deduplicación, el bloqueo distribuido y el almacenamiento en caché de respuestas.
+Ambos admiten Redis como backend, en un servidor que ejecute scripts de Lua: `@idempotent` guarda allí sus bloqueos y sus respuestas en caché, y `@coalesce` lo usa para agrupar solicitudes entre procesos de trabajo y pods. Sin Redis, o cuando Redis falla, `@coalesce` agrupa dentro de cada proceso de trabajo.
 
 ---
 
 ## ✨ Características
 
 - ✅ Admite el encabezado `Idempotency-Key` sin configuración adicional
+- 🤝 `@coalesce` opcional, que permite que solicitudes `GET` idénticas y concurrentes sin `Idempotency-Key` compartan una sola ejecución del endpoint, dentro de cada proceso de trabajo o, a través de un Redis que ejecute scripts de Lua, entre procesos de trabajo y pods
 - 🔒 Bloqueo respaldado por Redis para evitar la doble ejecución
 - ⚡️ Backends síncronos y asíncronos, con detección automática
 - 🧠 Validación de la firma de la solicitud (método + ruta + consulta ordenada + cuerpo, además de los encabezados `Authorization` y `Cookie` por defecto)
 - 👥 `key_scope` opcional, que mantiene separadas las claves de distintos usuarios o inquilinos
-- 🤝 `@coalesce` opcional, que permite que solicitudes `GET` idénticas y concurrentes sin `Idempotency-Key` compartan una sola ejecución del endpoint, dentro de cada proceso de trabajo o, a través de un Redis que ejecute scripts de Lua, entre procesos de trabajo y pods
 - ⏳ Comportamiento configurable de `wait_timeout`
 - 🔁 Reproducción exacta de la respuesta desde la caché (bytes del cuerpo, código de estado y encabezados) para dict, list, modelos de Pydantic, rutas con `response_model` y cualquier `Response` que no sea de streaming
 - 🚫 Las respuestas 5xx no se almacenan en caché por defecto, de modo que un reintento puede tener éxito tras un error transitorio

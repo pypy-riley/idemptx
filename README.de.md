@@ -1,4 +1,4 @@
-<!-- source: README.md sha256:01fdb9ebd0853ee987a8546b937417b2d3f81fa3257b3af3a69c8c796e2ee877 -->
+<!-- source: README.md sha256:c45a7d0b7d49583acb9ea4fe5dc7b3f3a062fed1e5a1dbd0d9127a66229d0af6 -->
 
 [English](README.md) | [繁體中文](README.zh-TW.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [한국어](README.ko.md) | **Deutsch**
 
@@ -14,20 +14,20 @@
 [![Typed](https://img.shields.io/badge/types-typed-blue)](https://peps.python.org/pep-0561/)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-> Ein minimaler Idempotenz-Dekorator für FastAPI mit austauschbaren Backends, entwickelt für Zahlungen und für APIs, bei denen Retries sicher sein müssen.
+> Idempotenzschlüssel und das Zusammenführen von Requests (Request Coalescing) für FastAPI: `@idempotent` liefert Retries mit demselben `Idempotency-Key` die gespeicherte Response eines Schreibvorgangs, etwa einer Zahlung, aus, und `@coalesce` lässt gleichzeitige identische `GET`-Requests sich eine Ausführung des Endpoints teilen.
 
-Unterstützt Redis als Backend für Deduplizierung, verteilte Locks und das Caching von Responses.
+Beide können Redis als Backend nutzen, auf einem Server, der Lua-Skripte ausführt: `@idempotent` legt dort seine Locks und gecachten Responses ab, und `@coalesce` führt mit Redis Requests über Worker und Pods hinweg zusammen. Ohne Redis, oder wenn Redis ausfällt, führt `@coalesce` Requests innerhalb jedes Workers zusammen.
 
 ---
 
 ## ✨ Funktionen
 
 - ✅ Unterstützt den `Idempotency-Key`-Header ohne weitere Konfiguration
+- 🤝 Optionales `@coalesce`, mit dem sich gleichzeitige identische `GET`-Requests ohne `Idempotency-Key` eine Ausführung des Endpoints teilen, innerhalb jedes Workers oder, über ein Redis, das Lua-Skripte ausführt, über Worker und Pods hinweg
 - 🔒 Lock auf Redis-Basis gegen doppelte Ausführung
 - ⚡️ Synchrone und asynchrone Backends mit automatischer Erkennung
 - 🧠 Validierung der Request-Signatur (Methode + Pfad + sortierte Query + Body, standardmäßig dazu die Header `Authorization` und `Cookie`)
 - 👥 Optionales `key_scope`, das die Schlüssel verschiedener Benutzer oder Mandanten voneinander trennt
-- 🤝 Optionales `@coalesce`, mit dem sich gleichzeitige identische `GET`-Requests ohne `Idempotency-Key` eine Ausführung des Endpoints teilen, innerhalb jedes Workers oder, über ein Redis, das Lua-Skripte ausführt, über Worker und Pods hinweg
 - ⏳ Konfigurierbares Verhalten von `wait_timeout`
 - 🔁 Exakte Auslieferung der Response aus dem Cache (Body-Bytes, Statuscode und Header) für dict, list, Pydantic-Modelle, Routen mit `response_model` und jede `Response`, die nicht streamt
 - 🚫 5xx-Responses werden standardmäßig nicht gecacht, sodass ein Retry nach einem vorübergehenden Fehler gelingen kann

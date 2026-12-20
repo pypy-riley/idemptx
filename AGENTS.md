@@ -4,9 +4,11 @@ Guidance for AI coding agents working in this repository. Human contributors: se
 
 ## Project
 
-idemptx is an idempotency decorator for FastAPI: `@idempotent` runs the handler once per HTTP method, route path and
-`Idempotency-Key` (and scope, when its `key_scope` option is set), stores the response in a pluggable storage backend
-(Redis or in-memory), and replays it for retries with the same key.
+idemptx provides idempotency keys and request coalescing for FastAPI. `@idempotent` runs the handler once per HTTP
+method, route path and `Idempotency-Key` (and scope, when its `key_scope` option is set), stores the response in a
+pluggable storage backend (Redis or in-memory), and replays it for retries with the same key. `@coalesce` lets
+concurrent identical GET and HEAD requests without an `Idempotency-Key` share one run of the endpoint, within each
+event loop or, with a Redis `storage_backend`, across processes.
 
 - `src/idemptx/decorator.py`: the `@idempotent` decorator (key scope, key and request signature, lock, cache,
   waiting).
